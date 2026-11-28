@@ -1789,7 +1789,6 @@ where
                     .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
                 framebuffer.resize(width, height);
             }
-            state.dct = None;
             resized = Some((width, height));
             continue;
         }
@@ -1834,7 +1833,6 @@ where
                     .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
                 framebuffer.resize(new_width, new_height);
             }
-            state.dct = None;
             layout = Some((new_width, new_height, screens));
             continue;
         }
@@ -1855,7 +1853,6 @@ where
                         .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
                     framebuffer.resize(info.width, info.height);
                 }
-                state.dct = None;
                 layout = Some((
                     info.width,
                     info.height,
@@ -1907,7 +1904,6 @@ where
                         displays.selected = None;
                     }
                 }
-                state.dct = None;
                 layout = Some((
                     info.width,
                     info.height,
@@ -1951,18 +1947,14 @@ where
             let Some((frame_width, frame_height)) = state.size() else {
                 return Err(SessionError::Protocol("adaptive DCT without framebuffer"));
             };
-            let needs_decoder = state
-                .dct
-                .as_ref()
-                .map(|decoder| decoder.width() != frame_width || decoder.height() != frame_height)
-                .unwrap_or(true);
-            if needs_decoder {
-                state.dct = Some(rfb_codec::apple_dct::AdaptiveDctDecoder::new(
+            let decoder = state.dct.get_or_insert_with(|| {
+                rfb_codec::apple_dct::AdaptiveDctDecoder::new(
                     frame_width,
                     frame_height,
                     state.pixel_format,
-                ));
-            }
+                )
+            });
+            decoder.resize(frame_width, frame_height);
             let framebuffer = state.framebuffer.clone();
             let mut failed = false;
             if let Some(decoder) = state.dct.as_mut() {

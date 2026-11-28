@@ -1385,7 +1385,7 @@ async fn apple_layout_before_pixels_requests_one_full_refresh() {
 }
 
 #[tokio::test]
-async fn unsupported_adaptive_dct_reference_falls_back_to_standard_encodings() {
+async fn missing_adaptive_dct_cache_entry_falls_back_to_standard_encodings() {
     let (client, mut server) = duplex(64 * 1024);
 
     let task = tokio::spawn(async move {
@@ -1400,8 +1400,9 @@ async fn unsupported_adaptive_dct_reference_falls_back_to_standard_encodings() {
         update.extend_from_slice(&WIDTH.to_be_bytes());
         update.extend_from_slice(&HEIGHT.to_be_bytes());
         update.extend_from_slice(&1011i32.to_be_bytes());
-        update.extend_from_slice(&4u32.to_be_bytes());
-        update.extend_from_slice(&[1, 0, 0, 0x80]);
+        update.extend_from_slice(&6u32.to_be_bytes());
+        // Type 1 asks for coefficient cache slot 1 before it has been filled.
+        update.extend_from_slice(&[1, 0, 0, 0xc0, 0, 0x20]);
         server.write_all(&update).await.unwrap();
 
         let mut header = [0u8; 4];

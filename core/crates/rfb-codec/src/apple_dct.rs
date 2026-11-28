@@ -56,6 +56,7 @@ const ZIGZAG: [usize; 64] = [
 
 /// A decoded tile: Y, Cb and Cr planes in natural order.
 type Planes = [i16; 3 * 64];
+type TilePosition = (u16, u16);
 
 // Type 1 always refines the type-0 coefficients, even after another refinement.
 struct TileBase {
@@ -187,10 +188,10 @@ pub struct AdaptiveDctDecoder {
     framebuffer: Vec<u8>,
     quant_y: [u16; 64],
     quant_cbcr: [u16; 64],
-    bases: std::collections::HashMap<(u16, u16), TileBase>,
-    // Sources recorded by a type-0 horizontal MatchPrevious in the latest update.
-    // VNCKit compares source/destination generation stamps before copying.
-    horizontal_repeats: std::collections::HashSet<(u16, u16)>,
+    bases: std::collections::HashMap<TilePosition, TileBase>,
+    refinement_sources: std::collections::HashMap<TilePosition, TilePosition>,
+    tile_generations: Vec<u32>,
+    generation: u32,
     cache: Vec<[i8; 99]>,
     cache_last_write: u16,
     cache_last_read: u16,
@@ -214,7 +215,13 @@ impl AdaptiveDctDecoder {
             quant_y,
             quant_cbcr,
             bases: Default::default(),
-            horizontal_repeats: Default::default(),
+            refinement_sources: Default::default(),
+            tile_generations: vec![
+                0;
+                usize::from(width).div_ceil(TILE)
+                    * usize::from(height).div_ceil(TILE)
+            ],
+            generation: 0,
             cache: Vec::new(),
             cache_last_write: 0,
             cache_last_read: 0,
@@ -227,6 +234,21 @@ impl AdaptiveDctDecoder {
 
     pub fn height(&self) -> u16 {
         self.height
+    }
+
+    /// Rebase tile coordinates for a new desktop size. The server keeps its
+    /// quantisation tables and coefficient cache for the connection.
+    pub fn resize(&mut self, width: u16, height: u16) {
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.framebuffer = vec![0; usize::from(width) * usize::from(height) * 4];
+        self.invalidate_refinement_bases();
+        self.tile_generations =
+            vec![0; usize::from(width).div_ceil(TILE) * usize::from(height).div_ceil(TILE)];
+        self.generation = 0;
     }
 
     /// Tightly packed BGRA8888 pixels.
@@ -333,7 +355,6 @@ impl AdaptiveDctDecoder {
             ));
         }
 
-        self.horizontal_repeats.clear();
         let mut commands = BitReader::new(&message[6..data_offset]);
         // The command bitstream starts with one unused bit.
         commands.read(1)?;
@@ -341,6 +362,16 @@ impl AdaptiveDctDecoder {
 
         let rect_tiles_x = u32::from(rect.width).div_ceil(8);
         let rect_tiles_y = u32::from(rect.height).div_ceil(8);
+        let left = rect.x / TILE as u16;
+        let top = rect.y / TILE as u16;
+        self.generation = match self.generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.refinement_sources.clear();
+                self.tile_generations.fill(0);
+                1
+            }
+        };
         let total = rect_tiles_x * rect_tiles_y;
         let fb_tiles_x = u32::from(self.width).div_ceil(8);
         let fb_tiles_y = u32::from(self.height).div_ceil(8);
@@ -371,6 +402,9 @@ impl AdaptiveDctDecoder {
 
                 let key = (tile_x as u16, tile_y as u16);
                 self.bases.remove(&key);
+                self.refinement_sources.remove(&key);
+                let index = self.tile_index(key);
+                self.tile_generations[index] = self.generation;
                 match command {
                     0 => {
                         let tile = [0xFFu8; TILE_BYTES];
@@ -382,18 +416,13 @@ impl AdaptiveDctDecoder {
                                 "adaptive DCT repeat tile without a previous tile",
                             ));
                         }
-                        if column > 0 && self.bases.contains_key(&(key.0 - 1, key.1)) {
-                            self.horizontal_repeats.insert(key);
-                        }
                         let source = tiles_done - 1;
                         let source_column = (source % rect_tiles_x) as usize;
                         let source_row = (source / rect_tiles_x) as usize;
+                        let source = (left + source_column as u16, top + source_row as u16);
+                        self.refinement_sources.insert(key, source);
                         let mut tile = [0u8; TILE_BYTES];
-                        self.read_tile(
-                            usize::from(rect.x) / TILE + source_column,
-                            usize::from(rect.y) / TILE + source_row,
-                            &mut tile,
-                        );
+                        self.read_tile(usize::from(source.0), usize::from(source.1), &mut tile);
                         self.blit_tile(rect, column, row, &tile);
                     }
                     2 => {
@@ -403,6 +432,7 @@ impl AdaptiveDctDecoder {
                                 "adaptive DCT copy tile above the framebuffer",
                             ));
                         }
+                        self.refinement_sources.insert(key, (key.0, key.1 - 1));
                         let mut tile = [0u8; TILE_BYTES];
                         self.read_tile(
                             usize::from(rect.x) / TILE + column,
@@ -485,7 +515,11 @@ impl AdaptiveDctDecoder {
     /// Forget coefficient history when another encoding writes the framebuffer.
     pub fn invalidate_refinement_bases(&mut self) {
         self.bases.clear();
-        self.horizontal_repeats.clear();
+        self.refinement_sources.clear();
+    }
+
+    fn tile_index(&self, (x, y): TilePosition) -> usize {
+        usize::from(y) * usize::from(self.width).div_ceil(TILE) + usize::from(x)
     }
 
     /// Seed skipped type-1 tiles with the currently visible pixels (the RFB
@@ -523,10 +557,17 @@ impl AdaptiveDctDecoder {
                         self.store_refined(&planes);
                         self.blit_tile(rect, col, row, &self.idct_tile(&planes));
                     }
-                    2 if self.horizontal_repeats.contains(&key) => {
-                        let mut tile = [0; TILE_BYTES];
-                        self.read_tile(usize::from(key.0 - 1), usize::from(key.1), &mut tile);
-                        self.blit_tile(rect, col, row, &tile);
+                    2 => {
+                        // A missing source or a source overwritten by a later
+                        // base update leaves this tile unchanged.
+                        if let Some(&source @ (x, y)) = self.refinement_sources.get(&key)
+                            && self.tile_generations[self.tile_index(source)]
+                                == self.tile_generations[self.tile_index(key)]
+                        {
+                            let mut tile = [0; TILE_BYTES];
+                            self.read_tile(usize::from(x), usize::from(y), &mut tile);
+                            self.blit_tile(rect, col, row, &tile);
+                        }
                     }
                     3 => {
                         let index = if bits.read(1)? == 0 {
@@ -536,11 +577,7 @@ impl AdaptiveDctDecoder {
                         };
                         self.copy_from_cache(index, rect, col, row)?;
                     }
-                    _ => {
-                        return Err(DecodeError::InvalidData(
-                            "unsupported refinement tile reference",
-                        ));
-                    }
+                    _ => unreachable!(),
                 }
             }
         }
@@ -1606,6 +1643,34 @@ mod tests {
     }
 
     #[test]
+    fn keeps_coefficient_cache_when_display_size_changes() {
+        let mut decoder = AdaptiveDctDecoder::new(8, 8, PixelFormat::bgra8888());
+        let base = [0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0];
+        decoder.decode_message(&base, rect(8, 8)).unwrap();
+        decoder
+            .decode_message(&[1, 0, 0, 0x41, 0x84, 0, 0, 0], rect(8, 8))
+            .unwrap();
+        let cached = decoder.framebuffer().to_vec();
+
+        decoder.resize(8, 16);
+        let bottom = Rect {
+            x: 0,
+            y: 8,
+            width: 8,
+            height: 8,
+        };
+        assert!(
+            decoder
+                .decode_message(&[1, 0, 0, 0x40, 0, 0], rect(8, 8))
+                .is_err()
+        );
+        decoder
+            .decode_message(&[1, 0, 0, 0xc0, 0, 0x20], bottom)
+            .unwrap();
+        assert_eq!(&decoder.framebuffer()[8 * 8 * 4..], cached);
+    }
+
+    #[test]
     fn refreshes_a_horizontal_repeat_from_the_refined_source() {
         // The same two synthetic rectangles in Screens 5.9 produce a gray
         // 16x8 frame, then [132,126,131,255] across both halves.
@@ -1621,10 +1686,56 @@ mod tests {
         decoder
             .decode_message(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0], rect(8, 8))
             .unwrap();
-        assert!(
-            decoder
-                .decode_message(&[1, 0, 0, 0x20], rect(16, 8))
-                .is_err()
+        let before = decoder.framebuffer().to_vec();
+        decoder
+            .decode_message(&[1, 0, 0, 0x20], rect(16, 8))
+            .unwrap();
+        assert_eq!(decoder.framebuffer(), before);
+    }
+
+    #[test]
+    fn refreshes_repeat_chains_and_vertical_copies_after_unrelated_base_updates() {
+        let mut decoder = AdaptiveDctDecoder::new(16, 24, PixelFormat::bgra8888());
+        let mut commands = Bits::new();
+        push_skip_bit(&mut commands);
+        push_command(&mut commands, 5, 1);
+        push_command(&mut commands, 1, 2);
+        push_command(&mut commands, 2, 1);
+        let mut coefficients = Bits::new();
+        for byte in [0, 0x10, 0, 0] {
+            coefficients.push(byte, 8);
+        }
+        decoder
+            .decode_message(&make_type0(&commands, &coefficients), rect(16, 16))
+            .unwrap();
+        decoder
+            .decode_message(
+                &[0, 15, 25, 0, 0, 7, 0, 0],
+                Rect {
+                    x: 0,
+                    y: 16,
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+        decoder
+            .decode_message(&[1, 0, 0, 0x40, 0xa8, 0, 0], rect(16, 8))
+            .unwrap();
+        decoder
+            .decode_message(
+                &[1, 0, 0, 0xa0],
+                Rect {
+                    x: 0,
+                    y: 8,
+                    width: 16,
+                    height: 8,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            &decoder.framebuffer()[..16 * 16 * 4],
+            [132, 126, 131, 255].repeat(16 * 16)
         );
     }
 
@@ -1646,10 +1757,12 @@ mod tests {
             decode_apple_dct(&[0, 0], 8, 8, &PixelFormat::bgra8888()).unwrap_err(),
             DecodeError::Incomplete
         );
-        assert_eq!(
-            decode_apple_dct_message(&[1, 0, 0, 0x80], 8, 8, &PixelFormat::bgra8888()).unwrap_err(),
-            DecodeError::InvalidData("unsupported refinement tile reference")
-        );
+        let mut decoder = AdaptiveDctDecoder::new(8, 8, PixelFormat::bgra8888());
+        let before = decoder.framebuffer().to_vec();
+        decoder
+            .decode_message(&[1, 0, 0, 0x80], rect(8, 8))
+            .unwrap();
+        assert_eq!(decoder.framebuffer(), before);
         assert!(decode_apple_dct_message(&[], 8, 8, &PixelFormat::bgra8888()).is_err());
         assert!(decode_apple_dct_message(&[2; 128], 8, 8, &PixelFormat::bgra8888()).is_err());
         assert!(decode_apple_dct_message(&[9, 0, 0], 8, 8, &PixelFormat::bgra8888()).is_err());
