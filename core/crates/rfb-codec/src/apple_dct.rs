@@ -493,7 +493,8 @@ impl AdaptiveDctDecoder {
                                 },
                             );
                         }
-                        let tile = self.idct_tile(&planes);
+                        // New and duplicate type-0 tiles carry only DC chroma.
+                        let tile = self.idct_tile(&planes, true);
                         self.blit_tile(rect, column, row, &tile);
                     }
                     6 => {
@@ -555,7 +556,7 @@ impl AdaptiveDctDecoder {
                         ))?;
                         let planes = base.refine(&mut bits, message[1], message[2])?;
                         self.store_refined(&planes);
-                        self.blit_tile(rect, col, row, &self.idct_tile(&planes));
+                        self.blit_tile(rect, col, row, &self.idct_tile(&planes, false));
                     }
                     2 => {
                         // A missing source or a source overwritten by a later
@@ -617,23 +618,26 @@ impl AdaptiveDctDecoder {
                 planes[plane + ZIGZAG[i]] = i16::from(packed[src]);
             }
         }
-        self.blit_tile(rect, column, row, &self.idct_tile(&planes));
+        self.blit_tile(rect, column, row, &self.idct_tile(&planes, false));
         self.cache_last_read = index;
         Ok(())
     }
 
-    fn idct_tile(&self, planes: &Planes) -> [u8; TILE_BYTES] {
-        let mut y = [0i16; 64];
-        let mut cb = [0i16; 64];
-        let mut cr = [0i16; 64];
-        for i in 0..64 {
-            y[i] = planes[i].wrapping_mul(self.quant_y[i] as i16);
-            cb[i] = planes[64 + i].wrapping_mul(self.quant_cbcr[i] as i16);
-            cr[i] = planes[128 + i].wrapping_mul(self.quant_cbcr[i] as i16);
-        }
-        let y = idct_block(&y);
-        let cb = idct_block(&cb);
-        let cr = idct_block(&cr);
+    fn idct_tile(&self, planes: &Planes, dc_only_chroma: bool) -> [u8; TILE_BYTES] {
+        let planes = planes.as_chunks::<64>().0;
+        let y = reconstruct_plane(&planes[0], &self.quant_y);
+        let (cb, cr) = if dc_only_chroma {
+            let quant = self.quant_cbcr[0] as i16;
+            (
+                [idct_dc(planes[1][0].wrapping_mul(quant)); 64],
+                [idct_dc(planes[2][0].wrapping_mul(quant)); 64],
+            )
+        } else {
+            (
+                reconstruct_plane(&planes[1], &self.quant_cbcr),
+                reconstruct_plane(&planes[2], &self.quant_cbcr),
+            )
+        };
         let mut tile = [0u8; TILE_BYTES];
         for row in 0..TILE {
             for column in 0..TILE {
@@ -1081,6 +1085,22 @@ fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+fn reconstruct_plane(coefficients: &[i16; 64], quantisation: &[u16; 64]) -> [u8; 64] {
+    if coefficients[1..]
+        .iter()
+        .all(|&coefficient| coefficient == 0)
+    {
+        return [idct_dc(coefficients[0].wrapping_mul(quantisation[0] as i16)); 64];
+    }
+    let dequantised = std::array::from_fn(|i| coefficients[i].wrapping_mul(quantisation[i] as i16));
+    idct_block(&dequantised)
+}
+
+/// Constant value of a DC-only plane, with the same rounding as the full inverse DCT.
+fn idct_dc(dc: i16) -> u8 {
+    clamp_u8(128 + ((i32::from(dc) + 4) >> 3))
+}
+
 /// 8x8 inverse DCT on dequantised coefficients, in natural order.
 fn idct_block(coefficients: &[i16; 64]) -> [u8; 64] {
     let mut intermediate = [0i32; 64];
@@ -1361,13 +1381,41 @@ mod tests {
     }
 
     #[test]
-    fn idct_of_a_dc_only_block_is_flat() {
+    fn pure_dc_fast_path_matches_full_idct_for_all_values() {
         let mut block = [0i16; 64];
-        block[0] = 8;
-        let output = idct_block(&block);
-        let first = output[0];
-        assert!(output.iter().all(|value| *value == first));
-        assert!((128..=129).contains(&first));
+        for value in i16::MIN..=i16::MAX {
+            block[0] = value;
+            assert_eq!(reconstruct_plane(&block, &[1; 64]), idct_block(&block));
+        }
+    }
+
+    #[test]
+    fn type0_chroma_fast_path_matches_full_transform_with_ac_luma() {
+        let decoder = AdaptiveDctDecoder::new(8, 8, PixelFormat::bgra8888());
+        let mut planes: Planes = [0; 192];
+        planes[0] = -20;
+        planes[ZIGZAG[5]] = 12;
+        planes[64] = -37;
+        planes[128] = 51;
+
+        let coefficients = planes.as_chunks::<64>().0;
+        let [y, cb, cr] = std::array::from_fn(|plane| {
+            let table = if plane == 0 {
+                &decoder.quant_y
+            } else {
+                &decoder.quant_cbcr
+            };
+            let dequantised =
+                std::array::from_fn(|i| coefficients[plane][i].wrapping_mul(table[i] as i16));
+            idct_block(&dequantised)
+        });
+        let mut expected = [0; TILE_BYTES];
+        for (i, pixel) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = ycbcr_to_bgra(y[i], cb[i], cr[i]);
+        }
+
+        assert_eq!(decoder.idct_tile(&planes, true), expected);
+        assert_eq!(decoder.idct_tile(&planes, false), expected);
     }
 
     #[test]
