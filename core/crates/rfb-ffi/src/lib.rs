@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rfb_codec::Rect as EngineRect;
 use rfb_engine::apple_file_transfer as ft;
 use rfb_engine::session::{
-    Event as EngineEvent, OpenVpnSettings as EngineOpenVpnSettings, Session,
+    AppleFrameUpdateMode, Event as EngineEvent, OpenVpnSettings as EngineOpenVpnSettings, Session,
     SessionConfig as EngineConfig, SshAuthSettings as EngineSshAuth,
     SshSettings as EngineSshSettings, WireGuardSettings as EngineWireGuardSettings,
 };
@@ -85,6 +85,7 @@ impl From<SessionConfig> for EngineConfig {
             // Apple servers are detected during the handshake; non-Apple
             // servers keep the standard 3.8 flow.
             apple_session: true,
+            apple_frame_updates: AppleFrameUpdateMode::default(),
             mac_session_choice: None,
             adaptive_dct: true,
             wireguard: config
@@ -529,15 +530,29 @@ pub enum MacSessionTarget {
 #[derive(uniffi::Object)]
 pub struct ConnectionAttempt {
     cancelled: tokio::sync::watch::Sender<bool>,
+    apple_frame_updates: AppleFrameUpdateMode,
+}
+
+impl ConnectionAttempt {
+    fn with_update_mode(apple_frame_updates: AppleFrameUpdateMode) -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: tokio::sync::watch::Sender::new(false),
+            apple_frame_updates,
+        })
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ConnectionAttempt {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            cancelled: tokio::sync::watch::Sender::new(false),
-        })
+        Self::with_update_mode(AppleFrameUpdateMode::default())
+    }
+
+    /// Requests Apple framebuffer data at the rate the decoder can consume it.
+    #[uniffi::constructor]
+    pub fn with_on_demand_updates() -> Arc<Self> {
+        Self::with_update_mode(AppleFrameUpdateMode::OnDemand)
     }
 
     pub fn cancel(&self) {
@@ -554,17 +569,17 @@ impl ConnectionAttempt {
             biased;
             _ = cancelled.wait_for(|value| *value) => Err(to_failure(rfb_engine::session::SessionError::Closed)),
             result = async {
-                match target {
-                    Some(MacSessionTarget::Personal) => RemoteSession::connect_personal_mac_session(config).await,
-                    Some(MacSessionTarget::Shared) => RemoteSession::connect_requesting_mac_sharing(config).await,
-                    Some(MacSessionTarget::Guest) => {
-                        let mut config: EngineConfig = config.into();
-                        config.mac_session_choice = Some(rfb_engine::handshake::MacSessionChoice::Guest);
-                        let session = Session::connect(config).await.map_err(to_failure)?;
-                        Ok(Arc::new(RemoteSession { session: Arc::new(session) }))
-                    }
-                    None => RemoteSession::connect(config).await,
-                }
+                use rfb_engine::handshake::MacSessionChoice;
+
+                let mut config: EngineConfig = config.into();
+                config.apple_frame_updates = self.apple_frame_updates;
+                config.mac_session_choice = target.map(|target| match target {
+                    MacSessionTarget::Personal => MacSessionChoice::Personal,
+                    MacSessionTarget::Shared => MacSessionChoice::Share,
+                    MacSessionTarget::Guest => MacSessionChoice::Guest,
+                });
+                let session = Session::connect(config).await.map_err(to_failure)?;
+                Ok(Arc::new(RemoteSession { session: Arc::new(session) }))
             } => result
         }
     }

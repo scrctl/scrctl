@@ -3,7 +3,7 @@ use std::time::Duration;
 use rfb_codec::Rect;
 use rfb_engine::apple_file_transfer as ft;
 use rfb_engine::apple_file_transfer::RemoteFile;
-use rfb_engine::session::{DisplayScreen, Event, Session, SessionConfig};
+use rfb_engine::session::{AppleFrameUpdateMode, DisplayScreen, Event, Session, SessionConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::timeout;
 
@@ -1313,6 +1313,72 @@ async fn apple_cursor_updates_continue_after_unchanged_layout() {
 
         let mut config = SessionConfig::new("mock", 5900);
         config.apple_session = true;
+        config.local_cursor = true;
+        let session = Session::connect_stream(client, config).await.unwrap();
+        let mut hotspots = Vec::new();
+        while hotspots.len() < 3 {
+            match session.next_event().await.unwrap() {
+                Event::Cursor(cursor) => hotspots.push(cursor.hotspot_x),
+                Event::Disconnected { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        }
+        assert_eq!(hotspots, [0, 1, 0]);
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn apple_on_demand_requests_follow_complete_updates_and_keep_cursor_shapes() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            assert!(read_setup(&mut server).await.contains(&1104));
+
+            let first_update = raw_update();
+            let last_byte = first_update.len() - 1;
+            server.write_all(&first_update[..last_byte]).await.unwrap();
+            let mut request = [0; 10];
+            assert!(
+                timeout(Duration::from_millis(25), server.read_exact(&mut request))
+                    .await
+                    .is_err()
+            );
+            server.write_all(&first_update[last_byte..]).await.unwrap();
+            let full = [3, 0, 0, 0, 0, 0, 0, 2, 0, 2];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, full);
+
+            let incremental = [3, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+            let mut byte = [0];
+            assert!(
+                timeout(Duration::from_millis(25), server.read_exact(&mut byte))
+                    .await
+                    .is_err()
+            );
+            for update in [
+                apple_cursor_update(1, 0, &[255; 20]),
+                apple_cursor_update(2, 1, &[127; 20]),
+                apple_layout_update(),
+                apple_cursor_update(1, 0, &[]),
+            ] {
+                server.write_all(&update).await.unwrap();
+                server.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, incremental);
+            }
+
+            let mut resize = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 2];
+            resize.extend_from_slice(&(-223i32).to_be_bytes());
+            server.write_all(&resize).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 3, 0, 2]);
+        });
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
         config.local_cursor = true;
         let session = Session::connect_stream(client, config).await.unwrap();
         let mut hotspots = Vec::new();

@@ -97,6 +97,16 @@ fn encodings(local_cursor: bool, quality: u8, apple: bool, adaptive_dct: bool) -
     ids
 }
 
+/// Controls the update stream when an Apple RFB session is negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppleFrameUpdateMode {
+    /// Enable Apple's continuous updates when local cursor support is active.
+    #[default]
+    ServerDriven,
+    /// Request the next update after decoding and publishing the previous one.
+    OnDemand,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub host: String,
@@ -113,6 +123,8 @@ pub struct SessionConfig {
     pub frame_interval_ms: u16,
     /// Negotiate Apple's RFB 3.889 extension handshake when available.
     pub apple_session: bool,
+    /// Delivery policy for Apple framebuffer updates. Cursor encodings are independent.
+    pub apple_frame_updates: AppleFrameUpdateMode,
     /// User selection when a Mac offers another logged-in session.
     pub mac_session_choice: Option<handshake::MacSessionChoice>,
     /// Advertise and decode Apple Adaptive DCT (encoding 1011).
@@ -178,6 +190,7 @@ impl SessionConfig {
             quality: 9,
             frame_interval_ms: 16,
             apple_session: false,
+            apple_frame_updates: AppleFrameUpdateMode::default(),
             mac_session_choice: None,
             adaptive_dct: false,
             wireguard: None,
@@ -418,6 +431,7 @@ struct FrameRequests {
     level: u8,
     local_cursor: bool,
     apple_session: bool,
+    apple_frame_updates: AppleFrameUpdateMode,
     offer_dct: bool,
     apple_auto_update: bool,
 }
@@ -602,6 +616,7 @@ impl Session {
             level: config.quality.min(9),
             local_cursor: config.local_cursor && apple_session,
             apple_session,
+            apple_frame_updates: config.apple_frame_updates,
             offer_dct: config.adaptive_dct && apple_session,
             apple_auto_update: false,
         }));
@@ -1305,6 +1320,8 @@ async fn reader_task<R>(
     };
     let mut sequence = 0u64;
     let mut last_request: Option<std::time::Instant> = None;
+    let mut last_request_size = (width, height);
+    let mut pull_bootstrapped = false;
     let mut last_bytes = bytes_read.load(Ordering::Relaxed);
 
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
@@ -1395,12 +1412,19 @@ async fn reader_task<R>(
                         Vec::new()
                     };
                     let apple_layout = std::mem::take(&mut state.apple_layout_received);
-                    // Bootstrap with ordinary requests. Once pixels arrive,
-                    // request a complete image in case the first update was
-                    // partial, then enable server-driven cursor and frames.
-                    let start_auto = !auto_update_armed && requests.local_cursor && sequence > 0;
+                    // Advertise and decode cursor shapes in both delivery modes.
+                    let pull = requests.apple_session
+                        && requests.apple_frame_updates == AppleFrameUpdateMode::OnDemand;
+                    let start_auto =
+                        !pull && !auto_update_armed && requests.local_cursor && sequence > 0;
                     let arm_auto = start_auto || (auto_update_armed && (apple_layout || changed));
-                    let full_refresh = std::mem::take(&mut state.full_refresh) || arm_auto;
+                    // The first Apple update may cover only part of the screen.
+                    // Refresh the full viewport once, and again if its size changes.
+                    let pull_refresh =
+                        pull && ((!pull_bootstrapped && sequence > 0) || size != last_request_size);
+                    pull_bootstrapped |= pull && sequence > 0;
+                    let full_refresh =
+                        std::mem::take(&mut state.full_refresh) || arm_auto || pull_refresh;
                     if full_refresh || !auto_update_armed {
                         packet.extend_from_slice(&requests.request(!full_refresh, size));
                     }
@@ -1412,6 +1436,7 @@ async fn reader_task<R>(
                             break;
                         }
                         last_request = Some(std::time::Instant::now());
+                        last_request_size = size;
                     }
                     if arm_auto {
                         auto_update_armed = true;
