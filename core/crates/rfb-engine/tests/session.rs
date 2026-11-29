@@ -1657,3 +1657,128 @@ async fn libvncserver_extended_desktop_size_uses_screen_bounds() {
         .unwrap();
     assert!(matches!(frame, Event::Frame { .. }), "got {frame:?}");
 }
+
+fn adaptive_dct_update(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8];
+    bytes.extend_from_slice(&1011i32.to_be_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+#[tokio::test]
+async fn apple_on_demand_applies_refinements_without_requesting_another_frame() {
+    const BASE: &[u8] = &[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0];
+    const REFINEMENT: &[u8] = &[1, 1, 1, 0x41, 0x84, 0, 0, 0];
+    const SECOND_REFINEMENT: &[u8] = &[1, 2, 2, 0x41, 0xd4, 0xa0, 0, 0];
+    const AREA: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+    };
+
+    timeout(Duration::from_secs(3), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
+        config.frame_interval_ms = 16;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..2].copy_from_slice(&AREA.width.to_be_bytes());
+        init[2..4].copy_from_slice(&AREA.height.to_be_bytes());
+        apple_handshake_with_init(&mut peer, init).await;
+        let encodings = read_setup(&mut peer).await;
+        assert!(encodings.contains(&1011) && encodings.contains(&1104));
+        let session = task.await.unwrap().unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+
+        peer.write_all(&adaptive_dct_update(BASE)).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        let mut request = [0; 10];
+        let full = [3, 0, 0, 0, 0, 0, 0, 8, 0, 8];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, full);
+        let mut subscription = [0; 16];
+        peer.read_exact(&mut subscription).await.unwrap();
+        assert_eq!(
+            subscription,
+            [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let before = session.copy_region(AREA).unwrap();
+
+        peer.write_all(&adaptive_dct_update(REFINEMENT))
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 2, .. })
+        ));
+        let refined = session.copy_region(AREA).unwrap();
+        assert_ne!(refined, before);
+        assert_eq!(&refined[..4], &[125, 129, 134, 255]);
+        let mut unexpected = [0; 1];
+        assert!(
+            timeout(Duration::from_millis(35), peer.read_exact(&mut unexpected))
+                .await
+                .is_err()
+        );
+
+        // Cursor and refinement rectangles can arrive in the same update.
+        let mut mixed = adaptive_dct_update(SECOND_REFINEMENT);
+        mixed[3] = 2;
+        mixed.extend_from_slice(&apple_cursor_update(1, 1, &[191; 20])[4..]);
+        peer.write_all(&mixed).await.unwrap();
+        assert!(matches!(session.next_event().await, Some(Event::Cursor(_))));
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 3, .. })
+        ));
+        assert_eq!(
+            &session.copy_region(AREA).unwrap()[..4],
+            &[126, 126, 126, 255]
+        );
+        assert!(
+            timeout(Duration::from_millis(35), peer.read_exact(&mut unexpected))
+                .await
+                .is_err()
+        );
+
+        // Base updates and quantisation tables still advance the request flow.
+        let incremental = [3, 1, 0, 0, 0, 0, 0, 8, 0, 8];
+        peer.write_all(&adaptive_dct_update(BASE)).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 4, .. })
+        ));
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, incremental);
+        let mut tables = vec![0, 0, 0, 1];
+        tables.extend(dct_table_rectangle());
+        peer.write_all(&tables).await.unwrap();
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, incremental);
+
+        // A refinement failure still renegotiates encodings and requests a full frame.
+        peer.write_all(&adaptive_dct_update(&[1, 1, 1]))
+            .await
+            .unwrap();
+        assert!(!read_encodings(&mut peer).await.contains(&1011));
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, full);
+        peer.read_exact(&mut subscription).await.unwrap();
+        assert_eq!(subscription[0], 9);
+        session.disconnect().await;
+    })
+    .await
+    .unwrap();
+}

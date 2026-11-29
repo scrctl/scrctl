@@ -1424,7 +1424,7 @@ async fn reader_task<R>(
         match message {
             Ok(message) => {
                 if message != ServerMessage::Other
-                    && !(pull_bootstrapped && message == ServerMessage::CursorOnly)
+                    && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly)
                 {
                     if (!auto_update_armed || pull)
                         && !frame_interval.is_zero()
@@ -1541,7 +1541,7 @@ impl ReaderState {
 #[derive(PartialEq, Eq)]
 enum ServerMessage {
     Framebuffer,
-    CursorOnly,
+    CursorOrRefinementOnly,
     Other,
 }
 
@@ -1846,7 +1846,7 @@ where
     let mut resized = None;
     let mut layout = None;
     let mut received_dct_tables = false;
-    let mut cursor_only = rect_count != 0;
+    let mut cursor_or_refinement_only = rect_count != 0;
 
     for _ in 0..rect_count {
         fill_buffer(read, &mut state.buffer, 12).await?;
@@ -1867,9 +1867,13 @@ where
             break;
         }
 
-        cursor_only &= matches!(
+        cursor_or_refinement_only &= matches!(
             encoding,
-            Encoding::AppleCursor | Encoding::Cursor | Encoding::XCursor | Encoding::PointerPos
+            Encoding::AppleAdaptiveDct
+                | Encoding::AppleCursor
+                | Encoding::Cursor
+                | Encoding::XCursor
+                | Encoding::PointerPos
         );
 
         if encoding == Encoding::DesktopSize {
@@ -2031,6 +2035,8 @@ where
             fill_buffer(read, &mut state.buffer, length).await?;
             data.extend_from_slice(&state.buffer[..length]);
             state.buffer.advance(length);
+            let refinement = data.get(4) == Some(&1);
+            cursor_or_refinement_only &= refinement && state.dct_active;
             if !state.dct_active {
                 continue;
             }
@@ -2055,7 +2061,7 @@ where
                     width,
                     height,
                 };
-                let prepared = if data.get(4) == Some(&1) {
+                let prepared = if refinement {
                     let visible = framebuffer.lock().map_err(|_| SessionError::Closed)?;
                     decoder.prepare_refinement(rect, visible.pixels())
                 } else {
@@ -2097,6 +2103,7 @@ where
                 }
             }
             if failed {
+                cursor_or_refinement_only = false;
                 state.dct = None;
                 state.dct_active = false;
                 state.dct_failed = true;
@@ -2207,8 +2214,8 @@ where
             .map_err(|_| SessionError::Closed)?;
     }
 
-    Ok(if cursor_only {
-        ServerMessage::CursorOnly
+    Ok(if cursor_or_refinement_only {
+        ServerMessage::CursorOrRefinementOnly
     } else {
         ServerMessage::Framebuffer
     })
