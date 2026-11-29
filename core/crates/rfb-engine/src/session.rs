@@ -1477,10 +1477,10 @@ async fn reader_task<R>(
                     if arm_auto {
                         packet.extend_from_slice(&requests.apple_auto_request(requests.area(size)));
                     }
-                    if !packet.is_empty() {
-                        if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
-                            break;
-                        }
+                    if !packet.is_empty()
+                        && commands.send(WriteCommand::Bytes(packet)).await.is_err()
+                    {
+                        break;
                     }
                     if request_pixels {
                         last_request = Some(std::time::Instant::now());
