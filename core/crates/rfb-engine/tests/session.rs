@@ -1782,3 +1782,61 @@ async fn apple_on_demand_applies_refinements_without_requesting_another_frame() 
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn apple_switches_frame_delivery_on_the_same_stream() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut server) = duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut config = SessionConfig::new("mock", 5900);
+            config.apple_session = true;
+            config.local_cursor = true;
+            config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
+            Session::connect_stream(client, config).await.unwrap()
+        });
+        perform_apple_handshake(&mut server).await;
+        read_setup(&mut server).await;
+        let session = task.await.unwrap();
+        let pixels = raw_update();
+        let full = [3, 0, 0, 0, 0, 0, 0, 2, 0, 2];
+        let push = [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2];
+        let cursor = [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut request = [0; 10];
+        let mut auto = [0; 16];
+
+        server.write_all(&pixels).await.unwrap();
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, full);
+        server.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto, cursor);
+
+        session
+            .set_apple_frame_updates(AppleFrameUpdateMode::ServerDriven)
+            .await
+            .unwrap();
+        server.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto, push);
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, full);
+        server.write_all(&pixels).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(30), server.read_exact(&mut request))
+                .await
+                .is_err()
+        );
+
+        session
+            .set_apple_frame_updates(AppleFrameUpdateMode::OnDemand)
+            .await
+            .unwrap();
+        server.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto, cursor);
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, full);
+        server.write_all(&pixels).await.unwrap();
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 2, 0, 2]);
+    })
+    .await
+    .unwrap();
+}

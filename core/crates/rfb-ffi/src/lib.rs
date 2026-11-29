@@ -814,6 +814,19 @@ impl RemoteSession {
         self.session.set_quality(level).await.map_err(to_failure)
     }
 
+    /// Changes Apple's frame subscription without reconnecting.
+    pub async fn set_on_demand_updates(&self, enabled: bool) -> Result<(), SessionFailure> {
+        let mode = if enabled {
+            AppleFrameUpdateMode::OnDemand
+        } else {
+            AppleFrameUpdateMode::ServerDriven
+        };
+        self.session
+            .set_apple_frame_updates(mode)
+            .await
+            .map_err(to_failure)
+    }
+
     /// Reports whether the session negotiated Apple's RFB 3.889 variant.
     pub fn is_apple_remote(&self) -> bool {
         self.session.is_apple_remote()

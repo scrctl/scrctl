@@ -21,7 +21,7 @@ use rfb_proto::messages::{
 use rfb_proto::pixel_format::PixelFormat;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::apple_cursor::AppleCursorCache;
@@ -492,8 +492,14 @@ fn apple_auto_update_request(rect: Rect, interval_us: u32) -> [u8; 16] {
     packet
 }
 
+struct FrameUpdateChange {
+    mode: AppleFrameUpdateMode,
+    applied: oneshot::Sender<()>,
+}
+
 /// A connected RFB session.
 pub struct Session {
+    frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
     framebuffer: Arc<Mutex<Framebuffer>>,
@@ -648,6 +654,7 @@ impl Session {
         let bytes_read = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let (frame_update_changes, mode_changes) = mpsc::channel(1);
 
         let writer = tokio::spawn(writer_task(write_half, command_rx));
 
@@ -683,6 +690,7 @@ impl Session {
             name.clone(),
             std::time::Duration::from_millis(u64::from(config.frame_interval_ms)),
             frame_requests.clone(),
+            mode_changes,
             displays.clone(),
             apple_session,
             config.adaptive_dct && apple_session,
@@ -692,6 +700,7 @@ impl Session {
         ));
 
         let session = Self {
+            frame_update_changes,
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
             framebuffer,
@@ -984,6 +993,24 @@ impl Session {
         self.send(packet).await?;
         requests.viewport = rect;
         Ok(())
+    }
+
+    /// Changes Apple's framebuffer subscription on this connection.
+    pub async fn set_apple_frame_updates(
+        &self,
+        mode: AppleFrameUpdateMode,
+    ) -> Result<(), SessionError> {
+        if !self.apple_session || !self.frame_requests.lock().await.local_cursor {
+            return Err(SessionError::InvalidInput(
+                "Apple frame update switching is unavailable",
+            ));
+        }
+        let (applied, result) = oneshot::channel();
+        self.frame_update_changes
+            .send(FrameUpdateChange { mode, applied })
+            .await
+            .map_err(|_| SessionError::Closed)?;
+        result.await.map_err(|_| SessionError::Closed)
     }
 
     /// Applies a fixed Tight JPEG quality in this session. It replaces
@@ -1296,6 +1323,7 @@ async fn reader_task<R>(
     name: String,
     frame_interval: std::time::Duration,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
+    mut mode_changes: mpsc::Receiver<FrameUpdateChange>,
     displays: Arc<Mutex<AppleDisplayState>>,
     apple_session: bool,
     adaptive_dct: bool,
@@ -1347,7 +1375,7 @@ async fn reader_task<R>(
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
     let mut auto_update_armed = false;
-    let pull = apple_session
+    let mut pull = apple_session
         && frame_requests.lock().await.apple_frame_updates == AppleFrameUpdateMode::OnDemand;
     let pull_retry_interval = APPLE_PULL_RETRY_INTERVAL.max(frame_interval);
     let pull_retry_deadline = tokio::time::sleep(pull_retry_interval);
@@ -1356,7 +1384,10 @@ async fn reader_task<R>(
     'read: loop {
         let message = {
             let mut waiting_for_dct = initial_dct_pending && sequence == 0;
-            let bytes_at_boundary = (pull_bootstrapped && state.buffer.is_empty())
+            let has_frame = sequence > 0;
+            let bytes_at_boundary = state
+                .buffer
+                .is_empty()
                 .then(|| bytes_read.load(Ordering::Relaxed));
             let receive = read_message(&mut read, &mut state, &events, &mut sequence);
             tokio::pin!(receive);
@@ -1365,6 +1396,34 @@ async fn reader_task<R>(
             loop {
                 tokio::select! {
                     message = &mut receive => break message,
+                    Some(change) = mode_changes.recv() => {
+                        let mut requests = frame_requests.lock().await;
+                        if change.mode != requests.apple_frame_updates {
+                            requests.apple_frame_updates = change.mode;
+                            pull = change.mode == AppleFrameUpdateMode::OnDemand;
+                            pull_bootstrapped = pull && has_frame;
+                            if auto_update_armed {
+                                let size = {
+                                    let framebuffer = framebuffer.lock().expect("framebuffer lock");
+                                    (framebuffer.width(), framebuffer.height())
+                                };
+                                let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
+                                packet.extend_from_slice(&requests.request(false, size));
+                                if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
+                                    break 'read;
+                                }
+                                last_request = Some(std::time::Instant::now());
+                                last_request_size = size;
+                                auto_update_deadline.as_mut().reset(
+                                    tokio::time::Instant::now() + APPLE_UPDATE_REARM_INTERVAL,
+                                );
+                            }
+                            pull_retry_deadline.as_mut().reset(
+                                tokio::time::Instant::now() + pull_retry_interval,
+                            );
+                        }
+                        let _ = change.applied.send(());
+                    }
                     _ = &mut initial_frame_deadline, if waiting_for_dct => {
                         waiting_for_dct = false;
                         initial_dct_pending = false;
