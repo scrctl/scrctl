@@ -35,6 +35,9 @@ use crate::quality::AdaptiveQuality;
 const EVENT_CHANNEL_CAPACITY: usize = 32;
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const APPLE_UPDATE_REARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+// Apple may consume an incremental request without returning a frame when
+// the only dirty area lies outside the viewport.
+const APPLE_PULL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const READ_CHUNK: usize = 64 * 1024;
 const MAX_CUT_TEXT_LEN: usize = 16 * 1024 * 1024;
 
@@ -103,7 +106,7 @@ pub enum AppleFrameUpdateMode {
     /// Enable Apple's continuous updates when local cursor support is active.
     #[default]
     ServerDriven,
-    /// Request the next update after decoding and publishing the previous one.
+    /// Pull pixels after decoding each update and subscribe separately to cursor shapes.
     OnDemand,
 }
 
@@ -457,14 +460,31 @@ impl FrameRequests {
         framebuffer_update_request(incremental, rect.x, rect.y, rect.width, rect.height)
     }
 
-    fn apple_auto_request(&self, size: (u16, u16)) -> [u8; 16] {
-        apple_auto_update_request(self.area(size))
+    fn apple_auto_request(&self, area: Rect) -> [u8; 16] {
+        match self.apple_frame_updates {
+            AppleFrameUpdateMode::ServerDriven => apple_auto_update_request(area, 0),
+            AppleFrameUpdateMode::OnDemand => {
+                // An empty area keeps cursor messages enabled without subscribing
+                // to the viewport. Some Macs pad it to a small pixel tile, so
+                // put a lower bound on the interval between unsolicited tiles.
+                apple_auto_update_request(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                    10_000_000,
+                )
+            }
+        }
     }
 }
 
-fn apple_auto_update_request(rect: Rect) -> [u8; 16] {
-    // Apple AutoFrameBufferUpdate, version 1, enabled (selector zero).
+fn apple_auto_update_request(rect: Rect, interval_us: u32) -> [u8; 16] {
+    // Apple AutoFrameBufferUpdate, version 1.
     let mut packet = [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    packet[4..8].copy_from_slice(&interval_us.to_be_bytes());
     packet[8..10].copy_from_slice(&rect.x.to_be_bytes());
     packet[10..12].copy_from_slice(&rect.y.to_be_bytes());
     packet[12..14].copy_from_slice(&rect.width.to_be_bytes());
@@ -959,7 +979,7 @@ impl Session {
         let mut packet =
             framebuffer_update_request(false, area.x, area.y, area.width, area.height).to_vec();
         if requests.apple_auto_update {
-            packet.extend_from_slice(&apple_auto_update_request(area));
+            packet.extend_from_slice(&requests.apple_auto_request(area));
         }
         self.send(packet).await?;
         requests.viewport = rect;
@@ -1327,10 +1347,17 @@ async fn reader_task<R>(
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
     let mut auto_update_armed = false;
+    let pull = apple_session
+        && frame_requests.lock().await.apple_frame_updates == AppleFrameUpdateMode::OnDemand;
+    let pull_retry_interval = APPLE_PULL_RETRY_INTERVAL.max(frame_interval);
+    let pull_retry_deadline = tokio::time::sleep(pull_retry_interval);
+    tokio::pin!(pull_retry_deadline);
 
     'read: loop {
         let message = {
             let mut waiting_for_dct = initial_dct_pending && sequence == 0;
+            let bytes_at_boundary = (pull_bootstrapped && state.buffer.is_empty())
+                .then(|| bytes_read.load(Ordering::Relaxed));
             let receive = read_message(&mut read, &mut state, &events, &mut sequence);
             tokio::pin!(receive);
             // Keep polling the same read after a timer fires. It may have
@@ -1363,7 +1390,7 @@ async fn reader_task<R>(
                             let framebuffer = framebuffer.lock().expect("framebuffer lock");
                             (framebuffer.width(), framebuffer.height())
                         };
-                        let packet = requests.apple_auto_request(size).to_vec();
+                        let packet = requests.apple_auto_request(requests.area(size)).to_vec();
                         if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                             break 'read;
                         }
@@ -1371,13 +1398,35 @@ async fn reader_task<R>(
                             tokio::time::Instant::now() + APPLE_UPDATE_REARM_INTERVAL,
                         );
                     }
+                    _ = &mut pull_retry_deadline, if pull_bootstrapped => {
+                        // Only renew a request while idle at the message boundary.
+                        // Receiving a partial update must not build a queue of pulls.
+                        if bytes_at_boundary == Some(bytes_read.load(Ordering::Relaxed)) {
+                            let requests = frame_requests.lock().await;
+                            let size = {
+                                let framebuffer = framebuffer.lock().expect("framebuffer lock");
+                                (framebuffer.width(), framebuffer.height())
+                            };
+                            let packet = requests.request(true, size).to_vec();
+                            if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
+                                break 'read;
+                            }
+                            last_request = Some(std::time::Instant::now());
+                            last_request_size = size;
+                        }
+                        pull_retry_deadline.as_mut().reset(
+                            tokio::time::Instant::now() + pull_retry_interval,
+                        );
+                    }
                 }
             }
         };
         match message {
-            Ok(needs_request) => {
-                if needs_request {
-                    if !auto_update_armed
+            Ok(message) => {
+                if message != ServerMessage::Other
+                    && !(pull_bootstrapped && message == ServerMessage::CursorOnly)
+                {
+                    if (!auto_update_armed || pull)
                         && !frame_interval.is_zero()
                         && let Some(last) = last_request
                     {
@@ -1412,11 +1461,7 @@ async fn reader_task<R>(
                         Vec::new()
                     };
                     let apple_layout = std::mem::take(&mut state.apple_layout_received);
-                    // Advertise and decode cursor shapes in both delivery modes.
-                    let pull = requests.apple_session
-                        && requests.apple_frame_updates == AppleFrameUpdateMode::OnDemand;
-                    let start_auto =
-                        !pull && !auto_update_armed && requests.local_cursor && sequence > 0;
+                    let start_auto = !auto_update_armed && requests.local_cursor && sequence > 0;
                     let arm_auto = start_auto || (auto_update_armed && (apple_layout || changed));
                     // The first Apple update may cover only part of the screen.
                     // Refresh the full viewport once, and again if its size changes.
@@ -1425,18 +1470,26 @@ async fn reader_task<R>(
                     pull_bootstrapped |= pull && sequence > 0;
                     let full_refresh =
                         std::mem::take(&mut state.full_refresh) || arm_auto || pull_refresh;
-                    if full_refresh || !auto_update_armed {
+                    let request_pixels = full_refresh || pull || !auto_update_armed;
+                    if request_pixels {
                         packet.extend_from_slice(&requests.request(!full_refresh, size));
                     }
                     if arm_auto {
-                        packet.extend_from_slice(&requests.apple_auto_request(size));
+                        packet.extend_from_slice(&requests.apple_auto_request(requests.area(size)));
                     }
                     if !packet.is_empty() {
                         if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                             break;
                         }
+                    }
+                    if request_pixels {
                         last_request = Some(std::time::Instant::now());
                         last_request_size = size;
+                        if pull {
+                            pull_retry_deadline
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + pull_retry_interval);
+                        }
                     }
                     if arm_auto {
                         auto_update_armed = true;
@@ -1485,12 +1538,19 @@ impl ReaderState {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ServerMessage {
+    Framebuffer,
+    CursorOnly,
+    Other,
+}
+
 async fn read_message<R>(
     read: &mut R,
     state: &mut ReaderState,
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
-) -> Result<bool, SessionError>
+) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
 {
@@ -1499,7 +1559,7 @@ where
     state.buffer.advance(1);
 
     match message_type {
-        0 => handle_framebuffer_update(read, state, events, sequence).await?,
+        0 => return handle_framebuffer_update(read, state, events, sequence).await,
         1 => skip_colour_map(read, state).await?,
         2 => {
             events
@@ -1580,7 +1640,7 @@ where
         _ => return Err(SessionError::Protocol("unknown server message")),
     }
 
-    Ok(message_type == 0)
+    Ok(ServerMessage::Other)
 }
 
 const APPLE_DISPLAY_RECORD_LEN: usize = 28;
@@ -1774,7 +1834,7 @@ async fn handle_framebuffer_update<R>(
     state: &mut ReaderState,
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
-) -> Result<(), SessionError>
+) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
 {
@@ -1786,6 +1846,7 @@ where
     let mut resized = None;
     let mut layout = None;
     let mut received_dct_tables = false;
+    let mut cursor_only = rect_count != 0;
 
     for _ in 0..rect_count {
         fill_buffer(read, &mut state.buffer, 12).await?;
@@ -1805,6 +1866,11 @@ where
         if encoding == Encoding::LastRect {
             break;
         }
+
+        cursor_only &= matches!(
+            encoding,
+            Encoding::AppleCursor | Encoding::Cursor | Encoding::XCursor | Encoding::PointerPos
+        );
 
         if encoding == Encoding::DesktopSize {
             {
@@ -2141,7 +2207,11 @@ where
             .map_err(|_| SessionError::Closed)?;
     }
 
-    Ok(())
+    Ok(if cursor_only {
+        ServerMessage::CursorOnly
+    } else {
+        ServerMessage::Framebuffer
+    })
 }
 
 /// Parses the screen entries of an ExtendedDesktopSize payload (the bytes

@@ -1334,47 +1334,87 @@ async fn apple_cursor_updates_continue_after_unchanged_layout() {
 async fn apple_on_demand_requests_follow_complete_updates_and_keep_cursor_shapes() {
     timeout(Duration::from_secs(3), async {
         let (client, mut server) = duplex(4096);
+        let (change_viewport, viewport_ready) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             perform_apple_handshake(&mut server).await;
             assert!(read_setup(&mut server).await.contains(&1104));
 
-            let first_update = raw_update();
-            let last_byte = first_update.len() - 1;
-            server.write_all(&first_update[..last_byte]).await.unwrap();
+            let pixels = raw_update();
+            server.write_all(&pixels).await.unwrap();
             let mut request = [0; 10];
-            assert!(
-                timeout(Duration::from_millis(25), server.read_exact(&mut request))
-                    .await
-                    .is_err()
-            );
-            server.write_all(&first_update[last_byte..]).await.unwrap();
             let full = [3, 0, 0, 0, 0, 0, 0, 2, 0, 2];
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(request, full);
+            let mut auto = [0; 16];
+            let cursor_subscription = [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+            server.read_exact(&mut auto).await.unwrap();
+            assert_eq!(auto, cursor_subscription);
 
-            let incremental = [3, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+            // Neither cursor shape consumes the full request in flight.
+            server
+                .write_all(&apple_cursor_update(1, 0, &[255; 20]))
+                .await
+                .unwrap();
+            server
+                .write_all(&apple_cursor_update(2, 1, &[127; 20]))
+                .await
+                .unwrap();
             let mut byte = [0];
             assert!(
                 timeout(Duration::from_millis(25), server.read_exact(&mut byte))
                     .await
                     .is_err()
             );
-            for update in [
-                apple_cursor_update(1, 0, &[255; 20]),
-                apple_cursor_update(2, 1, &[127; 20]),
-                apple_layout_update(),
-                apple_cursor_update(1, 0, &[]),
-            ] {
-                server.write_all(&update).await.unwrap();
-                server.read_exact(&mut request).await.unwrap();
-                assert_eq!(request, incremental);
-            }
+
+            // Even the idle retry must wait while a pixel update is incomplete.
+            let last_byte = pixels.len() - 1;
+            server.write_all(&pixels[..last_byte]).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(300), server.read_exact(&mut byte))
+                    .await
+                    .is_err()
+            );
+            server.write_all(&pixels[last_byte..]).await.unwrap();
+            let incremental = [3, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, incremental);
+
+            // Once idle, a new incremental request can recover a pull the server dropped.
+            assert!(
+                timeout(Duration::from_millis(100), server.read_exact(&mut byte))
+                    .await
+                    .is_err()
+            );
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, incremental);
+
+            // A session transition can clear the subscription without changing the size.
+            server.write_all(&apple_layout_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, full);
+            server.read_exact(&mut auto).await.unwrap();
+            assert_eq!(auto, cursor_subscription);
+            server
+                .write_all(&apple_cursor_update(1, 0, &[]))
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(25), server.read_exact(&mut byte))
+                    .await
+                    .is_err()
+            );
 
             let mut resize = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 2];
             resize.extend_from_slice(&(-223i32).to_be_bytes());
             server.write_all(&resize).await.unwrap();
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 3, 0, 2]);
+
+            change_viewport.send(()).unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [3, 0, 0, 1, 0, 0, 0, 1, 0, 2]);
+            server.read_exact(&mut auto).await.unwrap();
+            assert_eq!(auto, cursor_subscription);
         });
         let mut config = SessionConfig::new("mock", 5900);
         config.apple_session = true;
@@ -1390,6 +1430,16 @@ async fn apple_on_demand_requests_follow_complete_updates_and_keep_cursor_shapes
             }
         }
         assert_eq!(hotspots, [0, 1, 0]);
+        viewport_ready.await.unwrap();
+        session
+            .set_viewport(Some(Rect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 2,
+            }))
+            .await
+            .unwrap();
         peer.await.unwrap();
     })
     .await
