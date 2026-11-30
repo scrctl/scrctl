@@ -392,6 +392,24 @@ Core `1bc852e` uses two 11-bit lookup tables (16 KiB combined) to consume up to 
 
 Two independent uninstrumented release runs alternated versions in ABBA order, 12 passes per version per run. Median wall time fell by 9.59% and 5.20% respectively, and decode-thread CPU time fell by 8.27% and 5.97%. Each run checked complete BGRA output after every rectangle: 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. A separate three-run profile of the paired implementation still ranked coefficient decoding first in each run (40.3%, 47.2%, 40.6%).
 
+### Experimental GPU replay on M2 Max and Adreno 740
+
+Against Core `1bc852e`, keep the CPU bitstream reader, predictors and refinement history. For each full-desktop rectangle gather command-5 dequantised coefficients, then submit one integer inverse-transform and constant-chroma kernel. The direct-output variant writes clipped BGRA pixels at screen coordinates into a CPU/GPU-shared framebuffer. CPU-dependent repeat/above copies execute in stream order after the fence. Both prototypes are standalone benchmarks for the fixed corpus. They do not implement a production GPU session backend or app presentation.
+
+Compare baseline and candidate in one release binary, alternating ABBA 12 passes per implementation per run. Every independent run checks the entire framebuffer after each of the 49 rectangles (997,549,056 bytes, FNV-1a `7a5a3921fed9b97f`). Device setup and file I/O are excluded; input staging, queue submission, waiting, and completing CPU framebuffer operations are included. Wall times are pooled medians, and thread CPU covers the calling decoder thread.
+
+| Direct framebuffer | M2 Max CPU → Metal | Xiaomi 13 Ultra CPU → Vulkan |
+| --- | ---: | ---: |
+| Independent runs | 3 | 2 |
+| Full decoder wall time (ms) | 561.64 → 427.74 | 769.61 → 796.28 |
+| Decode thread CPU (ms) | 506.96 → 325.37 | 765.36 → 626.65 |
+| Per-rectangle P90 (ms) | 14.87 → 12.99 | 15.49 → 17.05 |
+| GPU command time / host submit through completion (ms per 49) | 20.03 / 60.96 | 117.72 / 172.55 |
+
+On the Mac, per-run wall time reductions were 20.6%, 40.9% and 24.3%, with considerable baseline scheduling variation. An earlier Metal variant wrote linear tiles into a shared buffer and copied them into the framebuffer on CPU; its own paired run improved wall time by 9.6%. On Xiaomi both direct-output Vulkan runs regressed in wall time (3.4% and 3.6%) despite lower thread CPU time.
+
+Separately, an on-device Vulkan stage replay on Xiaomi checked 3,498,070 command-5 tiles from all 49 rectangles (895,505,920 BGRA bytes). Across rectangles the median GPU-only duration was 2.46 ms, and the median with mapped upload, fence and host readback was 5.63 ms. In three large rectangles the CPU-only reference stage took 5.18–5.31 ms. The direct framebuffer removes the tile readback step, but still waits once per rectangle to return a CPU-readable image. Final display texture, compositor, network latency, other rectangle mixes and iPhone GPU performance were not measured. Reproduction sources and raw summaries are stored locally in `build/codec-replay-ee26118/handoff/gpu-1bc852e`.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
