@@ -329,6 +329,23 @@ The optimized decoder finished first in 11 of 12 adjacent wall-time pairs. Threa
 
 The Android and Apple GUI pins were separately updated to `899f028` and installed with their normal app data preserved (Xiaomi build 117, version name `core899`; iPhone build 381). The Xiaomi pre-update live comparison preceded charging, while the updated runs occurred on external power with different initial receive queues. No matched-power live latency delta was established; no new iPhone live measurement was run.
 
+### Reusing type-0 coefficients on Apple M2 Max
+
+Compare `899f028` with `39c0584` using the same decoder-only workload above. The 49 rectangles contain 3,905,888 tiles, of which 3,498,070 use command 5. In a separate instrumented run, sample 54,675 such tiles with a rotating sampling offset. Within the four timed stages of that command, coefficient parsing and preparing its planes accounted for 47.3% of sampled time, storing the refinement base 14.0%, inverse transform and color conversion 29.6%, and framebuffer writeback 9.0%. These are within-command proportions, with instrumentation overhead. After optimization the first stage remained the largest (42.3%), followed by transform and conversion (35.2%).
+
+Reuse a single coefficient array throughout the rectangle and preserve the three DC predictors. Reset the 63 luma AC slots for each new coefficient tile. Store refinement luma in natural order and apply the zigzag index when the refinement stream visits a coefficient. A unit test checks that a new block clears prior ACs while the previous block retains its independently refinable base.
+
+Two separate runs of the same Release comparison executable used repeating ABBA order, with 12 passes per implementation in each comparison. Pooled medians over the 24 passes per version:
+
+| Metric | `899f028` | `39c0584` |
+|---|---:|---:|
+| Decode wall time, 49 rectangles | 867.54 ms | 749.81 ms |
+| Decode-thread CPU time | 816.01 ms | 684.39 ms |
+| Source pixel throughput | 287.46 MP/s | 332.60 MP/s |
+| Single-rectangle P90 (median of pass P90s) | 20.44 ms | 18.83 ms |
+
+Both runs checked every complete framebuffer against the reference after each rectangle. All 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. Wall-time improvement was 16.5% and 11.8% in the two comparisons separately. Measurements cover base rectangles on this fixed corpus.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
