@@ -582,7 +582,7 @@ struct DiagnosticCounters {
     coalesced_updates: AtomicU64,
     live_pause_count: AtomicU64,
     pixel_encoding_times: Mutex<[Option<std::time::Instant>; PIXEL_ENCODINGS.len()]>,
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     socket: Mutex<Option<std::os::fd::OwnedFd>>,
 }
 
@@ -591,13 +591,13 @@ impl DiagnosticCounters {
         if !self.enabled.load(Ordering::Relaxed) {
             return None;
         }
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
         let pending_tcp_bytes = self
             .socket
             .lock()
             .ok()
             .and_then(|socket| rustix::io::ioctl_fionread(socket.as_ref()?).ok());
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
         let pending_tcp_bytes = None;
         Some(FrameDiagnostics {
             received_updates: self.received.load(Ordering::Relaxed),
@@ -832,7 +832,7 @@ impl Session {
             rfb_io::connect_ssh(&ssh_config).await?
         } else {
             let stream = rfb_io::connect_tcp(&config.host, config.port).await?;
-            #[cfg(any(target_os = "android", target_os = "ios"))]
+            #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
             {
                 use std::os::fd::AsFd as _;
                 // The duplicate permits a once-per-snapshot FIONREAD without
@@ -1045,7 +1045,7 @@ impl Session {
     /// A stalled TCP peer must not keep the transport alive indefinitely.
     pub async fn disconnect(&self) {
         self.reader.abort();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
         if let Ok(mut socket) = self.diagnostics.socket.lock() {
             socket.take();
         }
