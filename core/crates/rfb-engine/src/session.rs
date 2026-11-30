@@ -222,14 +222,14 @@ pub struct DisplayScreen {
     pub flags: u32,
 }
 
-/// Pixel origin of a display in the server's desktop space. Apple's `0x451`
-/// records keep the origin even when a single display is being viewed, and the
-/// server expects pointer events in that same space.
+/// Pixel origin from Apple's `0x451` display layout. For a selected
+/// display with scaled backing pixels, the server applies its own transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisplayOrigin {
     id: u32,
     x: i32,
     y: i32,
+    scaled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2401,6 +2401,10 @@ where
                             id: display.id,
                             x: i32::from(display.pixel_rect.left),
                             y: i32::from(display.pixel_rect.top),
+                            scaled: (1..display.pixel_rect.width())
+                                .contains(&display.point_rect.width())
+                                || (1..display.pixel_rect.height())
+                                    .contains(&display.point_rect.height()),
                         })
                         .collect();
                     if let Some(selected) = displays.selected
@@ -2845,11 +2849,9 @@ fn clamp_rect(rect: Rect, width: u16, height: u16) -> Option<Rect> {
     })
 }
 
-/// Maps a framebuffer-local pointer position into the desktop space Apple's
-/// encrypted pointer events use while one display is selected. VNCKit sends the
-/// display's absolute pixel rect (`0x451` origin plus the in-display offset),
-/// so the origin has to be added back after the framebuffer shrank to that
-/// display.
+/// Maps a single-screen pointer event into the coordinate space required by
+/// Apple Screen Sharing. On a scaled display, the server expects local backing
+/// pixels and applies the display's scale and origin itself.
 fn apple_desktop_pointer(
     x: u16,
     y: u16,
@@ -2862,6 +2864,9 @@ fn apple_desktop_pointer(
     let Some(origin) = origins.iter().find(|origin| origin.id == selected) else {
         return (x, y);
     };
+    if origin.scaled {
+        return (x, y);
+    }
     // Apple's message stores each coordinate in 16 bits; displays left of or
     // above the primary one carry negative desktop coordinates, which VNCKit
     // also sends as wrapped 16-bit values.
@@ -3000,16 +3005,23 @@ mod tests {
     #[test]
     fn maps_pointer_into_selected_display_space() {
         let origins = [
-            DisplayOrigin { id: 1, x: 0, y: 0 },
+            DisplayOrigin {
+                id: 1,
+                x: 0,
+                y: 0,
+                scaled: false,
+            },
             DisplayOrigin {
                 id: 2,
                 x: 6016,
                 y: 0,
+                scaled: false,
             },
             DisplayOrigin {
                 id: 3,
                 x: 0,
                 y: 3384,
+                scaled: false,
             },
         ];
 
@@ -3037,11 +3049,31 @@ mod tests {
     }
 
     #[test]
+    fn sends_single_scaled_display_pointer_in_local_pixels() {
+        let origins = [DisplayOrigin {
+            id: 1,
+            x: 1904,
+            y: 3384,
+            scaled: true,
+        }];
+
+        assert_eq!(
+            apple_desktop_pointer(1028, 642, Some(1), &origins),
+            (1028, 642)
+        );
+        assert_eq!(
+            apple_desktop_pointer(4111, 2569, Some(1), &origins),
+            (4111, 2569)
+        );
+    }
+
+    #[test]
     fn wraps_negative_display_origin() {
         let origins = [DisplayOrigin {
             id: 4,
             x: -1920,
             y: -1080,
+            scaled: false,
         }];
         assert_eq!(
             apple_desktop_pointer(5, 7, Some(4), &origins),
