@@ -265,6 +265,32 @@ half-width was typically 0.35–0.36 s on Xiaomi and ranged from 0.29 to
 0.82 s on iPhone. A single replay per build and those capture windows cannot
 establish a repeatable end-to-end latency improvement.
 
+### Mobile pixel export and presentation
+
+Core `bd2bdb4` adds a bulk pixel return path. Both accessors use the same decoded BGRA bytes and the same optional byte-sequence wire format. The old accessors remain available. On Xiaomi 13 Ultra and iPhone 13 mini, compare the old UniFFI converter to the committed return implementation with identical input and byte-for-byte output checks. Alternate both orders; discard 8 warm-ups and time 40 samples. For a 10,567,840-byte region:
+
+| Device | Packing P50, old → bulk | Packing P90, old → bulk | Effective output at P50 |
+|---|---:|---:|---:|
+| Xiaomi 13 Ultra | 15.970 → 4.714 ms | 16.241 → 4.955 ms | 0.66 → 2.24 GB/s |
+| iPhone 13 mini | 5.484 → 1.250 ms | 5.734 → 1.297 ms | 1.93 → 8.46 GB/s |
+
+Rates use decimal bytes. These figures isolate return-buffer construction. Framebuffer locking, downsampling, codec work, network waits and presentation are outside this timer.
+
+For the live comparison, use a single mobile client, manual Live, High and the same numbered animation on the Mac's built-in 2056 × 1285-point Retina display. Verify Adaptive DCT during the run. On Xiaomi, compare complete viewport updates only. Median time inside the region accessor (including locking, sampling, packing and buffer release) fell from 29.83 to 7.64 ms. Median GUI processing through frame-event submission fell from 30.91 to 9.06 ms. Each build provided a separate instrumented run with per-frame logging. No source rectangles or source timings were forced in these live runs.
+
+On iPhone compare build 376 with build 378. To measure displayed age, match a numbered pixel marker in the Metal drawable with its presented-time callback. Both validation builds use the same one-row readback. Match the device and source clocks by timed round trips. Restrict the second comparison to source seconds 3–34, excluding host compilation near the end. At 100 ms observation intervals, visible image age P50 was 379 ms before and 339–356 ms after; P90 was 461–462 ms before and 406–407 ms after. Bounds reflect clock uncertainty. Distinct presentations were 20.45 and 22.00 per second, with a 50 ms P90 interval on both and a longest complete interval of about 167 ms on both. A second shorter comparison again found fresher frames, but the presentation rate moved in the opposite direction. Normal builds were also measured without readback: two baseline runs had sampled receive-queue P90 of 3.2 and 2.6 MB; two bulk runs had 3.0 and 3.0 MB. Queue readings are rounded diagnostics samples from each independent connection.
+
+On Xiaomi, also replay 49 captured 3008 × 1692 Adaptive DCT rectangles in their original order, reinitializing the decoder with the same cache seed every pass. Export the complete rectangle at 2× subsampling using two bands. Compare alternating old/bulk paths in ABBAAB order. Time decode, sample and pack separately, outside socket I/O and JNI/Bitmap rendering. Exclude checksum time. All six passes produced 249,387,264 pixel bytes with FNV-1a checksum `3ff1a1c1dd047913`.
+
+| Median of three passes (ms for 49 rectangles) | Old | Bulk |
+|---|---:|---:|
+| Adaptive DCT decode | 1539.16 | 1542.83 |
+| Sample framebuffer | 173.48 | 173.35 |
+| Pack returned bytes | 356.81 | 116.67 |
+| Total timed processing | 2075.73 | 1833.87 |
+
+Total output throughput increased from 120.1 to 136.0 MB/s (+13.2%). The stage medians are independent. Median per-pass P90 processing time per rectangle fell from 43.55 to 38.53 ms. This replay measures the fixed workload; source output rate and socket queue depth are separate live measurements.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
