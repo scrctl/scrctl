@@ -1092,6 +1092,59 @@ const fn ac_prefixes(early: bool) -> [AcPrefix; 256] {
 static EARLY_AC: [AcPrefix; 256] = ac_prefixes(true);
 static LATE_AC: [AcPrefix; 256] = ac_prefixes(false);
 
+// An entry consumes one short symbol, or two when the first advances one
+// position and both fit in the lookahead. Zero bits indicates a long code.
+#[derive(Clone, Copy)]
+#[repr(align(4))]
+struct AcGroup {
+    bits: u8,
+    advance: u8,
+    first: i8,
+    second: i8,
+}
+const GROUP_BITS: u8 = 11;
+
+const fn ac_groups(prefixes: &[AcPrefix; 256]) -> [AcGroup; 1 << GROUP_BITS] {
+    let mut groups = [AcGroup {
+        bits: 0,
+        advance: 0,
+        first: 0,
+        second: 0,
+    }; 1 << GROUP_BITS];
+    let mut i = 0;
+    while i < groups.len() {
+        let left = (i as u32) << (32 - GROUP_BITS);
+        let first = prefixes[(left >> 24) as usize];
+        let mut entry = AcGroup {
+            bits: first.bits,
+            advance: first.advance,
+            first: first.coefficient,
+            second: 0,
+        };
+        if first.advance == 1 {
+            let second = prefixes[((left << first.bits) >> 24) as usize];
+            if second.bits != 0 && first.bits + second.bits <= GROUP_BITS {
+                entry.bits += second.bits;
+                entry.advance += second.advance;
+                entry.second = second.coefficient;
+            }
+        }
+        groups[i] = entry;
+        i += 1;
+    }
+    groups
+}
+static EARLY_GROUPS: [AcGroup; 1 << GROUP_BITS] = ac_groups(&EARLY_AC);
+static LATE_GROUPS: [AcGroup; 1 << GROUP_BITS] = ac_groups(&LATE_AC);
+
+fn ac_step(position: usize, maximum: u8) -> i16 {
+    match (maximum < 15, position < usize::from(maximum)) {
+        (true, true) | (false, false) => 8,
+        (true, false) => 16,
+        (false, true) => 2,
+    }
+}
+
 /// Decodes a new tile's coefficients (`_decode_new_idct_coefficients`).
 fn decode_new_coefficients(
     reader: &mut BitReader<'_>,
@@ -1116,11 +1169,27 @@ fn decode_new_coefficients(
 
     let mut k = 1usize;
     while k < 64 {
-        let step = if maximum < 15 {
-            if k < usize::from(maximum) { 8 } else { 16 }
-        } else {
-            if k < usize::from(maximum) { 2 } else { 8 }
-        };
+        let step = ac_step(k, maximum);
+        // Positions 5 and 63 have no following position in the same grammar.
+        if k < 63 && k != 5 && reader.ensure(GROUP_BITS).is_ok() {
+            let index = (reader.window >> (64 - GROUP_BITS)) as usize;
+            let group = if k <= 5 {
+                EARLY_GROUPS[index]
+            } else {
+                LATE_GROUPS[index]
+            };
+            if group.bits != 0 {
+                reader.window <<= group.bits;
+                reader.available -= group.bits;
+                planes[ZIGZAG[k]] = i16::from((i16::from(group.first) * step) as i8);
+                // A single-symbol entry stores zero in the next, still clear slot.
+                // A paired entry may cross the quantisation threshold.
+                let next_step = ac_step(k + 1, maximum);
+                planes[ZIGZAG[k + 1]] = i16::from((i16::from(group.second) * next_step) as i8);
+                k += usize::from(group.advance);
+                continue;
+            }
+        }
         if reader.ensure(8).is_ok() {
             let index = (reader.window >> 56) as usize;
             let prefix = if k <= 5 {
@@ -1679,6 +1748,39 @@ mod tests {
             }
             for (symbol, expected) in table.iter().zip(specified) {
                 assert_eq!(symbol.bits != 0, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_ac_preserves_thresholds_grammar_boundaries_and_following_bits() {
+        for maximum in [0, 2, 5, 6, 14, 15, 16, 62, 63, 64, 255] {
+            for end in 1..=64 {
+                let mut bits = Bits::new();
+                bits.push(0b1000, 4); // Reuse chroma, first threshold, zero DC difference.
+                let mut expected = [0; 192];
+                for k in 1..end {
+                    let negative = k % 2 == 0;
+                    // Prefix 10, suffix value 1, sign: magnitude 3 in both grammars.
+                    bits.push(0b10, 2);
+                    bits.push(1, if k <= 5 { 2 } else { 1 });
+                    bits.push_bit(negative);
+                    let scaled = 3 * ac_step(k, maximum);
+                    expected[ZIGZAG[k]] = if negative { -scaled } else { scaled };
+                }
+                if end < 64 {
+                    bits.push(0b0010, 4);
+                }
+                bits.push(0b10101, 5);
+                let bytes = bits.bytes();
+                let mut reader = BitReader::new(&bytes);
+                let mut planes = [0; 192];
+                assert_eq!(
+                    decode_new_coefficients(&mut reader, &mut planes, maximum, 0),
+                    Ok(maximum)
+                );
+                assert_eq!(planes, expected);
+                assert_eq!(reader.read(5), Ok(0b10101));
             }
         }
     }
