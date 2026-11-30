@@ -1898,11 +1898,13 @@ async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
                 })
                 .unwrap();
             assert_eq!(&all[..4], &[125, 129, 134, 255]);
-            for row in all.chunks_exact(16 * 4) {
+            for row in all.as_chunks::<{ 16 * 4 }>().0 {
                 assert!(
                     row[8 * 4..]
-                        .chunks_exact(4)
-                        .all(|pixel| pixel == [40, 50, 60, 255])
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| *pixel == [40, 50, 60, 255])
                 );
             }
         }
