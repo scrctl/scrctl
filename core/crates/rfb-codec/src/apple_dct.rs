@@ -60,6 +60,7 @@ type TilePosition = (u16, u16);
 
 // Type 1 always refines the type-0 coefficients, even after another refinement.
 struct TileBase {
+    // Luma coefficients use the same natural order as the decoded plane.
     y: [i8; 64],
     cb: i8,
     cr: i8,
@@ -115,7 +116,7 @@ impl TileBase {
         planes[0] = i16::from(self.y[0]);
         let last = bits.read(6)? as usize;
         for k in 1..=last {
-            let prior = self.y[k];
+            let prior = self.y[ZIGZAG[k]];
             let within = k < usize::from(self.threshold);
             let value = if self.threshold >= 15 && within {
                 adjust_one(bits, prior)?
@@ -425,7 +426,7 @@ impl AdaptiveDctDecoder {
         let fb_tiles_x = u32::from(self.width).div_ceil(8);
         let fb_tiles_y = u32::from(self.height).div_ceil(8);
 
-        let mut prev: Planes = [0; 3 * 64];
+        let mut planes: Planes = [0; 3 * 64];
         let mut previous_threshold = None;
         let mut last_single = [0xFFu8; 4];
         let mut last_a = [0u8; 4];
@@ -520,21 +521,16 @@ impl AdaptiveDctDecoder {
                     }
                     5 => {
                         let duplicate = coefficients.read(1)? == 1;
-                        let planes = if duplicate {
-                            prev
-                        } else {
-                            let (planes, threshold) = decode_new_coefficients(
+                        if !duplicate {
+                            previous_threshold = Some(decode_new_coefficients(
                                 &mut coefficients,
-                                &prev,
+                                &mut planes,
                                 threshold1,
                                 threshold2,
-                            )?;
-                            previous_threshold = Some(threshold);
-                            prev = planes;
-                            planes
-                        };
+                            )?);
+                        }
                         let base = previous_threshold.map(|threshold| TileBase {
-                            y: std::array::from_fn(|i| planes[ZIGZAG[i]] as i8),
+                            y: std::array::from_fn(|i| planes[i] as i8),
                             cb: planes[64] as i8,
                             cr: planes[128] as i8,
                             threshold,
@@ -1063,11 +1059,12 @@ static LATE_AC: [AcPrefix; 256] = ac_prefixes(false);
 /// Decodes a new tile's coefficients (`_decode_new_idct_coefficients`).
 fn decode_new_coefficients(
     reader: &mut BitReader<'_>,
-    prev: &Planes,
+    planes: &mut Planes,
     threshold1: u8,
     threshold2: u8,
-) -> Result<(Planes, u8), DecodeError> {
-    let mut planes: Planes = [0; 3 * 64];
+) -> Result<u8, DecodeError> {
+    // The three DC values predict the next tile. Type 0 only writes luma AC.
+    planes[1..64].fill(0);
     let copy_chroma = reader.read(1)? == 1;
     let maximum = if reader.read(1)? == 1 {
         threshold2
@@ -1075,14 +1072,11 @@ fn decode_new_coefficients(
         threshold1
     };
 
-    if copy_chroma {
-        planes[64] = prev[64];
-        planes[128] = prev[128];
-    } else {
-        planes[64] = chroma_dc(prev[64], read_dc_rice(reader)?);
-        planes[128] = chroma_dc(prev[128], read_dc_rice(reader)?);
+    if !copy_chroma {
+        planes[64] = chroma_dc(planes[64], read_dc_rice(reader)?);
+        planes[128] = chroma_dc(planes[128], read_dc_rice(reader)?);
     }
-    planes[0] = prev[0].wrapping_sub(read_dc_rice(reader)? as i16);
+    planes[0] = planes[0].wrapping_sub(read_dc_rice(reader)? as i16);
 
     let mut k = 1usize;
     while k < 64 {
@@ -1114,7 +1108,7 @@ fn decode_new_coefficients(
             _ => 4,
         };
         if reader.read(1)? == 0 {
-            k = decode_small_coefficient(reader, &mut planes, k, step)?;
+            k = decode_small_coefficient(reader, planes, k, step)?;
         } else {
             let limit = if k <= 5 { 0x21 } else { 0x13 };
             let mut quotient = 0u32;
@@ -1149,7 +1143,7 @@ fn decode_new_coefficients(
             k += 1;
         }
     }
-    Ok((planes, maximum))
+    Ok(maximum)
 }
 
 /// The zero / end-of-block / run sub-code (`_decode_small_or_0_idct_coefficients`).
@@ -2302,6 +2296,57 @@ mod tests {
         assert_eq!(chroma_dc(-3, 0), -2);
         assert_eq!(chroma_dc(0, 3), -6);
         assert_eq!(chroma_dc(i16::MIN, 0), i16::MIN);
+    }
+
+    #[test]
+    fn next_tile_clears_ac_while_the_previous_tile_remains_refinable() {
+        let mut commands = Bits::new();
+        push_skip_bit(&mut commands);
+        push_command(&mut commands, 5, 2);
+        let mut coefficients = Bits::new();
+        coefficients.push(0, 3); // New tile, new chroma, first threshold.
+        push_dc_rice(&mut coefficients, 3);
+        push_dc_rice(&mut coefficients, 2);
+        push_dc_rice(&mut coefficients, 4);
+        for code in [0b010, 0b011, 0b010] {
+            coefficients.push(code, 3);
+        }
+        coefficients.push(0b0010, 4); // End of first block.
+        coefficients.push(0b010, 3); // New tile, copy chroma, first threshold.
+        push_dc_rice(&mut coefficients, 0);
+        coefficients.push(0b0010, 4); // No AC in second block.
+
+        let mut decoder = AdaptiveDctDecoder::new(16, 8, PixelFormat::bgra8888());
+        decoder
+            .decode_message(&make_type0(&commands, &coefficients), rect(16, 8))
+            .unwrap();
+        // Preserve the first three AC values unchanged during refinement.
+        // Zigzag positions 1, 2 and 3 map to natural indices 1, 8 and 16.
+        let mut refinement = Bits::new();
+        refinement.push(3, 6);
+        refinement.push(0, 5);
+        let bytes = refinement.bytes();
+        let first = decoder
+            .bases
+            .get(0)
+            .unwrap()
+            .refine(&mut BitReader::new(&bytes), 0, 0)
+            .unwrap();
+        let second = decoder
+            .bases
+            .get(1)
+            .unwrap()
+            .refine(&mut BitReader::new(&bytes), 0, 0)
+            .unwrap();
+        let mut expected = [0i16; 192];
+        expected[0] = -4;
+        expected[64] = -6;
+        expected[128] = -4;
+        assert_eq!(second, expected);
+        expected[1] = 2;
+        expected[8] = -2;
+        expected[16] = 2;
+        assert_eq!(first, expected);
     }
 
     #[test]
