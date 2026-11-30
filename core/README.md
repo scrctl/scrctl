@@ -235,6 +235,15 @@ excludes refinement messages and presentation. Its seeded dictionary enables
 a before/after comparison of a mid-session capture, rather than an independent
 reconstruction of the original desktop.
 
+On the same 49-rectangle fixture, `ee26118` was compared with baseline
+`6c29fe1` and a write-only variant. Each binary timed three passes per
+invocation, with three invocations per device rotating the order. Median
+milliseconds per 49 rectangles (baseline / write-only / read and write)
+were 1458 / 1409 / 1396 on Xiaomi 13 Ultra and 1045 / 933 / 998 on M2 Max.
+All output checksums matched. The M2 combined timings ranged from 906 to
+1266 ms; this run does not establish a separate read-path gain on M2.
+These are base-rectangle CPU replay times, excluding network and display.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
