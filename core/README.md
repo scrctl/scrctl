@@ -103,6 +103,25 @@ no automatic pauses. The GUI's displayed setting stayed on Live Streaming.
 This validation used a standard RFB fixture and does not measure the Mac
 Screen Sharing server's Apple-specific push or Adaptive DCT pacing.
 
+## Adaptive DCT sparse refinement replay
+
+A macOS arm64 release-mode replay compared `8c19bfb` with `b6fa101` through
+`Session::connect_stream` on a local in-memory Apple RFB stream. Each run
+seeded one 8 × 8 tile with a type-0 DCT update, then sent the same 120
+type-1 updates covering a 4112 × 2570 canvas. The first tile refined its
+base in each update. The other tiles carried the skip kind. The sender waited
+for each individual frame event before sending the next update. There were
+19,860,960 tile entries examined and no display event coalescing. Both runs
+produced the same final BGRA FNV-1a checksum, `9f4f84a928d3b025`.
+
+The median timed interval across three runs per revision was 241 ms before
+and 25 ms after. An additional timed run used 0.30 s and 0.08 s of process
+CPU time (user plus system), respectively. This process measurement includes
+setup and the final framebuffer read. The timed interval covers stream
+parsing, decoding, framebuffer writes, and event publication. It excludes
+GUI rendering. This workload isolates sparse refinements and leaves base
+frame, dense refinement and real-video throughput to separate tests.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
