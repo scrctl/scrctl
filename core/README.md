@@ -215,6 +215,17 @@ the subsequent High SetEncodings omitted Adaptive DCT (1011). The trace
 started after fallback, so the trigger (first-pixel timeout or decoder error)
 remains unknown.
 
+Build 113 (Core `c4be928`) also exercised recovery over a live phone
+connection. The first observed pixels were ZRLE. Switching Balanced to High
+on that same connection changed the advertised preference from
+`7, 16, …` to `1011, 16, 7, …`. The phone reported Adaptive DCT in all
+nine samples during the subsequent numbered animation. Median source image
+age was 1.19 s. In a separate 40-second run with the same workload and
+manual Apple live mode, 136 TCP receive queue samples after warmup measured
+8.02 MB median, 12.77 MB P90 and 13.53 MB maximum. Manual Apple live mode
+does not suspend the server push at a queue threshold. The manual pause and
+drain mechanism applies to negotiated standard ContinuousUpdates sessions.
+
 To isolate the DCT change in `1b18d50`, replay 49 full-screen type-0 base
 rectangles with identical initial tables and dictionary on each revision.
 Across three alternating runs per revision, median elapsed time fell from
