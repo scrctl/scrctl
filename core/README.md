@@ -346,6 +346,22 @@ Two separate runs of the same Release comparison executable used repeating ABBA 
 
 Both runs checked every complete framebuffer against the reference after each rectangle. All 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. Wall-time improvement was 16.5% and 11.8% in the two comparisons separately. Measurements cover base rectangles on this fixed corpus.
 
+### Adaptive DCT coefficient decode on Mac
+
+Compare `39c0584` and `bd76c58` on the same 49 base rectangles with the preceding replay procedure. On the baseline, a separate timing probe sampled 54,675 command-5 tiles. Reading AC symbols through coefficient placement took 3.363 ms in aggregate, DC prediction and Rice decoding 1.897 ms, and clearing luma AC plus reading the two flags 1.193 ms. The three intervals each include one timer pair per tile (empty-pair total 1.050 ms). AC was the largest interval. A separate counting pass found that 489,075 of 492,937 AC symbols (99.22%) used the eight-bit prefix table.
+
+Four-byte AC table entries and unconditional coefficient stores reduced median total decode CPU time by 5.3% in an isolated six-pass-per-version comparison. Adding the eight-bit Rice table for short signed DC differences reduced it by a further 5.5% in a separate comparison. Both paths retain their general decoders for long codes and input tails.
+
+Two independent release runs alternated the baseline and combined implementation in ABBA order (12 passes per version per run). Pooled medians across 24 passes per version:
+
+| Decoder metric | `39c0584` | `bd76c58` |
+| --- | ---: | ---: |
+| Wall time for 49 rectangles | 637.55 ms | 577.46 ms |
+| Thread CPU time for 49 rectangles | 636.00 ms | 575.01 ms |
+| Per-rectangle P90, median across passes | 13.14 ms | 11.81 ms |
+
+The independent wall-time reductions were 8.15% and 10.22%. Both verification passes compared every byte of the full BGRA framebuffer after each rectangle: 997,549,056 bytes matched per pass, cumulative FNV-1a `7a5a3921fed9b97f`. This measures decoder processing on the fixed Mac workload.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
