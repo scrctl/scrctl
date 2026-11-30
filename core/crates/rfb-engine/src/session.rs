@@ -539,7 +539,26 @@ fn continuous_update_request(enable: bool, rect: Rect) -> [u8; 10] {
     packet
 }
 
-/// Cumulative session measurements. Rates are derived from two snapshots.
+const PIXEL_ENCODING_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+const PIXEL_ENCODINGS: [(Encoding, &str); 8] = [
+    (Encoding::AppleAdaptiveDct, "Adaptive DCT"),
+    (Encoding::Zrle, "ZRLE"),
+    (Encoding::Tight, "Tight"),
+    (Encoding::Hextile, "Hextile"),
+    (Encoding::Zlib, "Zlib"),
+    (Encoding::Rre, "RRE"),
+    (Encoding::Raw, "Raw"),
+    (Encoding::CopyRect, "CopyRect"),
+];
+
+fn pixel_encoding_bit(encoding: Encoding) -> u8 {
+    PIXEL_ENCODINGS
+        .iter()
+        .position(|&(candidate, _)| candidate == encoding)
+        .map_or(0, |index| 1 << index)
+}
+
+/// Session measurements. Rates are derived from two snapshots.
 pub struct FrameDiagnostics {
     pub received_updates: u64,
     pub published_updates: u64,
@@ -550,6 +569,8 @@ pub struct FrameDiagnostics {
     pub live_pause_count: u64,
     /// Current pause state for a negotiated, active standard live subscription.
     pub live_paused: Option<bool>,
+    /// Encodings that wrote pixels in the most recent second.
+    pub recent_pixel_encodings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -560,6 +581,7 @@ struct DiagnosticCounters {
     received_bytes: Arc<AtomicU64>,
     coalesced_updates: AtomicU64,
     live_pause_count: AtomicU64,
+    pixel_encoding_times: Mutex<[Option<std::time::Instant>; PIXEL_ENCODINGS.len()]>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     socket: Mutex<Option<std::os::fd::OwnedFd>>,
 }
@@ -585,7 +607,37 @@ impl DiagnosticCounters {
             coalesced_updates: self.coalesced_updates.load(Ordering::Relaxed),
             live_pause_count: self.live_pause_count.load(Ordering::Relaxed),
             live_paused: None,
+            recent_pixel_encodings: self.recent_pixel_encodings(),
         })
+    }
+
+    fn record_pixel_encodings(&self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        if let Ok(mut times) = self.pixel_encoding_times.lock() {
+            let now = std::time::Instant::now();
+            for (index, time) in times.iter_mut().enumerate() {
+                if mask & (1 << index) != 0 {
+                    *time = Some(now);
+                }
+            }
+        }
+    }
+
+    fn recent_pixel_encodings(&self) -> Vec<String> {
+        let Ok(times) = self.pixel_encoding_times.lock() else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        PIXEL_ENCODINGS
+            .iter()
+            .zip(times.iter())
+            .filter_map(|((_, name), time)| {
+                time.filter(|time| now.duration_since(*time) < PIXEL_ENCODING_WINDOW)
+                    .map(|_| (*name).to_owned())
+            })
+            .collect()
     }
 }
 
@@ -2450,6 +2502,8 @@ where
     let mut damaged = Vec::with_capacity(usize::from(rect_count));
     let mut resized = None;
     let mut layout = None;
+    let collect_encodings = state.diagnostics.enabled.load(Ordering::Relaxed);
+    let mut pixel_encodings = 0;
     let mut received_dct_tables = false;
     let mut cursor_or_refinement_only = rect_count != 0;
 
@@ -2707,6 +2761,9 @@ where
                             pixels[offset..offset + row_bytes]
                                 .copy_from_slice(&source[offset..offset + row_bytes]);
                         }
+                        if collect_encodings {
+                            pixel_encodings |= pixel_encoding_bit(encoding);
+                        }
                         damaged.push(damage);
                     }
                 }
@@ -2781,6 +2838,9 @@ where
         if let Some(decoder) = &mut state.dct {
             decoder.invalidate_refinement_bases();
         }
+        if collect_encodings {
+            pixel_encodings |= pixel_encoding_bit(encoding);
+        }
         damaged.push(rect);
     }
 
@@ -2816,6 +2876,7 @@ where
     let diagnostics_enabled = state.diagnostics.enabled.load(Ordering::Relaxed);
     if diagnostics_enabled {
         state.diagnostics.received.fetch_add(1, Ordering::Relaxed);
+        state.diagnostics.record_pixel_encodings(pixel_encodings);
     }
     if !damaged.is_empty() {
         *sequence = sequence.wrapping_add(1);

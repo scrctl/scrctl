@@ -620,6 +620,7 @@ pub struct FrameDiagnostics {
     pub coalesced_updates: u64,
     pub live_pause_count: u64,
     pub live_paused: Option<bool>,
+    pub recent_pixel_encodings: Vec<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -690,6 +691,7 @@ impl RemoteSession {
                 coalesced_updates: state.coalesced_updates,
                 live_pause_count: state.live_pause_count,
                 live_paused: state.live_paused,
+                recent_pixel_encodings: state.recent_pixel_encodings,
             })
     }
 
