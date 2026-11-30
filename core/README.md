@@ -69,6 +69,40 @@ python3 core/tests/cli_targets.py core/target/debug/scrctl
 python3 core/tests/cli_contract.py /path/to/installed/scrctl
 ```
 
+## ContinuousUpdates backlog validation
+
+The 2026-11-30 loopback test used a synthetic 640 × 480 Hextile source sending
+approximately 20 updates/s and a consumer waiting 100 ms after each delivery.
+Both paths decoded the same numbered pixels. Across two runs per path, the
+P90 growth in the age of the visible marker after its initial sample was
+2.09–2.10 s with FIFO delivery and 36–38 ms when consecutive queued frame
+notifications were coalesced. The measured interval was seconds 2–8. A
+non-frame event remains a delivery boundary. Compressed data still decodes in
+wire order.
+
+A 3840 × 2160 numbered Hextile source exercised standard ContinuousUpdates on
+ROCK 5 with only one test client. Manual Live Streaming was selected. Seven
+screenshots per run bracketed the visible marker timestamp, with capture
+windows of about 0.5–0.9 s. The figures below are midpoint estimates, so use
+them to compare shifts on the order of seconds, not fine timing.
+
+| Test APK and source rate | Median marker age | Largest observed marker age |
+| --- | ---: | ---: |
+| 105, original FIFO, 60 updates/s target | 2.83 s | 3.12 s |
+| 106, coalesced display delivery, 60 updates/s target | 3.19 s | 3.27 s |
+| 106, coalesced display delivery, 20 updates/s target | 0.22 s | 0.27 s |
+| 107, prototype continuous drain and resume, 60 updates/s target | 0.49 s | 0.86 s |
+| 108, final continuous drain and resume, 60 updates/s target | 0.76 s | 1.42 s |
+
+Coalescing clears the display-consumer backlog in the isolated loopback test.
+It does not clear a receive backlog under the ROCK 5 load. Pausing and
+re-enabling the negotiated push subscription reduced the age of the frames
+under that load. The source observed disable/enable pairs on the same session.
+A 12-second follow-up with build 108 at 20 updates/s saw one enable and
+no automatic pauses. The GUI's displayed setting stayed on Live Streaming.
+This validation used a standard RFB fixture and does not measure the Mac
+Screen Sharing server's Apple-specific push or Adaptive DCT pacing.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
