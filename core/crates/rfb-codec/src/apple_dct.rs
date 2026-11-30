@@ -946,8 +946,42 @@ fn read_num_boxes(reader: &mut BitReader<'_>) -> Result<usize, DecodeError> {
     Ok(count)
 }
 
+// A DC difference of magnitude 0..15, including its sign, fits in eight bits.
+const DC_PREFIXES: [(i8, u8); 256] = {
+    let mut entries = [(0, 0); 256];
+    let mut index = 0;
+    while index < entries.len() {
+        let byte = index as u8;
+        let quotient = byte.leading_ones() as u8;
+        if quotient <= 3 {
+            let suffix_bits = if quotient == 0 { 1 } else { quotient };
+            let unsigned_bits = quotient + 1 + suffix_bits;
+            let suffix = (byte >> (8 - unsigned_bits)) & ((1 << suffix_bits) - 1);
+            let base = if quotient == 0 { 0 } else { 1 << quotient };
+            let magnitude = (base + suffix) as i8;
+            let bits = unsigned_bits + (magnitude != 0) as u8;
+            let negative = magnitude != 0 && (byte >> (8 - bits)) & 1 != 0;
+            entries[index] = (if negative { -magnitude } else { magnitude }, bits);
+        }
+        index += 1;
+    }
+    entries
+};
+
 /// Rice-coded DC difference (`_read_dc_rice`).
 fn read_dc_rice(reader: &mut BitReader<'_>) -> Result<i32, DecodeError> {
+    if reader.ensure(8).is_ok() {
+        let (delta, bits) = DC_PREFIXES[(reader.window >> 56) as usize];
+        if bits != 0 {
+            reader.window <<= bits;
+            reader.available -= bits;
+            return Ok(i32::from(delta));
+        }
+    }
+    read_dc_rice_long_or_tail(reader)
+}
+
+fn read_dc_rice_long_or_tail(reader: &mut BitReader<'_>) -> Result<i32, DecodeError> {
     let mut quotient = 0u32;
     while reader.read(1)? == 1 {
         quotient += 1;
@@ -984,6 +1018,8 @@ fn chroma_dc(previous: i16, delta: i32) -> i16 {
 
 /// Short AC symbols that fit in one byte. Zero length delegates rare long
 /// prefixes and extended zero runs to the bit-by-bit grammar below.
+// Four-byte entries allow a scaled-index load in the hot AC loop.
+#[repr(align(4))]
 #[derive(Clone, Copy)]
 struct AcPrefix {
     bits: u8,
@@ -1095,9 +1131,9 @@ fn decode_new_coefficients(
             if prefix.bits != 0 {
                 reader.window <<= prefix.bits;
                 reader.available -= prefix.bits;
-                if prefix.coefficient != 0 {
-                    planes[ZIGZAG[k]] = i16::from((i16::from(prefix.coefficient) * step) as i8);
-                }
+                // Each position is visited at most once. End-of-block and
+                // zero-run entries can also store their zero coefficient here.
+                planes[ZIGZAG[k]] = i16::from((i16::from(prefix.coefficient) * step) as i8);
                 k += usize::from(prefix.advance);
                 continue;
             }
@@ -1428,6 +1464,33 @@ fn ycbcr_to_bgra(y: u8, cb: u8, cr: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dc_prefix_matches_general_decoder_and_preserves_following_bits() {
+        for first in 0..=255u8 {
+            for suffix in [0x00, 0x69, 0xff] {
+                let bytes = [first, suffix, 0x95];
+                for len in 1..=bytes.len() {
+                    for offset in 0..8 {
+                        let mut fast = BitReader::new(&bytes[..len]);
+                        let mut general = BitReader::new(&bytes[..len]);
+                        fast.read(offset).unwrap();
+                        general.read(offset).unwrap();
+                        let actual = read_dc_rice(&mut fast);
+                        let expected = read_dc_rice_long_or_tail(&mut general);
+                        assert_eq!(actual, expected);
+                        loop {
+                            let bit = fast.read(1).ok();
+                            assert_eq!(bit, general.read(1).ok());
+                            if bit.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn tile_transfers_match_pixel_reference_across_clipped_edges() {
