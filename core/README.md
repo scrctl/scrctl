@@ -184,6 +184,46 @@ delivered 60.2–60.4 updates/s with a 4.0–8.1 ms P90 in three runs. This
 fixture exercises all tiles every update; it does not sample Wi-Fi, Android
 presentation, or an Apple server streaming a live video.
 
+## Android live decoding and ZRLE latency
+
+On 2026-11-30 a Xiaomi 13 Ultra was the sole client of an M2 Max serving a
+3008 × 1692 display. A full-screen animation scheduled at 60 Hz numbered
+each source image. Select High and manual Live Streaming, record the phone
+locally for 31 seconds, and count distinct source numbers in the recording.
+Verify the actual pixel encoding separately for every connection. Sample
+the phone's TCP receive queue during playback. MB below uses decimal units.
+
+| Android build and observed encoding | Distinct images/s | P90 interval | Median TCP receive queue |
+| --- | ---: | ---: | ---: |
+| 109, Adaptive DCT | 18.2 | 108 ms | 12.15 MB |
+| 110, Adaptive DCT with paged coefficient history | 25.0 | 70 ms | 1.77 MB |
+| 111, ZRLE | 1.3 | 1,423 ms | — |
+
+Each DCT row is one live run. The ZRLE rate covers 26.28 seconds of
+recognizable markers. Nine separately timed screenshots on that connection
+put median source-to-screen age at 3.1 seconds (range 1.3–5.3 seconds,
+roughly half a second of uncertainty per sample). An update-replacement
+counter cannot measure the time spent waiting for the next complete image.
+
+Seven full-screen ZRLE rectangles each carried 9.96–10.05 MB. At Mac egress,
+396–514 ms elapsed between the first and last payload bytes of each rectangle.
+For two complete rectangles, all 1,269 tiles in each used the ZRLE raw tile
+subencoding. Fixed-input replay on the Xiaomi took a median of 70.5 ms per
+rectangle for inflate and 6.2 ms for tile conversion. These intervals do not
+account for all end-to-end latency. On the slow connection both Balanced and
+the subsequent High SetEncodings omitted Adaptive DCT (1011). The trace
+started after fallback, so the trigger (first-pixel timeout or decoder error)
+remains unknown.
+
+To isolate the DCT change in `1b18d50`, replay 49 full-screen type-0 base
+rectangles with identical initial tables and dictionary on each revision.
+Across three alternating runs per revision, median elapsed time fell from
+2,116 to 1,588 ms on Xiaomi and from 1,496 to 990 ms on M2 Max. All output
+bytes contributed to the same checksum, `7a5a3921fed9b97f`. This replay
+excludes refinement messages and presentation. Its seeded dictionary enables
+a before/after comparison of a mid-session capture, rather than an independent
+reconstruction of the original desktop.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
