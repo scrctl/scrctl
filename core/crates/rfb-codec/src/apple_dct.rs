@@ -2245,6 +2245,93 @@ mod tests {
     }
 
     #[test]
+    fn backend_batches_match_software_even_if_a_later_submission_fails() {
+        use crate::dct_backend::{DctBackend, DctJob};
+        const WIDTH: u16 = 1025;
+        const HEIGHT: u16 = 521;
+        const COLUMNS: usize = (WIDTH as usize).div_ceil(8);
+        const TILES: usize = COLUMNS * (HEIGHT as usize).div_ceil(8);
+        struct Backend {
+            frame: Vec<u8>,
+            submitted: Vec<usize>,
+            fail_last: bool,
+            valid: Option<bool>,
+        }
+        impl DctBackend for Backend {
+            fn begin(&mut self, w: u16, h: u16) -> bool {
+                self.frame = vec![0x42; usize::from(w) * usize::from(h) * 4];
+                true
+            }
+            fn submit(&mut self, jobs: &[DctJob]) -> bool {
+                self.submitted.push(jobs.len());
+                if self.fail_last && self.submitted.len() == 2 {
+                    return false;
+                }
+                for job in jobs {
+                    let x = job.tile as usize % COLUMNS * 8;
+                    let y = job.tile as usize / COLUMNS * 8;
+                    for row in y..(y + 8).min(usize::from(HEIGHT)) {
+                        for column in x..(x + 8).min(usize::from(WIDTH)) {
+                            let offset = (row * usize::from(WIDTH) + column) * 4;
+                            self.frame[offset..offset + 4].copy_from_slice(&[120, 120, 120, 255]);
+                        }
+                    }
+                }
+                true
+            }
+            fn finish(&mut self) -> Option<&mut [u8]> {
+                Some(&mut self.frame)
+            }
+            fn end(&mut self, valid: bool) {
+                self.valid = Some(valid);
+            }
+            fn publish(&mut self, _: u64) {}
+        }
+        let mut commands = Bits::new();
+        let mut coefficients = Bits::new();
+        push_skip_bit(&mut commands);
+        let dct_tiles = TILES - 4;
+        let mut remaining = dct_tiles;
+        while remaining > 0 {
+            let count = remaining.min(144);
+            push_command(&mut commands, 5, count);
+            remaining -= count;
+        }
+        push_dc_tile(&mut coefficients, 4);
+        for _ in 1..dct_tiles {
+            coefficients.push_bit(true);
+        }
+        push_command(&mut commands, 1, 1);
+        push_command(&mut commands, 0, 1);
+        push_command(&mut commands, 1, 1);
+        push_command(&mut commands, 2, 1);
+        let message = make_type0(&commands, &coefficients);
+        let bounds = rect(WIDTH, HEIGHT);
+        let new_decoder = || AdaptiveDctDecoder::new(WIDTH, HEIGHT, PixelFormat::bgra8888());
+        let mut reference = new_decoder();
+        reference.decode_message(&message, bounds).unwrap();
+        for fail_last in [false, true] {
+            let mut backend = Backend {
+                frame: vec![],
+                submitted: vec![],
+                fail_last,
+                valid: None,
+            };
+            let mut decoder = new_decoder();
+            let (_, native) = decoder
+                .decode_with_backend(&message, bounds, &mut backend)
+                .unwrap();
+            assert_eq!(backend.submitted, [8192, dct_tiles - 8192]);
+            assert_eq!(native, !fail_last);
+            assert_eq!(backend.valid, Some(native));
+            assert!(decoder.framebuffer() == reference.framebuffer());
+            if native {
+                assert!(backend.frame == reference.framebuffer());
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_command_copies_the_previous_tile() {
         let mut commands = Bits::new();
         push_skip_bit(&mut commands);
