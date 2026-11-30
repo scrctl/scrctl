@@ -728,8 +728,12 @@ fn contains_rect(outer: Rect, inner: Rect) -> bool {
             >= u32::from(inner.y) + u32::from(inner.height)
 }
 
+type DctProvider = Arc<Mutex<Box<dyn rfb_codec::dct_backend::DctBackend>>>;
+type DctSelection = Arc<Mutex<Option<DctProvider>>>;
+
 /// A connected RFB session.
 pub struct Session {
+    dct_selection: DctSelection,
     frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<EventReceiver>,
@@ -759,6 +763,11 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn set_dct_backend(&self, provider: Option<Box<dyn rfb_codec::dct_backend::DctBackend>>) {
+        *self.dct_selection.lock().unwrap_or_else(|e| e.into_inner()) =
+            provider.map(|p| Arc::new(Mutex::new(p)));
+    }
+
     pub async fn connect(config: SessionConfig) -> Result<Self, SessionError> {
         let tunnel_count = [
             config.wireguard.is_some(),
@@ -935,6 +944,7 @@ impl Session {
             .await
             .map_err(|_| SessionError::Closed)?;
 
+        let dct_selection = DctSelection::default();
         let reader = tokio::spawn(reader_task(
             CountingReader {
                 inner: read_half,
@@ -950,6 +960,7 @@ impl Session {
             std::time::Duration::from_millis(u64::from(config.frame_interval_ms)),
             frame_requests.clone(),
             mode_changes,
+            dct_selection.clone(),
             displays.clone(),
             apple_session,
             config.adaptive_dct && apple_session,
@@ -962,6 +973,7 @@ impl Session {
         ));
 
         let session = Self {
+            dct_selection,
             frame_update_changes,
             commands: command_tx,
             events: AsyncMutex::new(EventReceiver {
@@ -1638,6 +1650,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
 }
 
 struct ReaderState {
+    dct_selection: DctSelection,
     apple_cursors: AppleCursorCache,
     buffer: BytesMut,
     decoder: Decoder,
@@ -1671,6 +1684,7 @@ async fn reader_task<R>(
     frame_interval: std::time::Duration,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
     mut mode_changes: mpsc::Receiver<FrameUpdateChange>,
+    dct_selection: DctSelection,
     displays: Arc<Mutex<AppleDisplayState>>,
     apple_session: bool,
     adaptive_dct: bool,
@@ -1699,6 +1713,7 @@ async fn reader_task<R>(
     tokio::pin!(initial_frame_deadline);
     let mut initial_dct_pending = adaptive_dct;
     let mut state = ReaderState {
+        dct_selection,
         apple_cursors: AppleCursorCache::default(),
         buffer: BytesMut::with_capacity(READ_CHUNK),
         decoder: Decoder::new(),
@@ -2505,6 +2520,7 @@ where
     state.buffer.advance(3);
 
     let mut damaged = Vec::with_capacity(usize::from(rect_count));
+    let mut completed_backend: Option<DctProvider> = None;
     let mut resized = None;
     let mut layout = None;
     let collect_encodings = state.diagnostics.enabled.load(Ordering::Relaxed);
@@ -2540,6 +2556,13 @@ where
                 | Encoding::PointerPos
         );
 
+        // A later pixel write or layout change invalidates an earlier native frame.
+        if !matches!(
+            encoding,
+            Encoding::AppleCursor | Encoding::Cursor | Encoding::XCursor | Encoding::PointerPos
+        ) {
+            completed_backend = None;
+        }
         if encoding == Encoding::DesktopSize {
             {
                 let mut framebuffer = state
@@ -2745,7 +2768,27 @@ where
             } else {
                 Ok(())
             };
-            match prepared.and_then(|()| decoder.decode_message_damage(&payload, rect)) {
+            let result = prepared.and_then(|()| {
+                if full_frame && kind == Some(0) {
+                    let provider = state
+                        .dct_selection
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(provider) = provider {
+                        let (damage, ready) = {
+                            let mut b = provider.lock().unwrap_or_else(|e| e.into_inner());
+                            decoder.decode_with_backend(&payload, rect, b.as_mut())?
+                        };
+                        if ready {
+                            completed_backend = Some(provider);
+                        }
+                        return Ok(damage);
+                    }
+                }
+                decoder.decode_message_damage(&payload, rect)
+            });
+            match result {
                 Ok(damage) => {
                     received_dct_tables |= kind == Some(2);
                     // A full base rectangle replaces both framebuffers. A full
@@ -2885,6 +2928,12 @@ where
     }
     if !damaged.is_empty() {
         *sequence = sequence.wrapping_add(1);
+        if let Some(backend) = completed_backend {
+            backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish(*sequence);
+        }
         events
             .send(Event::Frame {
                 sequence: *sequence,

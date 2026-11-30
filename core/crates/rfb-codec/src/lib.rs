@@ -7,6 +7,7 @@
 pub mod apple_dct;
 mod compression;
 mod cursor;
+pub mod dct_backend;
 mod hextile;
 mod pixel;
 mod rre;

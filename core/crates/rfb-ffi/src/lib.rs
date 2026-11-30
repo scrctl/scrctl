@@ -625,6 +625,7 @@ pub struct FrameDiagnostics {
     pub recent_pixel_encodings: Vec<String>,
 }
 
+mod dct_backend;
 #[derive(uniffi::Object)]
 pub struct RemoteSession {
     session: Arc<Session>,
@@ -632,6 +633,16 @@ pub struct RemoteSession {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl RemoteSession {
+    /// Consume a one-shot native backend token; zero selects software.
+    pub fn set_dct_backend(&self, token: u64) -> bool {
+        let backend = dct_backend::take(token);
+        if token != 0 && backend.is_none() {
+            return false;
+        }
+        self.session.set_dct_backend(backend);
+        true
+    }
+
     #[uniffi::constructor]
     pub async fn connect(config: SessionConfig) -> Result<Arc<Self>, SessionFailure> {
         let session = Session::connect(config.into()).await.map_err(to_failure)?;

@@ -348,6 +348,32 @@ impl AdaptiveDctDecoder {
         }
     }
 
+    /// Returns whether this update produced a complete frame in the native backend.
+    pub fn decode_with_backend(
+        &mut self,
+        message: &[u8],
+        rect: Rect,
+        backend: &mut dyn crate::dct_backend::DctBackend,
+    ) -> Result<(Option<Rect>, bool), DecodeError> {
+        if message.first() == Some(&0)
+            && rect.x == 0
+            && rect.y == 0
+            && (rect.width, rect.height) == (self.width, self.height)
+            && u32::from(rect.width) * u32::from(rect.height) >= 65536
+        {
+            self.check_format()?;
+            self.check_rect(rect)?;
+            if let Some(mut batch) =
+                crate::dct_backend::Batch::start(backend, self.width, self.height)
+            {
+                self.decode_type0_inner::<true>(message, rect, Some(&mut batch))?;
+                return Ok((Some(rect), batch.valid));
+            }
+        }
+        self.decode_message_damage(message, rect)
+            .map(|r| (r, false))
+    }
+
     fn check_format(&self) -> Result<(), DecodeError> {
         if !self.pixel_format.true_colour || self.pixel_format.bits_per_pixel != 32 {
             return Err(DecodeError::InvalidData(
@@ -389,6 +415,15 @@ impl AdaptiveDctDecoder {
     }
 
     fn decode_type0(&mut self, message: &[u8], rect: Rect) -> Result<(), DecodeError> {
+        self.decode_type0_inner::<false>(message, rect, None)
+    }
+
+    fn decode_type0_inner<const ACCEL: bool>(
+        &mut self,
+        message: &[u8],
+        rect: Rect,
+        mut batch: Option<&mut crate::dct_backend::Batch<'_>>,
+    ) -> Result<(), DecodeError> {
         if message.len() < 7 {
             return Err(DecodeError::InvalidData(
                 "adaptive DCT type 0 message too short",
@@ -473,6 +508,15 @@ impl AdaptiveDctDecoder {
                         let source_row = (source / rect_tiles_x) as usize;
                         let source = (left + source_column as u16, top + source_row as u16);
                         self.refinement_sources.insert(key, source);
+                        if ACCEL {
+                            batch
+                                .as_mut()
+                                .unwrap()
+                                .copies
+                                .push((tiles_done - 1, tiles_done));
+                            tiles_done += 1;
+                            continue;
+                        }
                         let mut tile = [0u8; TILE_BYTES];
                         self.read_tile(usize::from(source.0), usize::from(source.1), &mut tile);
                         self.blit_tile(rect, column, row, &tile);
@@ -485,6 +529,15 @@ impl AdaptiveDctDecoder {
                             ));
                         }
                         self.refinement_sources.insert(key, (key.0, key.1 - 1));
+                        if ACCEL {
+                            batch
+                                .as_mut()
+                                .unwrap()
+                                .copies
+                                .push((tiles_done - rect_tiles_x, tiles_done));
+                            tiles_done += 1;
+                            continue;
+                        }
                         let mut tile = [0u8; TILE_BYTES];
                         self.read_tile(
                             usize::from(rect.x) / TILE + column,
@@ -537,6 +590,20 @@ impl AdaptiveDctDecoder {
                         });
                         self.bases.set(index, base);
                         // New and duplicate type-0 tiles carry only DC chroma.
+                        if ACCEL {
+                            let mut coeff = [0; 66];
+                            for (i, c) in coeff[..64].iter_mut().enumerate() {
+                                *c = planes[i].wrapping_mul(self.quant_y[i] as i16);
+                            }
+                            coeff[64] = planes[64].wrapping_mul(self.quant_cbcr[0] as i16);
+                            coeff[65] = planes[128].wrapping_mul(self.quant_cbcr[0] as i16);
+                            batch.as_mut().unwrap().push(crate::dct_backend::DctJob {
+                                tile: tiles_done,
+                                coeff,
+                            });
+                            tiles_done += 1;
+                            continue;
+                        }
                         let tile = self.idct_tile(&planes, true);
                         self.blit_tile(rect, column, row, &tile);
                     }
@@ -551,6 +618,60 @@ impl AdaptiveDctDecoder {
                     _ => unreachable!(),
                 }
                 tiles_done += 1;
+            }
+        }
+        if ACCEL {
+            let batch = batch.unwrap();
+            let copies = std::mem::take(&mut batch.copies);
+            // Flush before taking jobs; finish needs the pending suffix as well.
+            if let Some((hardware_jobs, mapped)) = batch.finish() {
+                let mut start = 0u32;
+                // GPU wrote all command-5 tiles. Fill only intervening spans with software pixels.
+                for job in hardware_jobs {
+                    copy_tile_span(
+                        &self.framebuffer,
+                        mapped,
+                        start,
+                        job.tile,
+                        self.width,
+                        self.height,
+                    );
+                    start = job.tile + 1;
+                }
+                copy_tile_span(
+                    &self.framebuffer,
+                    mapped,
+                    start,
+                    total,
+                    self.width,
+                    self.height,
+                );
+                for (source, destination) in copies {
+                    copy_native_tile(mapped, source, destination, self.width, self.height);
+                }
+                self.framebuffer.copy_from_slice(mapped);
+                batch.valid = true;
+            } else {
+                for job in &batch.jobs {
+                    let c = &job.coeff;
+                    let y = idct_block(c[..64].try_into().unwrap());
+                    let tile = constant_chroma_tile(&y, idct_dc(c[64]), idct_dc(c[65]));
+                    self.blit_tile(
+                        rect,
+                        (job.tile % rect_tiles_x) as usize,
+                        (job.tile / rect_tiles_x) as usize,
+                        &tile,
+                    );
+                }
+                for (source, destination) in copies {
+                    copy_native_tile(
+                        &mut self.framebuffer,
+                        source,
+                        destination,
+                        self.width,
+                        self.height,
+                    );
+                }
             }
         }
         Ok(())
@@ -809,6 +930,44 @@ impl AdaptiveDctDecoder {
             self.framebuffer[target_start..target_end]
                 .copy_from_slice(&tile[source_start..source_end]);
         }
+    }
+}
+
+fn copy_tile_span(
+    source: &[u8],
+    dest: &mut [u8],
+    mut first: u32,
+    end: u32,
+    width: u16,
+    height: u16,
+) {
+    let columns = u32::from(width).div_ceil(8);
+    let stride = usize::from(width) * 4;
+    while first < end {
+        let row = first / columns;
+        let stop = end.min((row + 1) * columns);
+        let x = (first % columns) as usize * 32;
+        let right = (((stop - row * columns) as usize) * 32).min(stride);
+        for y in row as usize * 8..((row as usize + 1) * 8).min(usize::from(height)) {
+            let span = y * stride + x..y * stride + right;
+            dest[span.clone()].copy_from_slice(&source[span]);
+        }
+        first = stop;
+    }
+}
+
+fn copy_native_tile(frame: &mut [u8], src: u32, dst: u32, width: u16, height: u16) {
+    let columns = u32::from(width).div_ceil(8);
+    let (sx, sy) = ((src % columns) as usize * 8, (src / columns) as usize * 8);
+    let (dx, dy) = ((dst % columns) as usize * 8, (dst / columns) as usize * 8);
+    let w = usize::from(width);
+    let dest_bytes = (w - dx).min(8) * 4;
+    let copied = dest_bytes.min((w - sx).min(8) * 4);
+    for y in 0..(usize::from(height) - dy).min(8) {
+        let a = ((sy + y) * w + sx) * 4;
+        let b = ((dy + y) * w + dx) * 4;
+        frame.copy_within(a..a + copied, b);
+        frame[b + copied..b + dest_bytes].fill(0);
     }
 }
 
