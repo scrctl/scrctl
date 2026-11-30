@@ -1915,6 +1915,7 @@ dependencies = [
  "rfb-io",
  "rfb-openvpn",
  "rfb-proto",
+ "rustix",
  "tokio",
 ]
 

@@ -524,6 +524,43 @@ fn continuous_update_request(enable: bool, rect: Rect) -> [u8; 10] {
     packet
 }
 
+/// Cumulative session measurements. Rates are derived from two snapshots.
+pub struct FrameDiagnostics {
+    pub received_updates: u64,
+    pub published_updates: u64,
+    pub pending_tcp_bytes: Option<u64>,
+}
+
+#[derive(Default)]
+struct DiagnosticCounters {
+    enabled: AtomicBool,
+    received: AtomicU64,
+    published: AtomicU64,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    socket: Mutex<Option<std::os::fd::OwnedFd>>,
+}
+
+impl DiagnosticCounters {
+    fn snapshot(&self) -> Option<FrameDiagnostics> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let pending_tcp_bytes = self
+            .socket
+            .lock()
+            .ok()
+            .and_then(|socket| rustix::io::ioctl_fionread(socket.as_ref()?).ok());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let pending_tcp_bytes = None;
+        Some(FrameDiagnostics {
+            received_updates: self.received.load(Ordering::Relaxed),
+            published_updates: self.published.load(Ordering::Relaxed),
+            pending_tcp_bytes,
+        })
+    }
+}
+
 struct FrameUpdateChange {
     mode: AppleFrameUpdateMode,
     automatic: bool,
@@ -535,6 +572,7 @@ pub struct Session {
     frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
+    diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
     displays: Arc<Mutex<AppleDisplayState>>,
@@ -574,6 +612,7 @@ impl Session {
                 "WireGuard, OpenVPN and SSH tunnels cannot be combined",
             ));
         }
+        let diagnostics = Arc::new(DiagnosticCounters::default());
         let stream: rfb_io::BoxedTransport = if let Some(wireguard) = &config.wireguard {
             let options = rfb_io::TunnelOptions {
                 dns_fallback: wireguard.dns_fallback,
@@ -631,14 +670,31 @@ impl Session {
             };
             rfb_io::connect_ssh(&ssh_config).await?
         } else {
-            Box::new(rfb_io::connect_tcp(&config.host, config.port).await?)
+            let stream = rfb_io::connect_tcp(&config.host, config.port).await?;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                use std::os::fd::AsFd as _;
+                // The duplicate permits a once-per-snapshot FIONREAD without
+                // interrupting an in-progress read or the decoder.
+                *diagnostics.socket.lock().expect("new diagnostic socket") =
+                    stream.as_fd().try_clone_to_owned().ok();
+            }
+            Box::new(stream)
         };
-        Self::connect_stream(stream, config).await
+        Self::connect_with_diagnostics(stream, config, diagnostics).await
     }
 
-    pub async fn connect_stream<T>(
+    pub async fn connect_stream<T>(stream: T, config: SessionConfig) -> Result<Self, SessionError>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::connect_with_diagnostics(stream, config, Arc::default()).await
+    }
+
+    async fn connect_with_diagnostics<T>(
         mut stream: T,
         config: SessionConfig,
+        diagnostics: Arc<DiagnosticCounters>,
     ) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -738,6 +794,7 @@ impl Session {
             bytes_read.clone(),
             ready_bytes,
             config.automatic_frame_updates,
+            diagnostics.clone(),
             downloads.clone(),
             clipboard.clone(),
         ));
@@ -746,6 +803,7 @@ impl Session {
             frame_update_changes,
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
+            diagnostics,
             framebuffer,
             frame_requests,
             displays,
@@ -822,6 +880,10 @@ impl Session {
     /// A stalled TCP peer must not keep the transport alive indefinitely.
     pub async fn disconnect(&self) {
         self.reader.abort();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Ok(mut socket) = self.diagnostics.socket.lock() {
+            socket.take();
+        }
         let drain = async {
             let _ = self.commands.send(WriteCommand::Close).await;
             self.commands.closed().await;
@@ -832,6 +894,14 @@ impl Session {
         {
             self.writer.abort();
         }
+    }
+
+    pub fn set_frame_diagnostics_enabled(&self, enabled: bool) {
+        self.diagnostics.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn frame_diagnostics(&self) -> Option<FrameDiagnostics> {
+        self.diagnostics.snapshot()
     }
 
     pub async fn next_event(&self) -> Option<Event> {
@@ -1390,6 +1460,7 @@ struct ReaderState {
     dct: Option<rfb_codec::apple_dct::AdaptiveDctDecoder>,
     dct_active: bool,
     dct_failed: bool,
+    diagnostics: Arc<DiagnosticCounters>,
     full_refresh: bool,
     refresh_on_first_layout: bool,
     refresh_on_first_tables: bool,
@@ -1417,6 +1488,7 @@ async fn reader_task<R>(
     bytes_read: Arc<AtomicU64>,
     ready_bytes: Arc<AtomicU64>,
     automatic_frame_updates: bool,
+    diagnostics: Arc<DiagnosticCounters>,
     downloads: Arc<Mutex<HashMap<u32, DownloadTransfer>>>,
     clipboard: Arc<Mutex<ClipboardState>>,
 ) where
@@ -1447,6 +1519,7 @@ async fn reader_task<R>(
         dct: None,
         dct_active: adaptive_dct,
         dct_failed: false,
+        diagnostics,
         full_refresh: false,
         refresh_on_first_layout: apple_session,
         refresh_on_first_tables: adaptive_dct,
@@ -2533,6 +2606,10 @@ where
             .map_err(|_| SessionError::Closed)?;
     }
 
+    let diagnostics_enabled = state.diagnostics.enabled.load(Ordering::Relaxed);
+    if diagnostics_enabled {
+        state.diagnostics.received.fetch_add(1, Ordering::Relaxed);
+    }
     if !damaged.is_empty() {
         *sequence = sequence.wrapping_add(1);
         events
@@ -2542,6 +2619,9 @@ where
             })
             .await
             .map_err(|_| SessionError::Closed)?;
+        if diagnostics_enabled {
+            state.diagnostics.published.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     Ok(if cursor_or_refinement_only {

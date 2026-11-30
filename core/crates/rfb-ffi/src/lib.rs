@@ -611,6 +611,13 @@ impl ConnectionAttempt {
     }
 }
 
+#[derive(uniffi::Record)]
+pub struct FrameDiagnostics {
+    pub received_updates: u64,
+    pub published_updates: u64,
+    pub pending_tcp_bytes: Option<u64>,
+}
+
 #[derive(uniffi::Object)]
 pub struct RemoteSession {
     session: Arc<Session>,
@@ -662,6 +669,20 @@ impl RemoteSession {
 
     pub async fn disconnect(&self) {
         self.session.disconnect().await;
+    }
+
+    pub fn set_frame_diagnostics_enabled(&self, enabled: bool) {
+        self.session.set_frame_diagnostics_enabled(enabled);
+    }
+
+    pub fn frame_diagnostics(&self) -> Option<FrameDiagnostics> {
+        self.session
+            .frame_diagnostics()
+            .map(|state| FrameDiagnostics {
+                received_updates: state.received_updates,
+                published_updates: state.published_updates,
+                pending_tcp_bytes: state.pending_tcp_bytes,
+            })
     }
 
     pub async fn next_event(&self) -> Option<SessionEvent> {
