@@ -178,6 +178,16 @@ A duplex RFB test confirms that the same connection can publish an Adaptive
 DCT frame after that change. First-frame timeout and decode failure still
 keep the fallback in effect for the rest of the session.
 
+A real-server retest used a Core `6124d75` probe on the same Mac. One
+4112 × 2570 Apple RFB 3.889 loopback session stayed in Live Streaming while
+replaying the same 480-frame clip at High, Low, and High again. The three
+windows decoded 2,229 Adaptive DCT base rectangles, 155 ZRLE rectangles,
+and 2,039 Adaptive DCT base rectangles, respectively. The final window also
+decoded 4,051 DCT refinement rectangles with zero DCT errors. The last
+`SetEncodings` put 1011 first, and all 88 TCP samples showed the same
+sole client. This verifies a real server returning to DCT on the same
+connection through the Core API.
+
 The fresh-low video count from the earlier measurement cannot say
 whether the initial 1011 rectangle carried pixels or only tables.
 Scrctl can withdraw 1011 itself after its three-second first-pixel
