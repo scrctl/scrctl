@@ -69,6 +69,70 @@ python3 core/tests/cli_targets.py core/target/debug/scrctl
 python3 core/tests/cli_contract.py /path/to/installed/scrctl
 ```
 
+## Apple RFB video and quality validation
+
+The 2026-11-30 comparison used an iPhone 13 mini running instrumented
+Scrctl build 354 (Apple GUI `1028d6f`, RFB Core `a1cfc4f`) and one Mac
+screen-sharing source. All quality runs used the 4112 × 2570 desktop, manual
+Live Streaming, and the same [Sintel test clip](https://media.w3.org/2010/05/sintel/trailer.mp4).
+A numbered marker identified each source image. Sample only the same 432
+consecutive source frames at 24 fps, count distinct markers in received
+updates, Core publications and Metal presentation callbacks, and record
+the encoder IDs seen by the Core decoder. Sample the server's established
+TCP sessions and counters before and throughout each run. The iPhone was
+the only active client in the quality runs.
+
+| Connection and quality | Stable pixel encoding | Distinct images presented/s | Server TX | Peak TCP Send-Q |
+| --- | --- | ---: | ---: | ---: |
+| Fresh high | Apple Adaptive DCT | 11.69 | 3.88 MB/s | 1.26 MB |
+| Fresh low | ZRLE | 3.90 | 16.74 MB/s | 4.19 MB |
+| High → low, same connection, after settling | ZRLE | 4.45 | 19.51 MB/s | 4.19 MB |
+| Low → balanced, same connection | ZRLE | 3.29 | 13.22 MB/s | 4.19 MB |
+| Balanced → high, same connection | ZRLE | 2.90 | 12.20 MB/s | 2.62 MB |
+
+For fresh low, save Low and Live Streaming in Edit Connection before
+connecting. Initial Apple negotiation offers Adaptive DCT with the saved
+Tight quality hint. The first sampled codec counter contained one
+Adaptive DCT rectangle before the movie interval. All 134 counted movie
+rectangles were ZRLE. The trace does not identify the specific startup
+fallback condition. For the dynamic test, start a fresh high session, verify
+Adaptive DCT during a baseline replay, and switch to Low during the next
+replay. The dynamic quality setter withdraws Adaptive DCT and prefers
+Tight with hint `-29`. This server selected ZRLE, a lossless encoding that
+does not use the Tight hint. Settled playback stayed slow. Returning to High
+sent hint `-23` and left Adaptive DCT withdrawn on that connection. The
+same output rate loss could be reproduced without a midstream switch.
+
+The fresh-low replay had 70 distinct received, Core-published and
+Metal-presented markers. Source-to-present latency was 616 ms median and
+811 ms P90. The same sequence exposes both poor cadence and transmit
+queueing. Its measured images do not identify which missing source frames
+were skipped by server capture, server encoding, transport or client
+parsing before publication.
+
+An earlier two-mode iPhone comparison had the same source but no
+single-client confirmation. Manual On-Demand Frames presented 32 of 432
+distinct images (1.78/s), and manual Live Streaming presented 50 (2.78/s).
+The respective Core publications were 33 and 51. For the markers obtained
+in each run, Core publication to Swift upload took about 6 ms median, and
+upload to Metal presentation about 24–25 ms. This run can locate the
+observed stage at which markers are already missing. It does not establish
+the relative throughput of the two modes under exclusive load.
+
+A macOS test build from Apple GUI `585f2e9` used the same Mac as both server
+and client. Connect via the local loopback interface with one active session
+and verify that Display Settings reports Live Streaming. Keep the same
+resolution and test clip. The desktop client published 276 distinct markers,
+uploaded 273 to the texture and presented 271 (15.09/s). Source-to-present
+latency was 235 ms median and 310 ms P90. The server transmitted 6.09 MB/s
+with a 246 KB peak TCP Send-Q. The Core event channel reached its capacity of
+32 in sampled intervals. The desktop run did not record the selected
+encoder ID. Even with one connected client, the captured desktop contains
+part of the test client window, and the two processes share the host CPU.
+The path does not include the iPhone's Wi-Fi hop. Use the run to validate
+the local path and its stage timings; these differences prevent attributing
+the entire desktop/mobile gap to client performance.
+
 ## Optional XDB GUI bindings
 
 The default `rfb-ffi` build exports the existing VNC and Mac Screen Sharing
