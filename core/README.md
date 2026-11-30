@@ -244,6 +244,27 @@ All output checksums matched. The M2 combined timings ranged from 906 to
 1266 ms; this run does not establish a separate read-path gain on M2.
 These are base-rectangle CPU replay times, excluding network and display.
 
+Mobile GUI live comparison for `ee26118`: one M2 Max, the same
+3008 × 1692 numbered animation, manual Live, High, one client at a time.
+The Xiaomi builds were 115/116 (Core `c4be928`/`ee26118`); iPhone 13 mini
+builds 375/376 used the same Swift frame bridge and Core `6c29fe1`/`ee26118`.
+All nine screenshots per included run showed Adaptive DCT. An iPhone run
+which initially received ZRLE was excluded; reselecting High after Balanced
+enabled DCT. The number visible on the phone was compared with the source
+clock using the midpoint of each screenshot request.
+
+| Client | Median TCP queue before / after (decimal MB) | Largest sampled queue (MB) | Median displayed image age (s) |
+| --- | ---: | ---: | ---: |
+| Xiaomi 13 Ultra | 10.84 / 8.50 | 13.09 / 13.16 | 1.110 / 0.996 |
+| iPhone 13 mini | 0.54 / 2.90 | 2.70 / 4.10 | 0.570 / 0.168 |
+
+Android socket samples covered seconds 3–37 at about 0.26 s intervals.
+Nearest-rank P90 was 11.97 / 12.17 MB. iPhone queue readings were rounded
+values from the nine diagnostics screenshots in each run. Acquisition
+half-width was typically 0.35–0.36 s on Xiaomi and ranged from 0.29 to
+0.82 s on iPhone. A single replay per build and those capture windows cannot
+establish a repeatable end-to-end latency improvement.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
