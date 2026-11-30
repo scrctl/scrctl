@@ -314,6 +314,21 @@ Core `899f028` replaces per-bit reads with a buffered MSB-first reader and two e
 
 In a separate untimed verification pass, compare the complete BGRA framebuffers byte for byte immediately after **each** rectangle. Both devices matched across all 997,549,056 bytes and produced cumulative FNV-1a hash `7a5a3921fed9b97f`. The corpus exercises the base-update workload. End-to-end streaming latency and the performance of refinement updates require separate measurements.
 
+### Fixed-input decoder acceptance on Apple M2 Max
+
+On macOS 27.2.1 (arm64, Rust 1.100.0, Release), compile the decoder sources from `bb4f0af` and `899f028` into one executable. Load and verify the same 49 captured base rectangles before measurement. Run the two implementations in repeating ABBA order, 12 passes each with the same fresh decoder state and cache seed. Exclude file reads, seeding, output verification, scaling, serialization and presentation from decode timing. Screen sharing was idle. In a separate verification pass, compare the complete framebuffer after every rectangle: 49 matches, 997,549,056 bytes, cumulative FNV-1a `7a5a3921fed9b97f`.
+
+| Median | Baseline | Optimized |
+|---|---:|---:|
+| Wall time per 49 rectangles | 873.88 ms | 777.16 ms |
+| Throughput (source MP/s) | 285.38 | 320.90 |
+| Single-rectangle P90 (median of pass P90s) | 18.37 ms | 16.37 ms |
+| Decode-loop thread CPU time per 49 rectangles, independent repeat | 889.75 ms | 791.89 ms |
+
+The optimized decoder finished first in 11 of 12 adjacent wall-time pairs. Thread CPU time measures execution on the decoding thread and includes loop timing overhead. These results describe this captured base-rectangle corpus.
+
+The Android and Apple GUI pins were separately updated to `899f028` and installed with their normal app data preserved (Xiaomi build 117, version name `core899`; iPhone build 381). The Xiaomi pre-update live comparison preceded charging, while the updated runs occurred on external power with different initial receive queues. No matched-power live latency delta was established; no new iPhone live measurement was run.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
