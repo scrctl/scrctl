@@ -39,6 +39,7 @@ const APPLE_UPDATE_REARM_INTERVAL: std::time::Duration = std::time::Duration::fr
 // Apple may consume an incremental request without returning a frame when
 // the only dirty area lies outside the viewport.
 const APPLE_PULL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const APPLE_PULL_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 const CONTINUOUS_PRESSURE_WINDOW: std::time::Duration = std::time::Duration::from_millis(180);
 const CONTINUOUS_MAX_SAMPLE_GAP: std::time::Duration = std::time::Duration::from_millis(300);
 const CONTINUOUS_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -509,6 +510,84 @@ impl FrameRequests {
                 )
             }
         }
+    }
+}
+
+struct ApplePullRecovery {
+    area: Rect,
+    phase: ApplePullRecoveryPhase,
+}
+
+enum ApplePullRecoveryPhase {
+    Armed(tokio::time::Instant),
+    WaitingForChange(Vec<[u8; 3]>),
+}
+
+impl ApplePullRecovery {
+    fn track(pull: &mut Option<Self>, area: Rect, now: tokio::time::Instant) -> &mut Self {
+        if pull.as_ref().is_some_and(|state| state.area != area) {
+            *pull = None;
+        }
+        pull.get_or_insert_with(|| Self {
+            area,
+            phase: ApplePullRecoveryPhase::Armed(now + APPLE_PULL_REFRESH_AFTER),
+        })
+    }
+
+    fn observe_pixels(&mut self, now: tokio::time::Instant, framebuffer: &Mutex<Framebuffer>) {
+        if let ApplePullRecoveryPhase::WaitingForChange(before) = &self.phase {
+            // Re-encoding a static picture can vary slightly and can span
+            // multiple messages. Sample only while waiting for recovery.
+            let after = self.sample(framebuffer);
+            let changed = before
+                .iter()
+                .zip(&after)
+                .filter(|(old, new)| {
+                    old.iter()
+                        .zip(new.iter())
+                        .any(|(a, b)| a.abs_diff(*b) >= 24)
+                })
+                .take(2)
+                .count();
+            if changed < before.len().min(2) || before.is_empty() {
+                return;
+            }
+        }
+        self.phase = ApplePullRecoveryPhase::Armed(now + APPLE_PULL_REFRESH_AFTER);
+    }
+
+    fn incremental_retry(
+        &mut self,
+        now: tokio::time::Instant,
+        framebuffer: &Mutex<Framebuffer>,
+    ) -> bool {
+        if matches!(self.phase, ApplePullRecoveryPhase::Armed(deadline) if now >= deadline) {
+            self.phase = ApplePullRecoveryPhase::WaitingForChange(self.sample(framebuffer));
+            return false;
+        }
+        true
+    }
+
+    fn sample(&self, framebuffer: &Mutex<Framebuffer>) -> Vec<[u8; 3]> {
+        let framebuffer = framebuffer.lock().expect("framebuffer lock");
+        let Some(area) = clamp_rect(self.area, framebuffer.width(), framebuffer.height()) else {
+            return Vec::new();
+        };
+        let step = usize::from(area.width.max(area.height).div_ceil(128).max(1));
+        let stride = usize::from(framebuffer.width()) * 4;
+        let x = usize::from(area.x);
+        let y = usize::from(area.y);
+        let width = usize::from(area.width);
+        let height = usize::from(area.height);
+        let mut sample = Vec::with_capacity(width.div_ceil(step) * height.div_ceil(step));
+        for row in (y..y + height).step_by(step) {
+            for column in (x..x + width).step_by(step) {
+                let i = row * stride + column * 4;
+                let pixels = framebuffer.pixels();
+                sample.push([pixels[i], pixels[i + 1], pixels[i + 2]]);
+            }
+        }
+        sample
     }
 }
 
@@ -1737,6 +1816,7 @@ async fn reader_task<R>(
     let mut last_request: Option<std::time::Instant> = None;
     let mut last_request_size = (width, height);
     let mut pull_bootstrapped = false;
+    let mut pull_recovery: Option<ApplePullRecovery> = None;
     let mut last_bytes = bytes_read.load(Ordering::Relaxed);
     let mut automatic = AutomaticFrames::new(automatic_frame_updates, tokio::time::Instant::now());
     let mut automatic_target = None;
@@ -1763,7 +1843,9 @@ async fn reader_task<R>(
                 .buffer
                 .is_empty()
                 .then(|| bytes_read.load(Ordering::Relaxed));
-            let receive = read_message(&mut read, &mut state, &events, &mut sequence);
+            let progress_area = pull_recovery.as_ref().map(|recovery| recovery.area);
+            let receive =
+                read_message(&mut read, &mut state, &events, &mut sequence, progress_area);
             tokio::pin!(receive);
             // Keep polling the same read after a timer fires. It may have
             // already consumed part of an update.
@@ -1822,6 +1904,7 @@ async fn reader_task<R>(
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
                             pull_bootstrapped = pull && has_frame;
+                            pull_recovery = None;
                             if auto_update_armed {
                                 let size = {
                                     let framebuffer = framebuffer.lock().expect("framebuffer lock");
@@ -1917,7 +2000,10 @@ async fn reader_task<R>(
                                 let framebuffer = framebuffer.lock().expect("framebuffer lock");
                                 (framebuffer.width(), framebuffer.height())
                             };
-                            let packet = requests.request(true, size).to_vec();
+                            let now = tokio::time::Instant::now();
+                            let recovery =
+                                ApplePullRecovery::track(&mut pull_recovery, requests.area(size), now);
+                            let packet = requests.request(recovery.incremental_retry(now, &framebuffer), size).to_vec();
                             if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                                 break 'read;
                             }
@@ -1973,7 +2059,12 @@ async fn reader_task<R>(
                 }
             }
             Ok(message) => {
-                if sequence != previous_sequence && message == ServerMessage::Framebuffer {
+                if let ServerMessage::Framebuffer { pull_progress } = message
+                    && sequence != previous_sequence
+                {
+                    if pull_progress && let Some(recovery) = &mut pull_recovery {
+                        recovery.observe_pixels(tokio::time::Instant::now(), &framebuffer);
+                    }
                     let bytes = bytes_read
                         .load(Ordering::Relaxed)
                         .saturating_sub(previous_bytes);
@@ -2126,9 +2217,19 @@ async fn reader_task<R>(
                         last_request = Some(std::time::Instant::now());
                         last_request_size = size;
                         if pull {
+                            let now = tokio::time::Instant::now();
+                            if full_refresh {
+                                pull_recovery = None;
+                            } else {
+                                ApplePullRecovery::track(
+                                    &mut pull_recovery,
+                                    requests.area(size),
+                                    now,
+                                );
+                            }
                             pull_retry_deadline
                                 .as_mut()
-                                .reset(tokio::time::Instant::now() + pull_retry_interval);
+                                .reset(now + pull_retry_interval);
                         }
                     }
                     if arm_auto {
@@ -2191,7 +2292,7 @@ impl ReaderState {
 
 #[derive(PartialEq, Eq)]
 enum ServerMessage {
-    Framebuffer,
+    Framebuffer { pull_progress: bool },
     CursorOrRefinementOnly,
     EndOfContinuousUpdates,
     Other,
@@ -2202,6 +2303,7 @@ async fn read_message<R>(
     state: &mut ReaderState,
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
+    progress_area: Option<Rect>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2211,7 +2313,7 @@ where
     state.buffer.advance(1);
 
     match message_type {
-        0 => return handle_framebuffer_update(read, state, events, sequence).await,
+        0 => return handle_framebuffer_update(read, state, events, sequence, progress_area).await,
         1 => skip_colour_map(read, state).await?,
         2 => {
             events
@@ -2511,6 +2613,7 @@ async fn handle_framebuffer_update<R>(
     state: &mut ReaderState,
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
+    progress_area: Option<Rect>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2526,6 +2629,7 @@ where
     let collect_encodings = state.diagnostics.enabled.load(Ordering::Relaxed);
     let mut pixel_encodings = 0;
     let mut received_dct_tables = false;
+    let mut pull_progress = false;
     let mut cursor_or_refinement_only = rect_count != 0;
 
     for _ in 0..rect_count {
@@ -2812,6 +2916,9 @@ where
                         if collect_encodings {
                             pixel_encodings |= pixel_encoding_bit(encoding);
                         }
+                        // Apple can keep refining an old image during a stall.
+                        pull_progress |= !refinement
+                            && progress_area.is_some_and(|area| rects_overlap(area, damage));
                         damaged.push(damage);
                     }
                 }
@@ -2889,6 +2996,7 @@ where
         if collect_encodings {
             pixel_encodings |= pixel_encoding_bit(encoding);
         }
+        pull_progress |= progress_area.is_some_and(|area| rects_overlap(area, rect));
         damaged.push(rect);
     }
 
@@ -2949,7 +3057,7 @@ where
     Ok(if cursor_or_refinement_only {
         ServerMessage::CursorOrRefinementOnly
     } else {
-        ServerMessage::Framebuffer
+        ServerMessage::Framebuffer { pull_progress }
     })
 }
 
@@ -3159,6 +3267,19 @@ where
     Ok(())
 }
 
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    let (ax, ay, bx, by) = (
+        u32::from(a.x),
+        u32::from(a.y),
+        u32::from(b.x),
+        u32::from(b.y),
+    );
+    ax < bx + u32::from(b.width)
+        && bx < ax + u32::from(a.width)
+        && ay < by + u32::from(b.height)
+        && by < ay + u32::from(a.height)
+}
+
 fn clamp_rect(rect: Rect, width: u16, height: u16) -> Option<Rect> {
     if rect.width == 0 || rect.height == 0 || rect.x >= width || rect.y >= height {
         return None;
@@ -3257,6 +3378,45 @@ fn copy_region_scaled_from(framebuffer: &Framebuffer, rect: Rect, scale: u16) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_pull_refreshes_once_until_viewport_pixels_change() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 6,
+        };
+        let framebuffer = Mutex::new(Framebuffer::new(16, 6));
+        let now = tokio::time::Instant::now();
+        let mut recovery = None;
+        let state = ApplePullRecovery::track(&mut recovery, area, now);
+        assert!(state.incremental_retry(now, &framebuffer));
+        let stalled = now + APPLE_PULL_REFRESH_AFTER;
+        assert!(!state.incremental_retry(stalled, &framebuffer));
+
+        // Neither an unchanged refresh response, minor recompression
+        // differences, nor noise outside the viewport should re-arm recovery.
+        let refreshed = stalled + APPLE_PULL_REFRESH_AFTER;
+        state.observe_pixels(refreshed, &framebuffer);
+        {
+            let mut frame = framebuffer.lock().unwrap();
+            frame.pixels_mut()[0..8].fill(3);
+            frame.pixels_mut()[32..40].fill(255);
+        }
+        state.observe_pixels(refreshed, &framebuffer);
+        assert!(state.incremental_retry(refreshed, &framebuffer));
+
+        framebuffer.lock().unwrap().pixels_mut()[0..8].fill(255);
+        state.observe_pixels(refreshed, &framebuffer);
+        assert!(!state.incremental_retry(refreshed + APPLE_PULL_REFRESH_AFTER, &framebuffer));
+
+        let changed = Rect { x: 8, ..area };
+        let changed_at = refreshed + APPLE_PULL_REFRESH_AFTER;
+        let state = ApplePullRecovery::track(&mut recovery, changed, changed_at);
+        assert!(state.incremental_retry(changed_at, &framebuffer));
+        assert!(!state.incremental_retry(changed_at + APPLE_PULL_REFRESH_AFTER, &framebuffer));
+    }
 
     #[tokio::test]
     async fn rejects_combined_tunnels() {
