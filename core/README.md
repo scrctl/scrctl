@@ -164,14 +164,19 @@ by diagnostic-string references where the installed binary has no symbol.
 | `+0x444b4`, `+0x44378`, `+0x2a2cc` | MVS has its own parameter and quantization-table machinery. `DetermineEncodingParameters` reads session flags and the field populated by `TCPSend` after logging an estimated byte rate. `EncodeMVSQuantizationTables` emits a type-2 table update with encoding 1011. It is distinct from a pixel update. |
 | `+0x391a8`–`+0x39288`, `+0x3cd14` | RFB message 9 has a separate Apple auto-update branch that stores the interval and rectangle and can request screen-change monitoring from the user agent. It does not perform the primary-codec selection. |
 
-The dynamic high → low → high result matches these branches. Scrctl's
-`set_quality` withdraws 1011 for all manual quality presets, then moves
-Tight to the front. This server skips Tight and selects the next accepted
+The dynamic high → low → high result matches these branches. In the
+measured build, Scrctl's `set_quality` withdrew 1011 for all manual quality
+presets and moved Tight to the front. This server skips Tight and selects the next accepted
 codec, 16 in Scrctl's list. Sending another Tight hint without 1011 does
 not put MVS back in the list. The parser can select 1011 on a later
 `SetEncodings` in the same session, and the sender has a corresponding
 codec-change path. Whether a real Scrctl session recovers pixels after
 explicitly re-advertising 1011 was not tested in this static investigation.
+
+Core now places 1011 first when selecting High in an eligible Apple session.
+A duplex RFB test confirms that the same connection can publish an Adaptive
+DCT frame after that change. First-frame timeout and decode failure still
+keep the fallback in effect for the rest of the session.
 
 The fresh-low video count from the earlier measurement cannot say
 whether the initial 1011 rectangle carried pixels or only tables.

@@ -1089,19 +1089,22 @@ async fn apple_handshake_with_init(server: &mut DuplexStream, init: Vec<u8>) {
 #[tokio::test]
 async fn quality_changes_refresh_the_viewport_without_reconnecting() {
     timeout(Duration::from_secs(3), async {
-        for apple in [false, true] {
+        for (apple, adaptive_dct) in [(false, true), (true, false), (true, true)] {
             let (client, mut server) = duplex(4096);
             let mut config = SessionConfig::new("mock", 5900);
             config.apple_session = apple;
-            config.adaptive_dct = true;
+            config.adaptive_dct = adaptive_dct;
             let task = tokio::spawn(Session::connect_stream(client, config));
             if apple {
-                perform_apple_handshake(&mut server).await;
+                let mut init = server_init();
+                init[..4].copy_from_slice(&[0, 8, 0, 8]);
+                apple_handshake_with_init(&mut server, init).await;
             } else {
                 perform_handshake(&mut server).await;
             }
             let dct = rfb_proto::encoding::Encoding::AppleAdaptiveDct.to_id();
-            assert_eq!(read_setup(&mut server).await.contains(&dct), apple);
+            let dct_available = apple && adaptive_dct;
+            assert_eq!(read_setup(&mut server).await.contains(&dct), dct_available);
             let session = task.await.unwrap().unwrap();
             assert_eq!(session.is_apple_remote(), apple);
             assert!(!session.supports_file_upload());
@@ -1124,13 +1127,24 @@ async fn quality_changes_refresh_the_viewport_without_reconnecting() {
                 session.set_quality(level).await.unwrap();
                 let encodings = read_encodings(&mut server).await;
                 assert!(encodings.contains(&(i32::from(level) - 32)));
-                assert!(!encodings.contains(&dct));
-                assert_eq!(encodings[0], rfb_proto::encoding::Encoding::Tight.to_id());
+                let offers_dct = level == 9 && dct_available;
+                assert_eq!(encodings.contains(&dct), offers_dct);
+                let preferred = if offers_dct {
+                    dct
+                } else {
+                    rfb_proto::encoding::Encoding::Tight.to_id()
+                };
+                assert_eq!(encodings[0], preferred);
                 assert!(encodings.contains(&rfb_proto::encoding::Encoding::Zrle.to_id()));
                 server.read_exact(&mut request).await.unwrap();
                 assert_eq!(request, refresh);
             }
-            server.write_all(&raw_update()).await.unwrap();
+            let update = if dct_available {
+                adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0])
+            } else {
+                raw_update()
+            };
+            server.write_all(&update).await.unwrap();
             while !matches!(session.next_event().await.unwrap(), Event::Frame { .. }) {}
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(request, [3, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
@@ -1564,6 +1578,7 @@ async fn missing_adaptive_dct_cache_entry_falls_back_to_standard_encodings() {
 #[tokio::test]
 async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
     let (client, mut server) = duplex(64 * 1024);
+    let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
 
     let task = tokio::spawn(async move {
         perform_apple_handshake(&mut server).await;
@@ -1578,6 +1593,12 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
         let mut request = [0u8; 10];
         server.read_exact(&mut request).await.unwrap();
         assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
+
+        fallback_sent.send(()).unwrap();
+        let encodings = read_encodings(&mut server).await;
+        assert!(!encodings.contains(&1011));
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
         server.write_all(&frame[2..]).await.unwrap();
     });
 
@@ -1589,6 +1610,8 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
         session.next_event().await,
         Some(Event::Connected { .. })
     ));
+    fallback_ready.await.unwrap();
+    session.set_quality(9).await.unwrap();
     let frame = timeout(Duration::from_secs(7), session.next_event())
         .await
         .unwrap();
@@ -1777,6 +1800,10 @@ async fn apple_on_demand_applies_refinements_without_requesting_another_frame() 
         assert_eq!(request, full);
         peer.read_exact(&mut subscription).await.unwrap();
         assert_eq!(subscription[0], 9);
+        session.set_quality(9).await.unwrap();
+        assert!(!read_encodings(&mut peer).await.contains(&1011));
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, full);
         session.disconnect().await;
     })
     .await

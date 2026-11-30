@@ -446,6 +446,7 @@ struct FrameRequests {
     local_cursor: bool,
     apple_session: bool,
     apple_frame_updates: AppleFrameUpdateMode,
+    adaptive_dct_available: bool,
     offer_dct: bool,
     apple_auto_update: bool,
     offer_continuous: bool,
@@ -736,6 +737,7 @@ impl Session {
             } else {
                 config.apple_frame_updates
             },
+            adaptive_dct_available: config.adaptive_dct && apple_session,
             offer_dct: config.adaptive_dct && apple_session,
             apple_auto_update: false,
             offer_continuous: config.continuous_updates && !apple_session,
@@ -1165,8 +1167,9 @@ impl Session {
         result.await.map_err(|_| SessionError::Closed)
     }
 
-    /// Applies a fixed Tight JPEG quality in this session. It replaces
-    /// automatic quality adaptation and refreshes the current viewport.
+    /// Applies a fixed quality preset and refreshes the current viewport.
+    /// High restores Adaptive DCT on eligible Apple sessions. Other presets
+    /// use a fixed Tight JPEG quality hint.
     pub async fn set_quality(&self, level: u8) -> Result<(), SessionError> {
         if level > 9 {
             return Err(SessionError::InvalidInput(
@@ -1175,21 +1178,23 @@ impl Session {
         }
         let mut requests = self.frame_requests.lock().await;
         let size = self.size().ok_or(SessionError::Closed)?;
-        // Tight quality hints don't control Apple's adaptive DCT. Stop
-        // offering it for manual presets, but keep its decoder usable for
-        // any update already in flight.
-        let mut encodings = requests.advertised_encodings(level, false);
-        // Prefer Tight for manual quality; lossless encodings ignore the hint.
-        let tight = encodings
-            .iter()
-            .position(|&id| id == Encoding::Tight.to_id())
-            .unwrap();
-        encodings[..=tight].rotate_right(1);
+        // Lower presets temporarily withdraw Adaptive DCT. Keep its decoder
+        // available so High can re-advertise it and decode updates in flight.
+        let offer_dct = level == 9 && requests.adaptive_dct_available;
+        let mut encodings = requests.advertised_encodings(level, offer_dct);
+        if !offer_dct {
+            // Prefer Tight when selecting a JPEG quality.
+            let tight = encodings
+                .iter()
+                .position(|&id| id == Encoding::Tight.to_id())
+                .unwrap();
+            encodings[..=tight].rotate_right(1);
+        }
         let mut packet = set_encodings(&encodings);
         packet.extend_from_slice(&requests.request(false, size));
         self.send(packet).await?;
         requests.level = level;
-        requests.offer_dct = false;
+        requests.offer_dct = offer_dct;
         requests.adaptive = None;
         Ok(())
     }
@@ -1645,6 +1650,7 @@ async fn reader_task<R>(
                         waiting_for_dct = false;
                         initial_dct_pending = false;
                         let mut requests = frame_requests.lock().await;
+                        requests.adaptive_dct_available = false;
                         if requests.offer_dct {
                             // Some Macs accept Adaptive DCT but fail to encode initial pixels.
                             requests.offer_dct = false;
@@ -1791,9 +1797,10 @@ async fn reader_task<R>(
                     let total_bytes = bytes_read.load(Ordering::Relaxed);
                     let update_bytes = total_bytes.saturating_sub(last_bytes);
                     last_bytes = total_bytes;
-                    let mut changed = std::mem::take(&mut state.dct_failed) && requests.offer_dct;
-                    if changed {
-                        requests.offer_dct = false;
+                    let mut changed = false;
+                    if std::mem::take(&mut state.dct_failed) {
+                        requests.adaptive_dct_available = false;
+                        changed = std::mem::replace(&mut requests.offer_dct, false);
                     }
                     if let Some(level) = requests
                         .adaptive
