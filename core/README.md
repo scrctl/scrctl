@@ -291,6 +291,18 @@ On Xiaomi, also replay 49 captured 3008 × 1692 Adaptive DCT rectangles in their
 
 Total output throughput increased from 120.1 to 136.0 MB/s (+13.2%). The stage medians are independent. Median per-pass P90 processing time per rectangle fell from 43.55 to 38.53 ms. This replay measures the fixed workload; source output rate and socket queue depth are separate live measurements.
 
+Replay the same SHA-256-verified input and identical CPU pipeline on iPhone 13 mini. Load input files before timing and use the same decoder seed on both phones. All twelve handset passes matched the output hash above. The following rates use the **original rectangle pixel area** (49 × 3008 × 1692) and exclude the display pipeline.
+
+| Three-pass median, old → bulk | Xiaomi 13 Ultra | iPhone 13 mini |
+|---|---:|---:|
+| Decode, ms | 1539.16 → 1542.83 | 888.59 → 883.62 |
+| Sample framebuffer, ms | 173.48 → 173.35 | 49.67 → 49.62 |
+| Return-buffer packing, ms | 356.81 → 116.67 | 140.29 → 37.11 |
+| Timed total, ms | 2075.73 → 1833.87 | 1078.55 → 970.20 |
+| Source MP/s | 120.14 → 135.99 | 231.22 → 257.05 |
+
+The captured rectangles begin mid-session, so both devices replay a deterministic seeded dictionary; equivalence is relative to that common initial state. This corpus exercises Adaptive DCT base rectangles, not TCP fragmentation, server pacing, ZRLE or final presentation.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
