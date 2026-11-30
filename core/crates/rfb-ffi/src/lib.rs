@@ -13,6 +13,8 @@ use rfb_engine::session::{
     SshSettings as EngineSshSettings, WireGuardSettings as EngineWireGuardSettings,
 };
 
+mod frame_pixels;
+
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -949,6 +951,11 @@ impl RemoteSession {
     /// Returns a region sampled every `scale` pixels for a downscaled display.
     pub fn copy_region_scaled(&self, rect: Rect, scale: u16) -> Option<Vec<u8>> {
         self.session.copy_region_scaled(rect.into(), scale)
+    }
+
+    /// Copies a sampled BGRA region, serializing the pixels in bulk for display.
+    fn frame_pixels_scaled(&self, rect: Rect, scale: u16) -> frame_pixels::FramePixels {
+        frame_pixels::FramePixels(self.copy_region_scaled(rect, scale))
     }
 }
 

@@ -24,4 +24,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 uniffi = { version = "0.32", features = ["tokio"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
