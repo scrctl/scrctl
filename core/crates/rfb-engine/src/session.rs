@@ -530,6 +530,8 @@ pub struct FrameDiagnostics {
     pub received_updates: u64,
     pub published_updates: u64,
     pub pending_tcp_bytes: Option<u64>,
+    /// Bytes read from the RFB stream after the handshake.
+    pub received_bytes: u64,
 }
 
 #[derive(Default)]
@@ -537,6 +539,7 @@ struct DiagnosticCounters {
     enabled: AtomicBool,
     received: AtomicU64,
     published: AtomicU64,
+    received_bytes: Arc<AtomicU64>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     socket: Mutex<Option<std::os::fd::OwnedFd>>,
 }
@@ -558,6 +561,7 @@ impl DiagnosticCounters {
             received_updates: self.received.load(Ordering::Relaxed),
             published_updates: self.published.load(Ordering::Relaxed),
             pending_tcp_bytes,
+            received_bytes: self.received_bytes.load(Ordering::Relaxed),
         })
     }
 }
@@ -748,7 +752,7 @@ impl Session {
         let clipboard = Arc::new(Mutex::new(ClipboardState::default()));
 
         let (read_half, write_half) = tokio::io::split(stream);
-        let bytes_read = Arc::new(AtomicU64::new(0));
+        let bytes_read = diagnostics.received_bytes.clone();
         let ready_bytes = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);

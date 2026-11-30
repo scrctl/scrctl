@@ -616,6 +616,7 @@ pub struct FrameDiagnostics {
     pub received_updates: u64,
     pub published_updates: u64,
     pub pending_tcp_bytes: Option<u64>,
+    pub received_bytes: u64,
 }
 
 #[derive(uniffi::Object)]
@@ -682,6 +683,7 @@ impl RemoteSession {
                 received_updates: state.received_updates,
                 published_updates: state.published_updates,
                 pending_tcp_bytes: state.pending_tcp_bytes,
+                received_bytes: state.received_bytes,
             })
     }
 
