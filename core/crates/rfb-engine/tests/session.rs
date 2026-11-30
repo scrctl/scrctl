@@ -1824,6 +1824,7 @@ async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
         apple_handshake_with_init(&mut peer, init).await;
         read_setup(&mut peer).await;
         let session = task.await.unwrap().unwrap();
+        session.set_frame_diagnostics_enabled(true);
         assert!(matches!(
             session.next_event().await,
             Some(Event::Connected { .. })
@@ -1846,6 +1847,11 @@ async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
             session.next_event().await,
             Some(Event::Frame { sequence: 2, .. })
         ));
+
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Adaptive DCT", "Raw"]
+        );
 
         let mut refinement = adaptive_dct_update(&[1, 1, 1, 0x41, 0x84, 0, 0, 0]);
         refinement[9] = 16;
@@ -1938,6 +1944,81 @@ async fn apple_switches_frame_delivery_on_the_same_stream() {
         server.write_all(&pixels).await.unwrap();
         server.read_exact(&mut request).await.unwrap();
         assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 2, 0, 2]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn diagnostics_reports_recent_pixel_encodings_without_cursor_or_stale_data() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut server) = duplex(1024);
+        let task = tokio::spawn(Session::connect_stream(
+            client,
+            SessionConfig::new("mock", 5900),
+        ));
+        perform_handshake(&mut server).await;
+        read_setup(&mut server).await;
+        let session = task.await.unwrap().unwrap();
+        session.set_frame_diagnostics_enabled(true);
+        assert!(
+            session
+                .frame_diagnostics()
+                .unwrap()
+                .recent_pixel_encodings
+                .is_empty()
+        );
+
+        let mut mixed = raw_update();
+        mixed[3] = 2;
+        // CopyRect at (1,1), size 1 × 1, from (0,0).
+        mixed.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+        server.write_all(&mixed).await.unwrap();
+        while !matches!(
+            session
+                .next_event()
+                .await
+                .expect("session closed before mixed update"),
+            Event::Frame { sequence: 1, .. }
+        ) {}
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Raw", "CopyRect"]
+        );
+
+        // Pointer position is a pseudo-encoding and must not replace the pixel encodings.
+        server
+            .write_all(&[0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 255, 255, 255, 24])
+            .await
+            .unwrap();
+        while session.frame_diagnostics().unwrap().received_updates < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Raw", "CopyRect"]
+        );
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        assert!(
+            session
+                .frame_diagnostics()
+                .unwrap()
+                .recent_pixel_encodings
+                .is_empty()
+        );
+
+        server.write_all(&raw_update()).await.unwrap();
+        while !matches!(
+            session
+                .next_event()
+                .await
+                .expect("session closed before raw update"),
+            Event::Frame { sequence: 2, .. }
+        ) {}
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Raw"]
+        );
     })
     .await
     .unwrap();
