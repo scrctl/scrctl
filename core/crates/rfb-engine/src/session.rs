@@ -572,11 +572,86 @@ struct FrameUpdateChange {
     applied: Option<oneshot::Sender<()>>,
 }
 
+/// The decoder keeps a single current framebuffer. A display consumer that
+/// falls behind only needs the union of damage since its last delivery.
+struct EventReceiver {
+    queue: mpsc::Receiver<Event>,
+    deferred: Option<Event>,
+}
+
+impl EventReceiver {
+    async fn next(&mut self) -> Option<Event> {
+        if let Some(event) = self.deferred.take() {
+            return Some(event);
+        }
+        self.queue.recv().await
+    }
+
+    async fn next_display(&mut self) -> Option<Event> {
+        let event = self.next().await?;
+        // Leave normal delivery timing alone, including isolated refinements.
+        if self.queue.len() < 3 {
+            return Some(event);
+        }
+        let Event::Frame {
+            mut sequence,
+            mut rects,
+        } = event
+        else {
+            return Some(event);
+        };
+        // Drain a bounded burst. Keep non-frame events in order, especially
+        // resize/layout notifications that change the meaning of coordinates.
+        for _ in 0..EVENT_CHANNEL_CAPACITY - 1 {
+            let Ok(next) = self.queue.try_recv() else {
+                break;
+            };
+            match next {
+                Event::Frame {
+                    sequence: newer,
+                    rects: mut damage,
+                } => {
+                    // Don't turn highly fragmented traffic into an unbounded
+                    // amount of per-delivery region bookkeeping.
+                    if rects.len() + damage.len() > 64 {
+                        self.deferred = Some(Event::Frame {
+                            sequence: newer,
+                            rects: damage,
+                        });
+                        break;
+                    }
+                    for rect in damage.drain(..) {
+                        if !rects.iter().any(|previous| contains_rect(*previous, rect)) {
+                            rects.retain(|previous| !contains_rect(rect, *previous));
+                            rects.push(rect);
+                        }
+                    }
+                    sequence = newer;
+                }
+                event => {
+                    self.deferred = Some(event);
+                    break;
+                }
+            }
+        }
+        Some(Event::Frame { sequence, rects })
+    }
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && u32::from(outer.x) + u32::from(outer.width)
+            >= u32::from(inner.x) + u32::from(inner.width)
+        && u32::from(outer.y) + u32::from(outer.height)
+            >= u32::from(inner.y) + u32::from(inner.height)
+}
+
 /// A connected RFB session.
 pub struct Session {
     frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
-    events: AsyncMutex<mpsc::Receiver<Event>>,
+    events: AsyncMutex<EventReceiver>,
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
@@ -808,7 +883,10 @@ impl Session {
         let session = Self {
             frame_update_changes,
             commands: command_tx,
-            events: AsyncMutex::new(event_rx),
+            events: AsyncMutex::new(EventReceiver {
+                queue: event_rx,
+                deferred: None,
+            }),
             diagnostics,
             framebuffer,
             frame_requests,
@@ -911,7 +989,12 @@ impl Session {
     }
 
     pub async fn next_event(&self) -> Option<Event> {
-        self.events.lock().await.recv().await
+        self.events.lock().await.next().await
+    }
+
+    /// Coalesces queued pixel updates for consumers drawing the latest desktop.
+    pub async fn next_display_event(&self) -> Option<Event> {
+        self.events.lock().await.next_display().await
     }
 
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionError> {
@@ -2977,6 +3060,53 @@ mod tests {
             }
             Err(error) => panic!("unexpected error: {error}"),
         }
+    }
+
+    #[tokio::test]
+    async fn display_delivery_keeps_latest_damage_without_crossing_a_resize() {
+        let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let mut receive = EventReceiver {
+            queue,
+            deferred: None,
+        };
+        let left = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 20,
+        };
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        let distinct = Rect { x: 25, ..left };
+        let frame = |sequence, rects| Event::Frame { sequence, rects };
+        let resize = Event::Resized {
+            width: 100,
+            height: 100,
+        };
+
+        for event in [
+            frame(1, vec![left]),
+            frame(2, vec![whole]),
+            frame(3, vec![distinct]),
+            frame(4, vec![left]),
+            resize.clone(),
+            frame(5, vec![left]),
+            frame(6, vec![whole]),
+        ] {
+            send.try_send(event).unwrap();
+        }
+
+        assert_eq!(
+            receive.next_display().await,
+            Some(frame(4, vec![whole, distinct]))
+        );
+        assert_eq!(receive.next_display().await, Some(resize));
+        assert_eq!(receive.next_display().await, Some(frame(5, vec![left])));
+        assert_eq!(receive.next_display().await, Some(frame(6, vec![whole])));
     }
 
     #[test]

@@ -688,7 +688,10 @@ impl RemoteSession {
     }
 
     pub async fn next_event(&self) -> Option<SessionEvent> {
-        self.session.next_event().await.map(SessionEvent::from)
+        self.session
+            .next_display_event()
+            .await
+            .map(SessionEvent::from)
     }
 
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionFailure> {
