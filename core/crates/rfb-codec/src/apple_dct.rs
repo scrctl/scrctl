@@ -278,6 +278,16 @@ impl AdaptiveDctDecoder {
 
     /// Decodes one Adaptive DCT message (without the `u32` length prefix).
     pub fn decode_message(&mut self, message: &[u8], rect: Rect) -> Result<(), DecodeError> {
+        self.decode_message_damage(message, rect).map(|_| ())
+    }
+
+    /// Decodes the update and returns the bounding rectangle of pixels written.
+    /// A table update or a refinement containing only skipped tiles has no damage.
+    pub fn decode_message_damage(
+        &mut self,
+        message: &[u8],
+        rect: Rect,
+    ) -> Result<Option<Rect>, DecodeError> {
         self.check_format()?;
         let kind = *message
             .first()
@@ -285,13 +295,17 @@ impl AdaptiveDctDecoder {
         match kind {
             0 => {
                 self.check_rect(rect)?;
-                self.decode_type0(message, rect)
+                self.decode_type0(message, rect)?;
+                Ok(Some(rect))
             }
             1 => {
                 self.check_rect(rect)?;
                 self.decode_type1(message, rect)
             }
-            2 => self.decode_type2(message),
+            2 => {
+                self.decode_type2(message)?;
+                Ok(None)
+            }
             _ => Err(DecodeError::InvalidData(
                 "invalid adaptive DCT message type",
             )),
@@ -540,13 +554,17 @@ impl AdaptiveDctDecoder {
         Ok(())
     }
 
-    fn decode_type1(&mut self, message: &[u8], rect: Rect) -> Result<(), DecodeError> {
+    fn decode_type1(&mut self, message: &[u8], rect: Rect) -> Result<Option<Rect>, DecodeError> {
         if message.len() < 4 {
             return Err(DecodeError::Incomplete);
         }
         let mut bits = BitReader::new(&message[3..]);
-        for row in 0..usize::from(rect.height).div_ceil(TILE) {
-            for col in 0..usize::from(rect.width).div_ceil(TILE) {
+        let cols = usize::from(rect.width).div_ceil(TILE);
+        let rows = usize::from(rect.height).div_ceil(TILE);
+        let (mut first_col, mut first_row) = (cols, rows);
+        let (mut last_col, mut last_row) = (0, 0);
+        for row in 0..rows {
+            for col in 0..cols {
                 let key = (rect.x / 8 + col as u16, rect.y / 8 + row as u16);
                 match bits.read(2)? {
                     0 => continue,
@@ -568,6 +586,8 @@ impl AdaptiveDctDecoder {
                             let mut tile = [0; TILE_BYTES];
                             self.read_tile(usize::from(x), usize::from(y), &mut tile);
                             self.blit_tile(rect, col, row, &tile);
+                        } else {
+                            continue;
                         }
                     }
                     3 => {
@@ -580,9 +600,27 @@ impl AdaptiveDctDecoder {
                     }
                     _ => unreachable!(),
                 }
+                first_col = first_col.min(col);
+                first_row = first_row.min(row);
+                last_col = last_col.max(col + 1);
+                last_row = last_row.max(row + 1);
             }
         }
-        Ok(())
+        if last_col == 0 {
+            return Ok(None);
+        }
+        let (left, top) = tile_origin(rect, first_col, first_row);
+        let (right, bottom) = tile_origin(rect, last_col, last_row);
+        let x = left.max(usize::from(rect.x));
+        let y = top.max(usize::from(rect.y));
+        let width = right.min(usize::from(rect.x) + usize::from(rect.width)) - x;
+        let height = bottom.min(usize::from(rect.y) + usize::from(rect.height)) - y;
+        Ok(Some(Rect {
+            x: x as u16,
+            y: y as u16,
+            width: width as u16,
+            height: height as u16,
+        }))
     }
 
     fn store_refined(&mut self, planes: &Planes) {
@@ -1378,6 +1416,31 @@ mod tests {
         assert_eq!(DEFAULT_QUANT_CBCR[63], 0x63);
         assert_eq!(DEFAULT_QUANT_Y.len(), 64);
         assert_eq!(DEFAULT_QUANT_CBCR.len(), 64);
+    }
+
+    #[test]
+    fn sparse_refinement_reports_only_tiles_written() {
+        let mut decoder = AdaptiveDctDecoder::new(16, 8, PixelFormat::bgra8888());
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let whole = Rect { width: 16, ..tile };
+
+        decoder
+            .decode_message(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0], tile)
+            .unwrap();
+        let damage = decoder
+            .decode_message_damage(&[1, 1, 1, 0x41, 0x84, 0, 0, 0], whole)
+            .unwrap();
+        assert_eq!(damage, Some(tile));
+        assert_eq!(&decoder.framebuffer()[..4], &[125, 129, 134, 255]);
+        assert_eq!(
+            decoder.decode_message_damage(&[1, 1, 1, 0], whole).unwrap(),
+            None
+        );
     }
 
     #[test]

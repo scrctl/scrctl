@@ -1565,6 +1565,8 @@ struct ReaderState {
     pixel_format: PixelFormat,
     dct: Option<rfb_codec::apple_dct::AdaptiveDctDecoder>,
     dct_active: bool,
+    // Standard encodings can write pixels outside the DCT backing store.
+    dct_needs_seed: bool,
     dct_failed: bool,
     diagnostics: Arc<DiagnosticCounters>,
     full_refresh: bool,
@@ -1624,6 +1626,7 @@ async fn reader_task<R>(
         pixel_format: PixelFormat::bgra8888(),
         dct: None,
         dct_active: adaptive_dct,
+        dct_needs_seed: false,
         dct_failed: false,
         diagnostics,
         full_refresh: false,
@@ -2449,6 +2452,8 @@ where
                     .framebuffer
                     .lock()
                     .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                state.dct_needs_seed |=
+                    (framebuffer.width(), framebuffer.height()) != (width, height);
                 framebuffer.resize(width, height);
             }
             resized = Some((width, height));
@@ -2493,6 +2498,8 @@ where
                     .framebuffer
                     .lock()
                     .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                state.dct_needs_seed |=
+                    (framebuffer.width(), framebuffer.height()) != (new_width, new_height);
                 framebuffer.resize(new_width, new_height);
             }
             layout = Some((new_width, new_height, screens));
@@ -2513,6 +2520,8 @@ where
                         .framebuffer
                         .lock()
                         .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                    state.dct_needs_seed |=
+                        (framebuffer.width(), framebuffer.height()) != (info.width, info.height);
                     framebuffer.resize(info.width, info.height);
                 }
                 layout = Some((
@@ -2548,6 +2557,8 @@ where
                         .framebuffer
                         .lock()
                         .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                    state.dct_needs_seed |=
+                        (framebuffer.width(), framebuffer.height()) != (info.width, info.height);
                     framebuffer.resize(info.width, info.height);
                 }
                 if let Ok(mut displays) = state.displays.lock() {
@@ -2600,13 +2611,11 @@ where
             if length > MAX_TRANSFER_PAYLOAD {
                 return Err(SessionError::Protocol("adaptive DCT payload too large"));
             }
-            let mut data = Vec::with_capacity(4 + length);
-            data.extend_from_slice(&state.buffer[..4]);
             state.buffer.advance(4);
             fill_buffer(read, &mut state.buffer, length).await?;
-            data.extend_from_slice(&state.buffer[..length]);
-            state.buffer.advance(length);
-            let refinement = data.get(4) == Some(&1);
+            let payload = state.buffer.split_to(length);
+            let kind = payload.first().copied();
+            let refinement = kind == Some(1);
             cursor_or_refinement_only &= refinement && state.dct_active;
             if !state.dct_active {
                 continue;
@@ -2623,62 +2632,56 @@ where
                 )
             });
             decoder.resize(frame_width, frame_height);
-            let framebuffer = state.framebuffer.clone();
-            let mut failed = false;
-            if let Some(decoder) = state.dct.as_mut() {
-                let rect = Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                };
-                let prepared = if refinement {
-                    let visible = framebuffer.lock().map_err(|_| SessionError::Closed)?;
-                    decoder.prepare_refinement(rect, visible.pixels())
-                } else {
-                    Ok(())
-                };
-                match prepared.and_then(|()| decoder.decode_rect(&data, rect)) {
-                    // Type 2 only updates quantisation tables. Copying the DCT
-                    // backing store here would publish untouched pixels as damage.
-                    Ok(_) if data[4] == 2 => {
-                        received_dct_tables = true;
-                        continue;
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            let full_frame = rect
+                == (Rect {
+                    x: 0,
+                    y: 0,
+                    width: frame_width,
+                    height: frame_height,
+                });
+            let prepared = if refinement && state.dct_needs_seed {
+                let visible = state.framebuffer.lock().map_err(|_| SessionError::Closed)?;
+                decoder.prepare_refinement(rect, visible.pixels())
+            } else {
+                Ok(())
+            };
+            match prepared.and_then(|()| decoder.decode_message_damage(&payload, rect)) {
+                Ok(damage) => {
+                    received_dct_tables |= kind == Some(2);
+                    // A full base rectangle replaces both framebuffers. A full
+                    // refinement seeded them above before changing any tiles.
+                    if full_frame && kind != Some(2) {
+                        state.dct_needs_seed = false;
                     }
-                    Ok(_) => {
+                    if let Some(damage) = damage {
                         let stride = usize::from(frame_width) * 4;
-                        let row_bytes = usize::from(width) * 4;
+                        let row_bytes = usize::from(damage.width) * 4;
                         let source = decoder.framebuffer();
-                        if let Ok(mut framebuffer) = framebuffer.lock() {
-                            let pixels = framebuffer.pixels_mut();
-                            for row in 0..usize::from(height) {
-                                let offset = (usize::from(y) + row) * stride + usize::from(x) * 4;
-                                if offset + row_bytes <= source.len()
-                                    && offset + row_bytes <= pixels.len()
-                                {
-                                    pixels[offset..offset + row_bytes]
-                                        .copy_from_slice(&source[offset..offset + row_bytes]);
-                                }
-                            }
+                        let mut framebuffer =
+                            state.framebuffer.lock().map_err(|_| SessionError::Closed)?;
+                        let pixels = framebuffer.pixels_mut();
+                        for row in 0..usize::from(damage.height) {
+                            let offset =
+                                (usize::from(damage.y) + row) * stride + usize::from(damage.x) * 4;
+                            pixels[offset..offset + row_bytes]
+                                .copy_from_slice(&source[offset..offset + row_bytes]);
                         }
-                        damaged.push(Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        });
-                    }
-                    Err(_) => {
-                        failed = true;
+                        damaged.push(damage);
                     }
                 }
-            }
-            if failed {
-                cursor_or_refinement_only = false;
-                state.dct = None;
-                state.dct_active = false;
-                state.dct_failed = true;
-                state.full_refresh = true;
+                Err(_) => {
+                    cursor_or_refinement_only = false;
+                    state.dct = None;
+                    state.dct_active = false;
+                    state.dct_failed = true;
+                    state.full_refresh = true;
+                }
             }
             continue;
         }
@@ -2739,6 +2742,7 @@ where
             height,
         };
         decode_rect(read, state, rect, encoding).await?;
+        state.dct_needs_seed = true;
         if let Some(decoder) = &mut state.dct {
             decoder.invalidate_refinement_bases();
         }

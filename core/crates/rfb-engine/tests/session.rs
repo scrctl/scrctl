@@ -1811,6 +1811,81 @@ async fn apple_on_demand_applies_refinements_without_requesting_another_frame() 
 }
 
 #[tokio::test]
+async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.adaptive_dct = true;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..2].copy_from_slice(&16u16.to_be_bytes());
+        init[2..4].copy_from_slice(&8u16.to_be_bytes());
+        apple_handshake_with_init(&mut peer, init).await;
+        read_setup(&mut peer).await;
+        let session = task.await.unwrap().unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+
+        let mut raw = vec![0, 0, 0, 1, 0, 8, 0, 0, 0, 8, 0, 8];
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        for _ in 0..64 {
+            raw.extend_from_slice(&[40, 50, 60, 255]);
+        }
+        peer.write_all(&raw).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+
+        let base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
+        peer.write_all(&base).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 2, .. })
+        ));
+
+        let mut refinement = adaptive_dct_update(&[1, 1, 1, 0x41, 0x84, 0, 0, 0]);
+        refinement[9] = 16;
+        for sequence in 3..=4 {
+            peer.write_all(&refinement).await.unwrap();
+            assert_eq!(
+                session.next_event().await,
+                Some(Event::Frame {
+                    sequence,
+                    rects: vec![Rect {
+                        x: 0,
+                        y: 0,
+                        width: 8,
+                        height: 8
+                    }],
+                })
+            );
+            let all = session
+                .copy_region(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 8,
+                })
+                .unwrap();
+            assert_eq!(&all[..4], &[125, 129, 134, 255]);
+            for row in all.chunks_exact(16 * 4) {
+                assert!(
+                    row[8 * 4..]
+                        .chunks_exact(4)
+                        .all(|pixel| pixel == [40, 50, 60, 255])
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn apple_switches_frame_delivery_on_the_same_stream() {
     timeout(Duration::from_secs(3), async {
         let (client, mut server) = duplex(4096);
