@@ -876,34 +876,53 @@ fn next_cache_index(last: u16) -> u16 {
 
 /// MSB-first bit reader matching VNCKit's `reader` structure.
 struct BitReader<'a> {
-    data: &'a [u8],
-    position: usize,
+    tail: &'a [u8],
+    // Unread bits are left-aligned. A refill appends up to 32 bits.
+    window: u64,
+    available: u8,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+        Self {
+            tail: data,
+            window: 0,
+            available: 0,
+        }
     }
 
+    #[inline]
+    fn ensure(&mut self, bits: u8) -> Result<(), DecodeError> {
+        if self.available < bits {
+            let n = self.tail.len().min(4);
+            if self.available + (n as u8) * 8 < bits {
+                return Err(DecodeError::InvalidData("adaptive DCT bitstream exhausted"));
+            }
+            let mut word = [0u8; 4];
+            if let Some((chunk, rest)) = self.tail.split_first_chunk::<4>() {
+                word = *chunk;
+                self.tail = rest;
+            } else {
+                word[..n].copy_from_slice(self.tail);
+                self.tail = &[];
+            }
+            self.window |= u64::from(u32::from_be_bytes(word)) << (32 - self.available);
+            self.available += (n as u8) * 8;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn read(&mut self, bits: u8) -> Result<u32, DecodeError> {
         debug_assert!(bits <= 32);
-        let end = self
-            .position
-            .checked_add(usize::from(bits))
-            .ok_or(DecodeError::InvalidData(
-                "adaptive DCT bit position overflow",
-            ))?;
-        if end > self.data.len() * 8 {
-            return Err(DecodeError::InvalidData("adaptive DCT bitstream exhausted"));
+        if bits == 0 {
+            return Ok(0);
         }
-        let mut value = 0u32;
-        for _ in 0..bits {
-            let byte = self.data[self.position >> 3];
-            let bit = (byte >> (7 - (self.position & 7))) & 1;
-            value = (value << 1) | u32::from(bit);
-            self.position += 1;
-        }
-        Ok(value)
+        self.ensure(bits)?;
+        let value = self.window >> (64 - bits);
+        self.window <<= bits;
+        self.available -= bits;
+        Ok(value as u32)
     }
 }
 
@@ -967,6 +986,80 @@ fn chroma_dc(previous: i16, delta: i32) -> i16 {
     even.wrapping_sub((delta * 2) as u16) as i16
 }
 
+/// Short AC symbols that fit in one byte. Zero length delegates rare long
+/// prefixes and extended zero runs to the bit-by-bit grammar below.
+#[derive(Clone, Copy)]
+struct AcPrefix {
+    bits: u8,
+    advance: u8,
+    coefficient: i8,
+}
+
+const fn ac_prefixes(early: bool) -> [AcPrefix; 256] {
+    let mut table = [AcPrefix {
+        bits: 0,
+        advance: 0,
+        coefficient: 0,
+    }; 256];
+    let mut i = 0;
+    while i < 256 {
+        let byte = i as u8;
+        let (bits, advance, coefficient) = if byte & 0x80 == 0 {
+            match byte >> 5 {
+                0 => (3, 1, 0),
+                2 => (3, 1, 1),
+                3 => (3, 1, -1),
+                _ if byte & 0x10 == 0 => (4, 64, 0),
+                _ => {
+                    let run = (byte >> 2) & 3;
+                    if run < 3 { (6, 3 + run, 0) } else { (0, 0, 0) }
+                }
+            }
+        } else {
+            // 1, unary quotient (terminated by zero), suffix, sign.
+            let q = (byte << 1).leading_ones() as u8;
+            let suffix = if early {
+                if q < 4 { 2 } else { 3 }
+            } else if q == 0 {
+                1
+            } else if q == 1 {
+                2
+            } else {
+                3
+            };
+            let used = 3 + q + suffix;
+            if used > 8 {
+                (0, 0, 0)
+            } else {
+                let sign = (byte >> (8 - used)) & 1;
+                let value = (byte >> (9 - used)) & ((1 << suffix) - 1);
+                let base = if early {
+                    if q < 4 { 2 + 4 * q } else { 8 * q - 14 }
+                } else if q == 0 {
+                    2
+                } else if q == 1 {
+                    4
+                } else {
+                    8 * q - 8
+                };
+                let magnitude = (base + value) as i8;
+                (used, 1, if sign == 0 { magnitude } else { -magnitude })
+            }
+        };
+        table[i] = AcPrefix {
+            bits,
+            advance,
+            coefficient,
+        };
+        i += 1;
+    }
+    table
+}
+
+// The first five AC positions use a different magnitude grammar.
+static EARLY_AC: [AcPrefix; 256] = ac_prefixes(true);
+static LATE_AC: [AcPrefix; 256] = ac_prefixes(false);
+
 /// Decodes a new tile's coefficients (`_decode_new_idct_coefficients`).
 fn decode_new_coefficients(
     reader: &mut BitReader<'_>,
@@ -998,6 +1091,23 @@ fn decode_new_coefficients(
         } else {
             if k < usize::from(maximum) { 2 } else { 8 }
         };
+        if reader.ensure(8).is_ok() {
+            let index = (reader.window >> 56) as usize;
+            let prefix = if k <= 5 {
+                EARLY_AC[index]
+            } else {
+                LATE_AC[index]
+            };
+            if prefix.bits != 0 {
+                reader.window <<= prefix.bits;
+                reader.available -= prefix.bits;
+                if prefix.coefficient != 0 {
+                    planes[ZIGZAG[k]] = i16::from((i16::from(prefix.coefficient) * step) as i8);
+                }
+                k += usize::from(prefix.advance);
+                continue;
+            }
+        }
         let shift = match step {
             2 => 1,
             8 => 3,
@@ -1380,6 +1490,102 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_window_matches_msb_reader_across_refills_and_short_tails() {
+        let input = [0x9a, 0xc3, 0xf5, 0x18, 0x12, 0xf8, 0xa7, 0xed, 0x48, 0x73];
+        for len in 0..=input.len() {
+            for start in 0..=len * 8 {
+                for width in 0..=32 {
+                    let mut reader = BitReader::new(&input[..len]);
+                    for _ in 0..start {
+                        reader.read(1).unwrap();
+                    }
+                    if start + width > len * 8 {
+                        assert!(reader.read(width as u8).is_err());
+                        if start < len * 8 {
+                            assert_eq!(
+                                reader.read(1).unwrap(),
+                                u32::from(input[start / 8] >> (7 - start % 8) & 1)
+                            );
+                        }
+                    } else {
+                        let expected = (start..start + width).fold(0u32, |v, i| {
+                            (v << 1) | u32::from(input[i / 8] >> (7 - i % 8) & 1)
+                        });
+                        assert_eq!(reader.read(width as u8).unwrap(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_ac_tables_cover_exact_prefixes_in_both_zigzag_ranges() {
+        for (early, table) in [(true, &EARLY_AC), (false, &LATE_AC)] {
+            let mut specified = [false; 256];
+            let mut check = |code: usize, len: u8, advance: u8, coefficient: i8| {
+                for suffix in 0..1 << (8 - len) {
+                    let i = (code << (8 - len)) | suffix;
+                    assert!(!specified[i]);
+                    specified[i] = true;
+                    let symbol = table[i];
+                    assert_eq!(
+                        (symbol.bits, symbol.advance, symbol.coefficient),
+                        (len, advance, coefficient)
+                    );
+                }
+            };
+            check(0b000, 3, 1, 0);
+            check(0b010, 3, 1, 1);
+            check(0b011, 3, 1, -1);
+            check(0b0010, 4, 64, 0);
+            for run in 0..3 {
+                check(0b001100 | run, 6, 3 + run as u8, 0);
+            }
+            // Emit the prefix as a sequence of grammar tokens. Every
+            // possible eight-bit lookahead must select exactly one entry
+            // or fall through to the general decoder.
+            for q in 0..6 {
+                let width = if early {
+                    if q < 4 { 2 } else { 3 }
+                } else {
+                    (q + 1).min(3)
+                };
+                for value in 0..1 << width {
+                    for sign in [false, true] {
+                        let mut bits = Bits::new();
+                        bits.push_bit(true);
+                        for _ in 0..q {
+                            bits.push_bit(true);
+                        }
+                        bits.push_bit(false);
+                        bits.push(value, width);
+                        bits.push_bit(sign);
+                        if bits.bits.len() > 8 {
+                            continue;
+                        }
+                        let magnitude = if early {
+                            2 + q as i8 * 4
+                        } else {
+                            (2 << q) as i8
+                        };
+                        let signed = magnitude + value as i8;
+                        let code = bits.bits.iter().fold(0, |v, &b| (v << 1) | usize::from(b));
+                        check(
+                            code,
+                            bits.bits.len() as u8,
+                            1,
+                            if sign { -signed } else { signed },
+                        );
+                    }
+                }
+            }
+            for (symbol, expected) in table.iter().zip(specified) {
+                assert_eq!(symbol.bits != 0, expected);
             }
         }
     }
