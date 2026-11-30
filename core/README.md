@@ -251,8 +251,7 @@ screen-sharing (`0x1C0B851A4`) and system-audio (`0x1C0A02A7C`)
 negotiator settings. The AVConference encryption setup calls a cipher-suite
 key-length function (`0x1C0B2E8D8`), so the size of the outer RFB key record
 alone does not identify the selected suite. The Core envelope takes their transport
-parameters and directional key records as opaque inputs. It does not yet
-generate those offers or receive authenticated UDP media. The macOS canvas
+parameters and directional key records as opaque inputs. The macOS canvas
 can decode a complete HEVC sample with VideoToolbox and upload the resulting
 BGRA pixel buffer to Metal. Generated 128×72 SDR HEVC Main 4:2:0 and
 Main 4:4:4 8-bit fixtures decoded and read back from the local Metal
@@ -327,10 +326,34 @@ active until disconnect. The target exclusion and the saved native
 connection mode were restored after the test.
 [Mihomo TUN route exclusion](https://wiki.metacubex.one/en/config/inbound/tun/#route-exclude-address)
 
-The native run confirms the control order and the negotiated IDs.
-The binary-plist schema, suite ID mapping, parameter-set delivery and
-incoming media packetization still need verification. Keep standard
-as the default and open a fresh standard connection on explicit retry.
+Core can bind and connect both media sockets from the v1 notification
+using the local and peer addresses of the authenticated TCP connection.
+This preserves the fixed UDP ports and the TCP address family and scope.
+SSH and userspace VPN transports currently offer a byte stream only.
+
+In the installed AVConference image, the cipher-suite conversion at
+`0x1C0A88310` preserves suite ID 7. The transform-policy jump table at
+`0x1C06316F8` selects `0x1C08C53B8` for that ID. This branch sets a
+32-byte AES counter-mode key, 14-byte salt, 20-byte HMAC-SHA1 key and
+10-byte authentication tag. The packet authentication path at
+`0x1C08C8C5C`–`0x1C08C8C8C` includes the rollover counter for SRTP.
+
+Core's standalone video receiver implements the AES-256 counter-mode
+profile with an 80-bit HMAC-SHA1 tag, key derivation rate zero and no
+master key identifier. It opens only the configured source and payload
+type and checks the tag before decrypting or advancing the respective
+SRTP or SRTCP replay window. It still needs a native datagram check with
+parameters from a successful authorized session.
+[RFC 3711](https://www.rfc-editor.org/rfc/rfc3711)
+[RFC 6188](https://www.rfc-editor.org/rfc/rfc6188)
+
+The AVConference HEVC packet parser (`0x1C0B50948`, called by video
+frame assembly) handles NAL aggregation and fragmentation. The
+Remote Desktop session's payload options and parameter-set delivery
+still need confirmation. The binary-plist offer and answer schema,
+virtual-display configuration and media startup remain outside the
+current connection path. Keep standard as the default and open a fresh
+standard connection on explicit retry.
 
 For acceptance, run native High Performance, Scrctl High Performance and
 Scrctl Standard sequentially with the same target, resolution, source

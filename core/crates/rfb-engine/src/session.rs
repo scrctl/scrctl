@@ -13,7 +13,7 @@ use bytes::{Buf, BytesMut};
 pub use rfb_codec::Rect;
 use rfb_codec::{CursorShape, DecodeError, Decoder, Framebuffer};
 use rfb_io::{HostKeyPolicy, SshAuth, SshConfig as IoSshConfig};
-use rfb_proto::apple_media::SingleVideoConfiguration;
+use rfb_proto::apple_media::{MediaControl, SingleVideoConfiguration};
 use rfb_proto::encoding::Encoding;
 use rfb_proto::messages::{
     client_cut_text, framebuffer_update_request, key_event, pointer_event, set_encodings,
@@ -30,6 +30,7 @@ use crate::apple_displays;
 use crate::apple_download::{DownloadEvent as AppleDownloadEvent, DownloadTransfer};
 use crate::apple_file_transfer::{self, MAX_TRANSFER_PAYLOAD, RemoteFile};
 use crate::apple_input;
+use crate::apple_media::{AppleMediaSockets, DirectEndpoints};
 use crate::frame_policy::AutomaticFrames;
 use crate::handshake::{self, ClientConfig, HandshakeError};
 use crate::quality::AdaptiveQuality;
@@ -575,6 +576,7 @@ pub struct Session {
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
     apple_media_control: broadcast::Sender<Vec<u8>>,
+    direct_endpoints: Option<DirectEndpoints>,
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
@@ -616,6 +618,7 @@ impl Session {
             ));
         }
         let diagnostics = Arc::new(DiagnosticCounters::default());
+        let mut direct_endpoints = None;
         let stream: rfb_io::BoxedTransport = if let Some(wireguard) = &config.wireguard {
             let options = rfb_io::TunnelOptions {
                 dns_fallback: wireguard.dns_fallback,
@@ -674,6 +677,11 @@ impl Session {
             rfb_io::connect_ssh(&ssh_config).await?
         } else {
             let stream = rfb_io::connect_tcp(&config.host, config.port).await?;
+            direct_endpoints = stream
+                .local_addr()
+                .ok()
+                .zip(stream.peer_addr().ok())
+                .map(|(local, peer)| DirectEndpoints { local, peer });
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 use std::os::fd::AsFd as _;
@@ -684,20 +692,21 @@ impl Session {
             }
             Box::new(stream)
         };
-        Self::connect_with_diagnostics(stream, config, diagnostics).await
+        Self::connect_with_diagnostics(stream, config, diagnostics, direct_endpoints).await
     }
 
     pub async fn connect_stream<T>(stream: T, config: SessionConfig) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        Self::connect_with_diagnostics(stream, config, Arc::default()).await
+        Self::connect_with_diagnostics(stream, config, Arc::default(), None).await
     }
 
     async fn connect_with_diagnostics<T>(
         mut stream: T,
         config: SessionConfig,
         diagnostics: Arc<DiagnosticCounters>,
+        direct_endpoints: Option<DirectEndpoints>,
     ) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -810,6 +819,7 @@ impl Session {
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
             apple_media_control,
+            direct_endpoints,
             diagnostics,
             framebuffer,
             frame_requests,
@@ -861,6 +871,30 @@ impl Session {
     /// sending an offer so that a fast server answer cannot be missed.
     pub fn subscribe_apple_media(&self) -> broadcast::Receiver<Vec<u8>> {
         self.apple_media_control.subscribe()
+    }
+
+    /// Binds the fixed UDP ports from a media notification on the same local
+    /// address as the authenticated TCP stream. Stream-only transports cannot
+    /// supply the endpoints this requires.
+    pub async fn bind_apple_media_sockets(
+        &self,
+        notification: MediaControl<'_>,
+    ) -> Result<AppleMediaSockets, SessionError> {
+        let MediaControl::Notification {
+            audio_port,
+            video_port,
+        } = notification
+        else {
+            return Err(SessionError::InvalidInput(
+                "expected Apple media notification",
+            ));
+        };
+        let Some(endpoints) = self.direct_endpoints.filter(|_| self.apple_session) else {
+            return Err(SessionError::InvalidInput(
+                "Apple media sockets require a direct Apple connection",
+            ));
+        };
+        Ok(endpoints.bind_media(audio_port, video_port).await?)
     }
 
     /// Sends a media backend's single-video offer on an established Apple
