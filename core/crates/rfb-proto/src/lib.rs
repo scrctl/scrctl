@@ -4,6 +4,7 @@
 //! wire messages so that transports and frontends stay thin.
 
 pub mod apple_auth;
+pub mod apple_media;
 pub mod auth;
 pub mod encoding;
 pub mod messages;

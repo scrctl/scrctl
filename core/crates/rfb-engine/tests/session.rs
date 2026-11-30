@@ -4,6 +4,7 @@ use rfb_codec::Rect;
 use rfb_engine::apple_file_transfer as ft;
 use rfb_engine::apple_file_transfer::RemoteFile;
 use rfb_engine::session::{AppleFrameUpdateMode, DisplayScreen, Event, Session, SessionConfig};
+use rfb_proto::apple_media::{MediaControl, MediaOffer, SingleVideoConfiguration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::timeout;
 
@@ -156,6 +157,145 @@ fn cursor_update() -> Vec<u8> {
     update.extend_from_slice(&0u16.to_be_bytes());
     update.extend_from_slice(&(-232i32).to_be_bytes());
     update
+}
+
+#[tokio::test]
+async fn apple_media_control_does_not_consume_a_frame_request() {
+    let (client, mut server) = duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        perform_apple_handshake(&mut server).await;
+        let encodings = read_setup(&mut server).await;
+        assert!(!encodings.contains(&1010));
+
+        let mut body = [0; 16];
+        body[..4].copy_from_slice(&[0, 3, 0, 1]);
+        let message = apple_media_update(&body);
+        server.write_all(&message[..17]).await.unwrap();
+        server.write_all(&message[17..]).await.unwrap();
+
+        let mut request = [0; 10];
+        assert!(
+            timeout(Duration::from_millis(50), server.read_exact(&mut request))
+                .await
+                .is_err()
+        );
+        server.write_all(&raw_update()).await.unwrap();
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request[..2], &[3, 1]);
+    });
+
+    let mut config = SessionConfig::new("mock", 5900);
+    config.apple_session = true;
+    let session = Session::connect_stream(client, config).await.unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::Connected { .. })
+    ));
+    let frame = timeout(Duration::from_secs(2), session.next_event())
+        .await
+        .unwrap();
+    assert!(matches!(frame, Some(Event::Frame { sequence: 1, .. })));
+    server_task.await.unwrap();
+}
+
+fn apple_media_update(body: &[u8]) -> Vec<u8> {
+    let mut update = vec![0, 0, 0, 1];
+    update.extend_from_slice(&[0; 8]);
+    update.extend_from_slice(&1010_i32.to_be_bytes());
+    update.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+    update.extend_from_slice(body);
+    update
+}
+
+#[tokio::test]
+async fn apple_single_video_configuration_uses_the_rfb_control_stream() {
+    let (client, mut server) = duplex(64 * 1024);
+    let (subscribed, wait_for_subscription) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        perform_apple_handshake(&mut server).await;
+        let encodings = read_setup(&mut server).await;
+        assert!(!encodings.contains(&1010));
+        wait_for_subscription.await.unwrap();
+
+        let mut notification = [0; 36];
+        notification[..4].copy_from_slice(&[0, 1, 0, 1]);
+        notification[8..10].copy_from_slice(&5900u16.to_be_bytes());
+        notification[14..16].copy_from_slice(&5901u16.to_be_bytes());
+        server
+            .write_all(&apple_media_update(&notification))
+            .await
+            .unwrap();
+
+        let mut packet = [0; 225];
+        server.read_exact(&mut packet).await.unwrap();
+        assert_eq!(
+            &packet[..20],
+            &[
+                0x1c, 0, 0, 221, 0, 3, 0, 0, 0, 4, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(&packet[20..36], &[0x9a; 16]);
+        assert_eq!(&packet[36..82], &[0x11; 46]);
+        assert_eq!(&packet[82..128], &[0x22; 46]);
+        assert_eq!(&packet[128..130], &[0xa1, 0xa2]);
+        assert_eq!(&packet[130..176], &[0x33; 46]);
+        assert_eq!(&packet[176..222], &[0x44; 46]);
+        assert_eq!(&packet[222..], &[0xb1, 0xb2, 0xb3]);
+
+        let mut reply = vec![0; 18];
+        reply[..4].copy_from_slice(&[0, 2, 0, 2]);
+        reply[4..8].copy_from_slice(&4u32.to_be_bytes());
+        reply[8..10].copy_from_slice(&2u16.to_be_bytes());
+        reply[10..12].copy_from_slice(&3u16.to_be_bytes());
+        reply.extend_from_slice(&[0xc1, 0xc2, 0xd1, 0xd2, 0xd3]);
+        server.write_all(&apple_media_update(&reply)).await.unwrap();
+    });
+
+    let mut config = SessionConfig::new("mock", 5900);
+    config.apple_session = true;
+    let session = Session::connect_stream(client, config).await.unwrap();
+    let mut responses = session.subscribe_apple_media();
+    subscribed.send(()).unwrap();
+    let notification = timeout(Duration::from_secs(2), responses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        MediaControl::parse(&notification),
+        Some(MediaControl::Notification {
+            audio_port: 5900,
+            video_port: 5901,
+        })
+    );
+    session
+        .configure_apple_media(&SingleVideoConfiguration {
+            flags: 4,
+            session_id: [0x9a; 16],
+            audio: MediaOffer {
+                key_records: &[[0x11; 46], [0x22; 46]],
+                parameters: &[0xa1, 0xa2],
+            },
+            video: MediaOffer {
+                key_records: &[[0x33; 46], [0x44; 46]],
+                parameters: &[0xb1, 0xb2, 0xb3],
+            },
+        })
+        .await
+        .unwrap();
+    let body = timeout(Duration::from_secs(2), responses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        MediaControl::parse(&body),
+        Some(MediaControl::Answer {
+            flags: 4,
+            audio: &[0xc1, 0xc2],
+            video: &[0xd1, 0xd2, 0xd3],
+            second_video: &[],
+        })
+    );
+    server_task.await.unwrap();
 }
 
 #[tokio::test]

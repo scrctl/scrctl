@@ -193,6 +193,154 @@ Reproduce the inspection with `launchctl print system/com.apple.screensharing`,
 executables. Other macOS builds and architecture slices, other screen
 sharing modes, and broader codec support were outside this inspection.
 
+### High Performance screen sharing on macOS 27.2.1
+
+The offsets below refer to the same installed `screensharingd` slice as
+above. Function labels come from diagnostic strings, except for the
+VideoToolbox imports.
+
+| Offset | Static evidence |
+| --- | --- |
+| `+0x36b60`–`+0x36b94`, `+0x40a38`, `+0x37d04` | Viewer message `0x1c` dispatches to the media configuration path. The handler checks for a 20-byte prefix and reads two big-endian 16-bit fields that the diagnostic calls message size and version. |
+| `+0x3ac50`, `+0x3effc`, `+0x41234` | The media handler can reject High Performance. The configuration and initialization paths log the destination port, base UDP port, stream count and HDR settings. |
+| `+0x412a0`–`+0x412b4`, `+0x41664`–`+0x41678`, `+0x4279c`–`+0x427b0` | The code building media message 1, the media error and the media answer each writes an RFB framebuffer-update header for one zero-size rectangle, followed by encoding `1010` (`00 00 03 f2`). This identifies the outgoing RFB envelope before transport wrapping. |
+| `+0x41358`–`+0x41374`, `+0x427c4`–`+0x427d8` | The message 1 payload starts with a big-endian 16-bit length of 36, followed by version 1. The answer writes its payload length minus the two-byte length field and writes version 2. |
+| `+0x3403c`, `+0x57014` | The daemon contains paths labeled `UDPGetStatusReplyFromReceiver` and `UDPWriteNetworkPacket`. |
+| `+0x1b7b0`–`+0x1b7b8` | A daemon path passes `kVTProfileLevel_HEVC_Main444_AutoLevel` to `VTSessionSetProperty`. This confirms an HEVC Main 4:4:4 configuration in the binary. |
+
+In the installed `ScreensharingAgent` slice, `+0x8a60` and `+0x8b2c`
+reference AVConference transport negotiation, and `+0xa18c` allocates an
+AVConference video stream. The UDP setup at `+0x8fdc` names separate
+viewer-to-server and server-to-viewer media keys in its method diagnostic.
+Use flow timing and endpoint diagnostics during the native comparison.
+Packet captures alone may leave the media payload opaque.
+
+The native viewer uses the `arm64e` ScreenSharing framework in the dyld
+shared cache, UUID `DEB32EAA-96FA-3E60-A23A-472E70F41A99`. Inspect it
+with `xcrun dyld_info -disassemble` on
+`/System/Library/PrivateFrameworks/ScreenSharing.framework/Versions/A/ScreenSharing`.
+The following are unslid addresses reported by that tool:
+
+| Address | Client evidence |
+| --- | --- |
+| `0x22E9ED634`, `0x22EA4E678`–`0x22EA4E698` | `stConfigureServerMediaStream` calls `RFBMediaStreamServerConfiguration`, which writes viewer message `0x1c` and a big-endian version of 3. |
+| `0x22EA54EDC`, `0x22EA5594C`, `0x22EA55B84`–`0x22EA55C18` | The viewer dispatches encoding `1010` to a control parser which reads a two-byte big-endian length and requires a body of at least six bytes. |
+| `0x22E9D7164` | `doesServerSupportProMode` has separate SafeView and non-SafeView branches. The return condition differs between those branches. |
+
+The version 3 single-video configuration declares its total size minus
+four bytes. The audio and first-video offer lengths are big-endian fields
+at offsets 10 and 12. After the header and 16-byte session identifier,
+each offer includes two 46-byte key records and its parameter bytes.
+The client writes these records at `0x22EA4E6C8`–`0x22EA4E764` and the
+daemon identifies the offer lengths at `+0x3d00c`–`+0x3d074`.
+
+Core exposes the version 3 envelope on an established Apple session via
+`configure_apple_media` and delivers length-validated `1010` bodies
+through `subscribe_apple_media`. `MediaControl::parse` reads the v1
+notification ports, v2 answer flags and length-delimited audio and video
+blobs, and v1 error fields. AVConference answer blobs stay opaque. A
+duplex fixture verifies notification → configuration → answer and the
+exact request bytes. A second fixture verifies continued standard framing
+after a media error. An ordinary connection sends neither a media
+configuration nor an advertisement for `1010`.
+
+The client builds RTP sockets (`0x22E9E8628`) and logs both SRTP and SRTCP
+cipher-suite configuration. The dyld-cache AVConference image, UUID
+`D57227F5-F343-3547-A231-A822508F77CA`, has separate Remote Desktop
+screen-sharing (`0x1C0B851A4`) and system-audio (`0x1C0A02A7C`)
+negotiator settings. The AVConference encryption setup calls a cipher-suite
+key-length function (`0x1C0B2E8D8`), so the size of the outer RFB key record
+alone does not identify the selected suite. The Core envelope takes their transport
+parameters and directional key records as opaque inputs. It does not yet
+generate those offers or receive authenticated UDP media. The macOS canvas
+can decode a complete HEVC sample with VideoToolbox and upload the resulting
+BGRA pixel buffer to Metal. Generated 128×72 SDR HEVC Main 4:2:0 and
+Main 4:4:4 8-bit fixtures decoded and read back from the local Metal
+texture. The actual screen-sharing codec profile and packetization
+remain unverified. The macOS canvas also accepts authenticated RTP from
+a single HEVC source. Its RFC 7798 path handles single NAL units,
+aggregation and fragmentation without decoding-order numbers. The
+same generated 4:2:0 and 4:4:4 samples were packetized into RTP fragments,
+reassembled, decoded and read back from Metal. No Apple UDP packets or
+SRTP keys were used in the fixture.
+
+Apple documents bidirectional UDP reachability on ports 5900–5902, a
+single active High Performance session per Mac, and physical display
+blanking when signing in as the user already logged in on the target.
+Use an exclusively reserved Apple silicon target for the native baseline.
+[Apple Screen Sharing requirements](https://support.apple.com/en-ie/guide/mac-help/mchl1883115d/27/mac/27)
+
+The native Screen Sharing app on the test Mac refused a new connection
+to `127.0.0.1` with the message that it cannot control its own screen,
+even though TCP port 5900 accepted a connection. The attempt did not
+reach the screen sharing mode selection. A TCP-only relay on another
+loopback port reached the native login dialog. After authentication the
+app opened a standard session directly. Its toolbar identified dynamic
+resolution and HDR as unavailable in a standard connection. The relay
+was bound to loopback and was stopped after the observation. This run
+tested the TCP relay path and did not exercise a UDP media relay. Use
+two Apple silicon Macs for the native comparison.
+
+On November 30, 2026, an authorized two-Mac comparison reached the
+native single-virtual-display SDR negotiation. The viewer logged a
+`1010` media notification, sent a configuration with 435-byte audio and
+559-byte first-video offers, then received a version 2 media answer.
+AVConference accepted two answer blobs of 316 and 462 bytes. Both
+started with the `bplist00` signature. The negotiated video configuration
+was 3840×2160 at 60 fps, HDR mode 0, receive codec ID 102, RTP payload
+type 100, and SRTP and SRTCP suite ID 7. These numbers are AVConference
+values from the viewer log.
+
+The viewer's route to the target went through `utun4`. On that interface,
+the trace counted 33 outgoing UDP packets to port 5900 and 38 to port 5901,
+with no UDP packets from the target. The native viewer reported
+media stream start error type 3, code −1, then closed the connection
+without a media first frame. The observation establishes missing UDP
+return traffic at the viewer interface. A server-side capture would be
+needed to tell whether the requests reached the target.
+
+A follow-up trace captured the same native failure at the local TUN,
+both WireGuard gateways and the viewer's Ethernet interface. The target
+sent UDP from its ports 5900 and 5901 to the viewer's physical address on
+those same destination ports. Over the 17-second Ethernet observation,
+the viewer received 1,234 packets on UDP 5900 and 5,191 on UDP 5901.
+There were no corresponding inbound packets on the viewer's TUN. The
+native AVConference sockets were connected on the TUN address. The
+outbound probes started at TUN source ports 5900 and 5901 and appeared at
+the physical address with ephemeral source ports. The video return
+traffic therefore reached the viewer's Ethernet interface outside the
+native client's connected TUN sockets. No route or firewall changes
+were made during this comparison.
+
+ClashX Meta's core log identifies `utun4` as its adapter and records both
+UDP flows matching a private-address `DIRECT` rule. The physical-interface
+route to the same host used the local gateway. An interface-bound TCP
+probe on that route read the target's RFB 003.889 greeting. The affected
+test still used the TUN route, even with a direct proxy rule. A native
+single-display comparison temporarily excluded only the target address
+from TUN routing. The viewer and target remained on different routed
+subnets. Both native media sockets bound to the viewer's physical address
+on UDP ports 5900 and 5901, preserving those source ports. The capture
+showed both directions on both ports. The viewer logged its first video
+frame 253 ms after the version 2 media answer and the connection stayed
+active until disconnect. The target exclusion and the saved native
+connection mode were restored after the test.
+[Mihomo TUN route exclusion](https://wiki.metacubex.one/en/config/inbound/tun/#route-exclude-address)
+
+The native run confirms the control order and the negotiated IDs.
+The binary-plist schema, suite ID mapping, parameter-set delivery and
+incoming media packetization still need verification. Keep standard
+as the default and open a fresh standard connection on explicit retry.
+
+For acceptance, run native High Performance, Scrctl High Performance and
+Scrctl Standard sequentially with the same target, resolution, source
+clip and network. Record connect-to-first-presented-frame time, distinct
+source markers presented per second, source-to-present median and P90,
+and queue depth or packet backlog where observable. Record missing
+measurements as unavailable. Check keyboard and pointer input, normal
+session teardown, blocked media UDP, reconnect, resolution changes and
+standard-mode regression.
+
 ## Optional XDB GUI bindings
 
 The default `rfb-ffi` build exports the existing VNC and Mac Screen Sharing

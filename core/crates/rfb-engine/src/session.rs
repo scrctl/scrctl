@@ -13,6 +13,7 @@ use bytes::{Buf, BytesMut};
 pub use rfb_codec::Rect;
 use rfb_codec::{CursorShape, DecodeError, Decoder, Framebuffer};
 use rfb_io::{HostKeyPolicy, SshAuth, SshConfig as IoSshConfig};
+use rfb_proto::apple_media::SingleVideoConfiguration;
 use rfb_proto::encoding::Encoding;
 use rfb_proto::messages::{
     client_cut_text, framebuffer_update_request, key_event, pointer_event, set_encodings,
@@ -21,7 +22,7 @@ use rfb_proto::messages::{
 use rfb_proto::pixel_format::PixelFormat;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::apple_cursor::AppleCursorCache;
@@ -573,6 +574,7 @@ pub struct Session {
     frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
+    apple_media_control: broadcast::Sender<Vec<u8>>,
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
@@ -753,6 +755,7 @@ impl Session {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (frame_update_changes, mode_changes) = mpsc::channel(1);
+        let (apple_media_control, _) = broadcast::channel(8);
 
         let writer = tokio::spawn(writer_task(write_half, command_rx));
 
@@ -799,12 +802,14 @@ impl Session {
             diagnostics.clone(),
             downloads.clone(),
             clipboard.clone(),
+            apple_media_control.clone(),
         ));
 
         let session = Self {
             frame_update_changes,
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
+            apple_media_control,
             diagnostics,
             framebuffer,
             frame_requests,
@@ -849,6 +854,30 @@ impl Session {
             let _ = session.ensure_apple_client_version().await;
         }
         Ok(session)
+    }
+
+    /// Subscribes to length-validated bodies parsed by
+    /// [`rfb_proto::apple_media::MediaControl::parse`]. Subscribe before
+    /// sending an offer so that a fast server answer cannot be missed.
+    pub fn subscribe_apple_media(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.apple_media_control.subscribe()
+    }
+
+    /// Sends a media backend's single-video offer on an established Apple
+    /// session. A successful send does not imply that the server accepted it.
+    pub async fn configure_apple_media(
+        &self,
+        configuration: &SingleVideoConfiguration<'_>,
+    ) -> Result<(), SessionError> {
+        if !self.apple_session {
+            return Err(SessionError::InvalidInput(
+                "Apple media requires an Apple session",
+            ));
+        }
+        let packet = configuration.encode().ok_or(SessionError::InvalidInput(
+            "Apple media configuration is too large",
+        ))?;
+        self.send(packet).await
     }
 
     pub fn has_input_encryption(&self) -> bool {
@@ -1456,6 +1485,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
 }
 
 struct ReaderState {
+    apple_session: bool,
     apple_cursors: AppleCursorCache,
     buffer: BytesMut,
     decoder: Decoder,
@@ -1473,6 +1503,7 @@ struct ReaderState {
     downloads: Arc<Mutex<HashMap<u32, DownloadTransfer>>>,
     commands: mpsc::Sender<WriteCommand>,
     clipboard: Arc<Mutex<ClipboardState>>,
+    apple_media_control: broadcast::Sender<Vec<u8>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1496,6 +1527,7 @@ async fn reader_task<R>(
     diagnostics: Arc<DiagnosticCounters>,
     downloads: Arc<Mutex<HashMap<u32, DownloadTransfer>>>,
     clipboard: Arc<Mutex<ClipboardState>>,
+    apple_media_control: broadcast::Sender<Vec<u8>>,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -1515,6 +1547,7 @@ async fn reader_task<R>(
     tokio::pin!(initial_frame_deadline);
     let mut initial_dct_pending = adaptive_dct;
     let mut state = ReaderState {
+        apple_session,
         apple_cursors: AppleCursorCache::default(),
         buffer: BytesMut::with_capacity(READ_CHUNK),
         decoder: Decoder::new(),
@@ -1532,6 +1565,7 @@ async fn reader_task<R>(
         downloads,
         commands: commands.clone(),
         clipboard,
+        apple_media_control,
     };
     let mut sequence = 0u64;
     let mut last_request: Option<std::time::Instant> = None;
@@ -2275,6 +2309,33 @@ where
         let encoding = Encoding::from_id(encoding);
         if encoding == Encoding::LastRect {
             break;
+        }
+
+        if state.apple_session && encoding == Encoding::AppleMediaControl {
+            if (x, y, width, height) != (0, 0, 0, 0) {
+                return Err(SessionError::Protocol(
+                    "invalid Apple media control rectangle",
+                ));
+            }
+            // The two-byte length excludes itself. The native client
+            // requires at least six bytes of media control body.
+            fill_buffer(read, &mut state.buffer, 2).await?;
+            let body_len = usize::from(u16::from_be_bytes([state.buffer[0], state.buffer[1]]));
+            if body_len < 6 {
+                return Err(SessionError::Protocol("short Apple media control message"));
+            }
+            let payload_len = 2 + body_len;
+            fill_buffer(read, &mut state.buffer, payload_len).await?;
+            if state.apple_media_control.receiver_count() != 0 {
+                let _ = state
+                    .apple_media_control
+                    .send(state.buffer[2..payload_len].to_vec());
+            }
+            state.buffer.advance(payload_len);
+            if rect_count == 1 {
+                return Ok(ServerMessage::Other);
+            }
+            continue;
         }
 
         cursor_or_refinement_only &= matches!(

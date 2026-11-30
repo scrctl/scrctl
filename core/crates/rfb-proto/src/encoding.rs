@@ -19,6 +19,8 @@ pub enum Encoding {
     AppleDesktopInfo,
     AppleDesktopInfo2,
     AppleCursor,
+    /// Server media control carried in a zero-size framebuffer rectangle.
+    AppleMediaControl,
     AppleAdaptiveDct,
     Fence,
     ContinuousUpdates,
@@ -44,6 +46,7 @@ impl Encoding {
             1101 => Self::AppleDesktopInfo,
             1104 => Self::AppleCursor,
             1105 => Self::AppleDesktopInfo2,
+            1010 => Self::AppleMediaControl,
             1011 => Self::AppleAdaptiveDct,
             -312 => Self::Fence,
             -313 => Self::ContinuousUpdates,
@@ -69,6 +72,7 @@ impl Encoding {
             Self::AppleDesktopInfo => 1101,
             Self::AppleCursor => 1104,
             Self::AppleDesktopInfo2 => 1105,
+            Self::AppleMediaControl => 1010,
             Self::AppleAdaptiveDct => 1011,
             Self::Fence => -312,
             Self::ContinuousUpdates => -313,
@@ -99,6 +103,8 @@ mod tests {
         assert_eq!(Encoding::from_id(16), Encoding::Zrle);
         assert_eq!(Encoding::from_id(-223), Encoding::DesktopSize);
         assert_eq!(Encoding::from_id(-239), Encoding::Cursor);
+        assert_eq!(Encoding::from_id(1010), Encoding::AppleMediaControl);
+        assert_eq!(Encoding::AppleMediaControl.to_id(), 1010);
         assert_eq!(Encoding::from_id(99), Encoding::Other(99));
     }
 }
