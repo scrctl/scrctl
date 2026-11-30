@@ -378,6 +378,20 @@ The new column pass selects four or eight input rows once per block, allowing th
 
 Two independent release runs each alternated implementations in ABBA order, 12 passes per version per run. The wall-time reductions within the two runs were 11.79% and 11.86%. In each run, a separate check compared every complete BGRA framebuffer after each rectangle. All 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. These timings cover the decoder on this Mac and input corpus.
 
+### Adaptive DCT paired short AC symbols on Mac
+
+For `a9ecdab`, three independent sampled runs on the same 49 base rectangles put coefficient decoding/preparation at 42.7–44.7%, inverse transform plus color conversion at 28.1–29.5%, saving the refinement base at 12.9–13.7%, and writing the tile to the framebuffer at 14.3–14.4%. Each run sampled 54,675 command-5 tiles. The percentages describe timed command-5 stages and include instrumentation overhead. Command 5 occurred in 3,498,070 of 3,905,888 tiles.
+
+Core `1bc852e` uses two 11-bit lookup tables (16 KiB combined) to consume up to two adjacent short AC symbols when both fit in the lookahead and share the same grammar. Quantisation is applied separately at each coefficient position. In a separate counting pass, 12,975,097 paired lookups consumed 25,950,194 of 31,556,386 AC symbols (82.23%). The remaining symbols used single-symbol entries or the general decoder.
+
+| Full decoder, pooled medians (24 passes per version) | `a9ecdab` | `1bc852e` |
+| --- | ---: | ---: |
+| Wall time for 49 rectangles | 516.70 ms | 480.15 ms |
+| Decode thread CPU time | 513.75 ms | 478.42 ms |
+| Per-rectangle P90, median across passes | 11.06 ms | 10.05 ms |
+
+Two independent uninstrumented release runs alternated versions in ABBA order, 12 passes per version per run. Median wall time fell by 9.59% and 5.20% respectively, and decode-thread CPU time fell by 8.27% and 5.97%. Each run checked complete BGRA output after every rectangle: 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. A separate three-run profile of the paired implementation still ranked coefficient decoding first in each run (40.3%, 47.2%, 40.6%).
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
