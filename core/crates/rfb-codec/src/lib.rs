@@ -178,7 +178,15 @@ impl Decoder {
         self.scratch.resize(width * height * 4, 0);
     }
 
-    fn blit(&self, framebuffer: &mut Framebuffer, rect: Rect) {
+    fn blit(&mut self, framebuffer: &mut Framebuffer, rect: Rect) {
+        if rect.x == 0
+            && rect.y == 0
+            && rect.width == framebuffer.width
+            && rect.height == framebuffer.height
+        {
+            std::mem::swap(&mut framebuffer.pixels, &mut self.scratch);
+            return;
+        }
         let stride = usize::from(framebuffer.width()) * 4;
         let row_bytes = usize::from(rect.width) * 4;
         let x = usize::from(rect.x);
