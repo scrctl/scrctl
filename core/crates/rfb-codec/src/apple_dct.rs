@@ -755,19 +755,22 @@ impl AdaptiveDctDecoder {
         let stride = usize::from(self.width) * 4;
         let fb_right = usize::from(self.width);
         let fb_bottom = usize::from(self.height);
-        for y in 0..TILE {
-            let source_y = origin_y + y;
-            if source_y >= fb_bottom {
-                continue;
+        if origin_x >= fb_right || origin_y >= fb_bottom {
+            return;
+        }
+        let start = origin_y * stride + origin_x * 4;
+        let rows = tile.as_chunks_mut::<{ TILE * 4 }>().0;
+        if fb_right - origin_x >= TILE && fb_bottom - origin_y >= TILE {
+            for (y, pixels) in rows.iter_mut().enumerate() {
+                let offset = start + y * stride;
+                pixels.copy_from_slice(&self.framebuffer[offset..offset + TILE * 4]);
             }
-            for x in 0..TILE {
-                let source_x = origin_x + x;
-                if source_x >= fb_right {
-                    continue;
-                }
-                let source = source_y * stride + source_x * 4;
-                let target = (y * TILE + x) * 4;
-                tile[target..target + 4].copy_from_slice(&self.framebuffer[source..source + 4]);
+        } else {
+            let width_bytes = (fb_right - origin_x).min(TILE) * 4;
+            for (y, pixels) in rows.iter_mut().take(fb_bottom - origin_y).enumerate() {
+                let offset = start + y * stride;
+                pixels[..width_bytes]
+                    .copy_from_slice(&self.framebuffer[offset..offset + width_bytes]);
             }
         }
     }
@@ -781,6 +784,18 @@ impl AdaptiveDctDecoder {
         let rect_bottom = rect_y + usize::from(rect.height);
         let fb_right = usize::from(self.width);
         let fb_bottom = usize::from(self.height);
+        if origin_x >= rect_x
+            && origin_y >= rect_y
+            && origin_x + TILE <= rect_right.min(fb_right)
+            && origin_y + TILE <= rect_bottom.min(fb_bottom)
+        {
+            let start = origin_y * stride + origin_x * 4;
+            for (row, pixels) in tile.as_chunks::<{ TILE * 4 }>().0.iter().enumerate() {
+                let offset = start + row * stride;
+                self.framebuffer[offset..offset + TILE * 4].copy_from_slice(pixels);
+            }
+            return;
+        }
         for y in 0..TILE {
             let target_y = origin_y + y;
             if target_y < rect_y || target_y >= rect_bottom || target_y >= fb_bottom {
@@ -1309,6 +1324,65 @@ fn ycbcr_to_bgra(y: u8, cb: u8, cr: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_transfers_match_pixel_reference_across_clipped_edges() {
+        let (width, height) = (19, 17);
+        let mut decoder = AdaptiveDctDecoder::new(width, height, PixelFormat::bgra8888());
+        let stride = usize::from(width) * 4;
+        let tile = std::array::from_fn(|i| i as u8);
+        for rect in [
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            Rect {
+                x: 3,
+                y: 5,
+                width: 15,
+                height: 11,
+            },
+            Rect {
+                x: 18,
+                y: 16,
+                width: 1,
+                height: 1,
+            },
+        ] {
+            for row in 0..3 {
+                for col in 0..3 {
+                    decoder.framebuffer.fill(0x79);
+                    let mut expected = decoder.framebuffer.clone();
+                    let (left, top) = tile_origin(rect, col, row);
+                    for y in usize::from(rect.y)..usize::from(rect.y + rect.height) {
+                        for x in usize::from(rect.x)..usize::from(rect.x + rect.width) {
+                            if (left..left + TILE).contains(&x) && (top..top + TILE).contains(&y) {
+                                let dest = y * stride + x * 4;
+                                let src = ((y - top) * TILE + x - left) * 4;
+                                expected[dest..dest + 4].copy_from_slice(&tile[src..src + 4]);
+                            }
+                        }
+                    }
+                    decoder.blit_tile(rect, col, row, &tile);
+                    assert_eq!(decoder.framebuffer, expected);
+
+                    let mut actual = [0xff; TILE_BYTES];
+                    decoder.read_tile(left / TILE, top / TILE, &mut actual);
+                    for (i, rgba) in actual.as_chunks::<4>().0.iter().enumerate() {
+                        let (x, y) = (left + i % TILE, top + i / TILE);
+                        if x < usize::from(width) && y < usize::from(height) {
+                            let src = y * stride + x * 4;
+                            assert_eq!(rgba, &expected[src..src + 4]);
+                        } else {
+                            assert_eq!(rgba, &[0xff; 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     struct Bits {
         bits: Vec<u8>,
