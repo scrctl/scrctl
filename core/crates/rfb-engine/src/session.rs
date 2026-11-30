@@ -128,6 +128,8 @@ pub struct SessionConfig {
     pub apple_session: bool,
     /// Delivery policy for Apple framebuffer updates. Cursor encodings are independent.
     pub apple_frame_updates: AppleFrameUpdateMode,
+    /// Offer standard RFB ContinuousUpdates and Fence to non-Apple servers.
+    pub continuous_updates: bool,
     /// User selection when a Mac offers another logged-in session.
     pub mac_session_choice: Option<handshake::MacSessionChoice>,
     /// Advertise and decode Apple Adaptive DCT (encoding 1011).
@@ -194,6 +196,7 @@ impl SessionConfig {
             frame_interval_ms: 16,
             apple_session: false,
             apple_frame_updates: AppleFrameUpdateMode::default(),
+            continuous_updates: false,
             mac_session_choice: None,
             adaptive_dct: false,
             wireguard: None,
@@ -315,6 +318,10 @@ pub enum Event {
     /// call [`Session::send_clipboard`] when shared clipboard is enabled.
     ClipboardRequest,
     Bell,
+    /// A standard RFB server confirmed ContinuousUpdates or changed delivery mode.
+    ContinuousUpdates {
+        live: bool,
+    },
     /// A client-side cursor bitmap (Cursor pseudo-encoding).
     Cursor(CursorShape),
     /// The server moved the pointer (PointerPos pseudo-encoding), in
@@ -437,11 +444,17 @@ struct FrameRequests {
     apple_frame_updates: AppleFrameUpdateMode,
     offer_dct: bool,
     apple_auto_update: bool,
+    offer_continuous: bool,
+    continuous: ContinuousState,
 }
 
 impl FrameRequests {
     fn advertised_encodings(&self, level: u8, offer_dct: bool) -> Vec<i32> {
-        encodings(self.local_cursor, level, self.apple_session, offer_dct)
+        let mut encodings = encodings(self.local_cursor, level, self.apple_session, offer_dct);
+        if self.offer_continuous {
+            encodings.extend([Encoding::Fence.to_id(), Encoding::ContinuousUpdates.to_id()]);
+        }
+        encodings
     }
 
     fn area(&self, (width, height): (u16, u16)) -> Rect {
@@ -489,6 +502,21 @@ fn apple_auto_update_request(rect: Rect, interval_us: u32) -> [u8; 16] {
     packet[10..12].copy_from_slice(&rect.y.to_be_bytes());
     packet[12..14].copy_from_slice(&rect.width.to_be_bytes());
     packet[14..16].copy_from_slice(&rect.height.to_be_bytes());
+    packet
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ContinuousState {
+    #[default]
+    Unconfirmed,
+    Pull,
+    Live,
+    Stopping,
+}
+
+fn continuous_update_request(enable: bool, rect: Rect) -> [u8; 10] {
+    let mut packet = framebuffer_update_request(enable, rect.x, rect.y, rect.width, rect.height);
+    packet[0] = 150;
     packet
 }
 
@@ -645,6 +673,8 @@ impl Session {
             apple_frame_updates: config.apple_frame_updates,
             offer_dct: config.adaptive_dct && apple_session,
             apple_auto_update: false,
+            offer_continuous: config.continuous_updates && !apple_session,
+            continuous: ContinuousState::Unconfirmed,
         }));
         let displays = Arc::new(Mutex::new(AppleDisplayState::default()));
         let downloads = Arc::new(Mutex::new(HashMap::new()));
@@ -665,12 +695,12 @@ impl Session {
             initial.extend_from_slice(&APPLE_CLIENT_VERSION);
         }
         initial.extend_from_slice(&set_pixel_format(&PixelFormat::bgra8888()));
-        initial.extend_from_slice(&set_encodings(&encodings(
-            config.local_cursor && apple_session,
-            config.quality,
-            apple_session,
-            config.adaptive_dct && apple_session,
-        )));
+        initial.extend_from_slice(&set_encodings(
+            &frame_requests
+                .lock()
+                .await
+                .advertised_encodings(config.quality, config.adaptive_dct && apple_session),
+        ));
         initial.extend_from_slice(&framebuffer_update_request(false, 0, 0, width, height));
         command_tx
             .send(WriteCommand::Bytes(initial))
@@ -990,6 +1020,9 @@ impl Session {
         if requests.apple_auto_update {
             packet.extend_from_slice(&requests.apple_auto_request(area));
         }
+        if requests.continuous == ContinuousState::Live {
+            packet.extend_from_slice(&continuous_update_request(true, area));
+        }
         self.send(packet).await?;
         requests.viewport = rect;
         Ok(())
@@ -1005,6 +1038,31 @@ impl Session {
                 "Apple frame update switching is unavailable",
             ));
         }
+        self.change_frame_updates(mode).await
+    }
+
+    /// Change delivery using the negotiated Apple or standard RFB mechanism.
+    pub async fn set_frame_updates(&self, mode: AppleFrameUpdateMode) -> Result<(), SessionError> {
+        if self.apple_session {
+            return self.set_apple_frame_updates(mode).await;
+        }
+        {
+            let mut requests = self.frame_requests.lock().await;
+            if requests.continuous == ContinuousState::Unconfirmed {
+                return if mode == AppleFrameUpdateMode::OnDemand {
+                    requests.apple_frame_updates = mode;
+                    Ok(())
+                } else {
+                    Err(SessionError::InvalidInput(
+                        "ContinuousUpdates was not negotiated",
+                    ))
+                };
+            }
+        }
+        self.change_frame_updates(mode).await
+    }
+
+    async fn change_frame_updates(&self, mode: AppleFrameUpdateMode) -> Result<(), SessionError> {
         let (applied, result) = oneshot::channel();
         self.frame_update_changes
             .send(FrameUpdateChange { mode, applied })
@@ -1398,6 +1456,37 @@ async fn reader_task<R>(
                     message = &mut receive => break message,
                     Some(change) = mode_changes.recv() => {
                         let mut requests = frame_requests.lock().await;
+                        if !apple_session {
+                            requests.apple_frame_updates = change.mode;
+                            let size = {
+                                let framebuffer = framebuffer.lock().expect("framebuffer lock");
+                                (framebuffer.width(), framebuffer.height())
+                            };
+                            let target_live = change.mode == AppleFrameUpdateMode::ServerDriven;
+                            if requests.continuous == ContinuousState::Pull && target_live && has_frame {
+                                let packet = continuous_update_request(true, requests.area(size));
+                                if commands.send(WriteCommand::Bytes(packet.to_vec())).await.is_err() {
+                                    break 'read;
+                                }
+                                requests.continuous = ContinuousState::Live;
+                                last_request_size = size;
+                                drop(requests);
+                                let _ = change.applied.send(());
+                                if events.send(Event::ContinuousUpdates { live: true }).await.is_err() {
+                                    break 'read;
+                                }
+                            } else {
+                                if requests.continuous == ContinuousState::Live && !target_live {
+                                    let packet = continuous_update_request(false, requests.area(size));
+                                    if commands.send(WriteCommand::Bytes(packet.to_vec())).await.is_err() {
+                                        break 'read;
+                                    }
+                                    requests.continuous = ContinuousState::Stopping;
+                                }
+                                let _ = change.applied.send(());
+                            }
+                            continue;
+                        }
                         if change.mode != requests.apple_frame_updates {
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
@@ -1481,11 +1570,54 @@ async fn reader_task<R>(
             }
         };
         match message {
+            Ok(ServerMessage::EndOfContinuousUpdates) => {
+                let mut requests = frame_requests.lock().await;
+                if !requests.offer_continuous {
+                    continue;
+                }
+                let stopped = requests.continuous == ContinuousState::Stopping;
+                if !stopped && requests.continuous != ContinuousState::Unconfirmed {
+                    continue;
+                }
+                let Some(size) = state.size() else { break };
+                let live = sequence > 0
+                    && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
+                requests.continuous = if live {
+                    ContinuousState::Live
+                } else {
+                    ContinuousState::Pull
+                };
+                let packet = if live {
+                    Some(continuous_update_request(true, requests.area(size)))
+                } else if stopped {
+                    Some(requests.request(true, size))
+                } else {
+                    None
+                };
+                if let Some(packet) = packet
+                    && commands
+                        .send(WriteCommand::Bytes(packet.to_vec()))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+                if events
+                    .send(Event::ContinuousUpdates { live })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(message) => {
                 if message != ServerMessage::Other
                     && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly)
                 {
+                    let standard_pull =
+                        frame_requests.lock().await.continuous != ContinuousState::Live;
                     if (!auto_update_armed || pull)
+                        && standard_pull
                         && !frame_interval.is_zero()
                         && let Some(last) = last_request
                     {
@@ -1529,7 +1661,23 @@ async fn reader_task<R>(
                     pull_bootstrapped |= pull && sequence > 0;
                     let full_refresh =
                         std::mem::take(&mut state.full_refresh) || arm_auto || pull_refresh;
-                    let request_pixels = full_refresh || pull || !auto_update_armed;
+                    let start_continuous = sequence > 0
+                        && requests.continuous == ContinuousState::Pull
+                        && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
+                    let standard_live =
+                        start_continuous || requests.continuous == ContinuousState::Live;
+                    if start_continuous || (standard_live && size != last_request_size) {
+                        packet.extend_from_slice(&continuous_update_request(
+                            true,
+                            requests.area(size),
+                        ));
+                        last_request_size = size;
+                    }
+                    let request_pixels = full_refresh
+                        || pull
+                        || (!auto_update_armed
+                            && !standard_live
+                            && requests.continuous != ContinuousState::Stopping);
                     if request_pixels {
                         packet.extend_from_slice(&requests.request(!full_refresh, size));
                     }
@@ -1556,6 +1704,17 @@ async fn reader_task<R>(
                         auto_update_deadline
                             .as_mut()
                             .reset(tokio::time::Instant::now() + APPLE_UPDATE_REARM_INTERVAL);
+                    }
+                    if start_continuous {
+                        requests.continuous = ContinuousState::Live;
+                        drop(requests);
+                        if events
+                            .send(Event::ContinuousUpdates { live: true })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1601,6 +1760,7 @@ impl ReaderState {
 enum ServerMessage {
     Framebuffer,
     CursorOrRefinementOnly,
+    EndOfContinuousUpdates,
     Other,
 }
 
@@ -1696,6 +1856,31 @@ where
         }
         0x20 => handle_drag_info(read, state, events).await?,
         0x22 => handle_file_transfer(read, state, events).await?,
+        150 => return Ok(ServerMessage::EndOfContinuousUpdates),
+        248 => {
+            // Fence requests contain at most 64 opaque bytes. Echo the
+            // payload and honour the two block flags in stream order.
+            fill_buffer(read, &mut state.buffer, 8).await?;
+            let flags = u32::from_be_bytes(state.buffer[3..7].try_into().unwrap());
+            let len = usize::from(state.buffer[7]);
+            state.buffer.advance(8);
+            if len > 64 {
+                return Err(SessionError::Protocol("Fence payload too large"));
+            }
+            fill_buffer(read, &mut state.buffer, len).await?;
+            let payload = state.buffer.split_to(len);
+            if flags & 0x8000_0000 != 0 {
+                let mut packet = vec![248, 0, 0, 0];
+                packet.extend_from_slice(&(flags & 3).to_be_bytes());
+                packet.push(len as u8);
+                packet.extend_from_slice(&payload);
+                state
+                    .commands
+                    .send(WriteCommand::Bytes(packet))
+                    .await
+                    .map_err(|_| SessionError::Closed)?;
+            }
+        }
         _ => return Err(SessionError::Protocol("unknown server message")),
     }
 

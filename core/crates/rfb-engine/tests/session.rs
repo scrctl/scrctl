@@ -1840,3 +1840,74 @@ async fn apple_switches_frame_delivery_on_the_same_stream() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn standard_continuous_updates_negotiates_fence_and_waits_for_stop() {
+    timeout(Duration::from_secs(4), async {
+        let (client, mut server) = duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            perform_handshake(&mut server).await;
+            let encodings = read_setup(&mut server).await;
+            assert!(encodings.contains(&-312));
+            assert!(encodings.contains(&-313));
+
+            let fence = [248, 0, 0, 0, 128, 0, 0, 3, 2, 0x12, 0x34];
+            server.write_all(&fence).await.unwrap();
+            let mut response = [0; 11];
+            server.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, [248, 0, 0, 0, 0, 0, 0, 3, 2, 0x12, 0x34]);
+
+            server.write_all(&[150]).await.unwrap();
+            server.write_all(&raw_update()).await.unwrap();
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..2], &[150, 1]);
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..2], &[150, 0]);
+            assert!(
+                timeout(Duration::from_millis(50), server.read_u8())
+                    .await
+                    .is_err()
+            );
+            server.write_all(&[150]).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..2], &[3, 1]);
+        });
+        let mut config = SessionConfig::new("mock", 5900);
+        config.continuous_updates = true;
+        let session = Session::connect_stream(client, config).await.unwrap();
+
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+        assert_eq!(
+            session.next_event().await,
+            Some(Event::ContinuousUpdates { live: false })
+        );
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        assert_eq!(
+            session.next_event().await,
+            Some(Event::ContinuousUpdates { live: true })
+        );
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 2, .. })
+        ));
+        session
+            .set_frame_updates(AppleFrameUpdateMode::OnDemand)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.next_event().await,
+            Some(Event::ContinuousUpdates { live: false })
+        );
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

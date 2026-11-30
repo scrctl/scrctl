@@ -86,6 +86,7 @@ impl From<SessionConfig> for EngineConfig {
             // servers keep the standard 3.8 flow.
             apple_session: true,
             apple_frame_updates: AppleFrameUpdateMode::default(),
+            continuous_updates: false,
             mac_session_choice: None,
             adaptive_dct: true,
             wireguard: config
@@ -191,6 +192,9 @@ pub enum SessionEvent {
     /// The Apple server asked for the local clipboard (message 0x14 subtype 2).
     ClipboardRequest,
     Bell,
+    ContinuousUpdates {
+        live: bool,
+    },
     Cursor {
         hotspot_x: u16,
         hotspot_y: u16,
@@ -274,6 +278,7 @@ impl From<EngineEvent> for SessionEvent {
             EngineEvent::Clipboard { text } => Self::Clipboard { text },
             EngineEvent::ClipboardRequest => Self::ClipboardRequest,
             EngineEvent::Bell => Self::Bell,
+            EngineEvent::ContinuousUpdates { live } => Self::ContinuousUpdates { live },
             EngineEvent::Cursor(shape) => Self::Cursor {
                 hotspot_x: shape.hotspot_x,
                 hotspot_y: shape.hotspot_y,
@@ -531,13 +536,18 @@ pub enum MacSessionTarget {
 pub struct ConnectionAttempt {
     cancelled: tokio::sync::watch::Sender<bool>,
     apple_frame_updates: AppleFrameUpdateMode,
+    continuous_updates: bool,
 }
 
 impl ConnectionAttempt {
-    fn with_update_mode(apple_frame_updates: AppleFrameUpdateMode) -> Arc<Self> {
+    fn with_update_mode(
+        apple_frame_updates: AppleFrameUpdateMode,
+        continuous_updates: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             cancelled: tokio::sync::watch::Sender::new(false),
             apple_frame_updates,
+            continuous_updates,
         })
     }
 }
@@ -546,13 +556,18 @@ impl ConnectionAttempt {
 impl ConnectionAttempt {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
-        Self::with_update_mode(AppleFrameUpdateMode::default())
+        Self::with_update_mode(AppleFrameUpdateMode::default(), false)
     }
 
     /// Requests Apple framebuffer data at the rate the decoder can consume it.
     #[uniffi::constructor]
     pub fn with_on_demand_updates() -> Arc<Self> {
-        Self::with_update_mode(AppleFrameUpdateMode::OnDemand)
+        Self::with_update_mode(AppleFrameUpdateMode::OnDemand, false)
+    }
+
+    #[uniffi::constructor]
+    pub fn with_frame_updates(on_demand: bool) -> Arc<Self> {
+        Self::with_update_mode(update_mode(on_demand), true)
     }
 
     pub fn cancel(&self) {
@@ -573,6 +588,7 @@ impl ConnectionAttempt {
 
                 let mut config: EngineConfig = config.into();
                 config.apple_frame_updates = self.apple_frame_updates;
+                config.continuous_updates = self.continuous_updates;
                 config.mac_session_choice = target.map(|target| match target {
                     MacSessionTarget::Personal => MacSessionChoice::Personal,
                     MacSessionTarget::Shared => MacSessionChoice::Share,
@@ -816,13 +832,8 @@ impl RemoteSession {
 
     /// Changes Apple's frame subscription without reconnecting.
     pub async fn set_on_demand_updates(&self, enabled: bool) -> Result<(), SessionFailure> {
-        let mode = if enabled {
-            AppleFrameUpdateMode::OnDemand
-        } else {
-            AppleFrameUpdateMode::ServerDriven
-        };
         self.session
-            .set_apple_frame_updates(mode)
+            .set_frame_updates(update_mode(enabled))
             .await
             .map_err(to_failure)
     }
@@ -961,6 +972,14 @@ pub fn generate_ssh_key() -> Result<GeneratedSshKey, SessionFailure> {
             fingerprint: generated.fingerprint,
         })
         .map_err(to_ssh_failure)
+}
+
+fn update_mode(on_demand: bool) -> AppleFrameUpdateMode {
+    if on_demand {
+        AppleFrameUpdateMode::OnDemand
+    } else {
+        AppleFrameUpdateMode::ServerDriven
+    }
 }
 
 #[cfg(test)]
