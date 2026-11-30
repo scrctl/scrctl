@@ -1356,42 +1356,41 @@ fn idct_dc(dc: i16) -> u8 {
     clamp_u8(128 + ((i32::from(dc) + 4) >> 3))
 }
 
+// Process adjacent columns together so the compiler can vectorize independent transforms.
+fn idct_columns<const ROWS: usize>(coefficients: &[i16; 64]) -> [i32; 64] {
+    let mut intermediate = [0; 64];
+    for column in 0..8 {
+        let d = std::array::from_fn(|row| {
+            if row < ROWS {
+                i32::from(coefficients[row * 8 + column])
+            } else {
+                0
+            }
+        });
+        let r = idct_1d(d);
+        let x0 = r.x0.wrapping_add(512);
+        let x1 = r.x1.wrapping_add(512);
+        let x2 = r.x2.wrapping_add(512);
+        let x3 = r.x3.wrapping_add(512);
+        intermediate[column] = (x0 + r.t3) >> 10;
+        intermediate[56 + column] = (x0 - r.t3) >> 10;
+        intermediate[8 + column] = (x1 + r.t2) >> 10;
+        intermediate[48 + column] = (x1 - r.t2) >> 10;
+        intermediate[16 + column] = (x2 + r.t1) >> 10;
+        intermediate[40 + column] = (x2 - r.t1) >> 10;
+        intermediate[24 + column] = (x3 + r.t0) >> 10;
+        intermediate[32 + column] = (x3 - r.t0) >> 10;
+    }
+    intermediate
+}
+
 /// 8x8 inverse DCT on dequantised coefficients, in natural order.
 fn idct_block(coefficients: &[i16; 64]) -> [u8; 64] {
-    let mut intermediate = [0i32; 64];
-    for column in 0..8 {
-        let d = [
-            i32::from(coefficients[column]),
-            i32::from(coefficients[column + 8]),
-            i32::from(coefficients[column + 16]),
-            i32::from(coefficients[column + 24]),
-            i32::from(coefficients[column + 32]),
-            i32::from(coefficients[column + 40]),
-            i32::from(coefficients[column + 48]),
-            i32::from(coefficients[column + 56]),
-        ];
-        if d[1] == 0 && d[2] == 0 && d[3] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[7] == 0 {
-            let dc = d[0].wrapping_mul(4);
-            for row in 0..8 {
-                intermediate[row * 8 + column] = dc;
-            }
-        } else {
-            let r = idct_1d(d);
-            let x0 = r.x0.wrapping_add(512);
-            let x1 = r.x1.wrapping_add(512);
-            let x2 = r.x2.wrapping_add(512);
-            let x3 = r.x3.wrapping_add(512);
-            intermediate[column] = (x0 + r.t3) >> 10;
-            intermediate[56 + column] = (x0 - r.t3) >> 10;
-            intermediate[8 + column] = (x1 + r.t2) >> 10;
-            intermediate[48 + column] = (x1 - r.t2) >> 10;
-            intermediate[16 + column] = (x2 + r.t1) >> 10;
-            intermediate[40 + column] = (x2 - r.t1) >> 10;
-            intermediate[24 + column] = (x3 + r.t0) >> 10;
-            intermediate[32 + column] = (x3 - r.t0) >> 10;
-        }
-    }
-
+    let intermediate = if coefficients[32..].iter().all(|&value| value == 0) {
+        idct_columns::<4>(coefficients)
+    } else {
+        idct_columns::<8>(coefficients)
+    };
     let mut output = [0u8; 64];
     for row in 0..8 {
         let v = [
@@ -1464,6 +1463,43 @@ fn ycbcr_to_bgra(y: u8, cb: u8, cr: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_transforms_match_the_scalar_transform_on_sparse_and_dense_blocks() {
+        for rows in 1..=8 {
+            for seed in 0usize..32 {
+                let block: [i16; 64] = std::array::from_fn(|i| {
+                    if i / 8 < rows && !(i % 8 + seed).is_multiple_of(3) {
+                        ((i * 193 + seed * 131) % 1021) as i16 - 510
+                    } else {
+                        0
+                    }
+                });
+                let mut expected = [0; 64];
+                for col in 0..8 {
+                    let d: [i32; 8] = std::array::from_fn(|row| i32::from(block[row * 8 + col]));
+                    let r = idct_1d(d);
+                    let values = [
+                        r.x0 + r.t3,
+                        r.x1 + r.t2,
+                        r.x2 + r.t1,
+                        r.x3 + r.t0,
+                        r.x3 - r.t0,
+                        r.x2 - r.t1,
+                        r.x1 - r.t2,
+                        r.x0 - r.t3,
+                    ];
+                    for (row, value) in values.into_iter().enumerate() {
+                        expected[8 * row + col] = (value + 512) >> 10;
+                    }
+                }
+                assert_eq!(idct_columns::<8>(&block), expected);
+                if rows <= 4 {
+                    assert_eq!(idct_columns::<4>(&block), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn dc_prefix_matches_general_decoder_and_preserves_following_bits() {
