@@ -29,6 +29,10 @@ impl AutomaticFrames {
         }
     }
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Accept only samples that carry new pixels and appreciable traffic.
     /// A gap between such samples is inactivity and expires the evidence.
     pub(crate) fn observe(

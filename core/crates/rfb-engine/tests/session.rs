@@ -1869,6 +1869,59 @@ async fn apple_switches_frame_delivery_on_the_same_stream() {
 }
 
 #[tokio::test]
+async fn manual_continuous_updates_resume_after_sustained_backpressure() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut server) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let mut config = SessionConfig::new("mock", 5900);
+            config.continuous_updates = true;
+            config.apple_frame_updates = AppleFrameUpdateMode::ServerDriven;
+            Session::connect_stream(client, config).await.unwrap()
+        });
+        perform_handshake(&mut server).await;
+        read_setup(&mut server).await;
+        let session = task.await.unwrap();
+        server.write_all(&[150]).await.unwrap();
+        server.write_all(&raw_update()).await.unwrap();
+        let mut command = [0; 10];
+        server.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command[..2], &[150, 1]);
+
+        // Let display events pile up in the consumer queue.
+        for _ in 0..12 {
+            server.write_all(&raw_update()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        server.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command[..2], &[150, 0]);
+
+        // Keep consuming bytes in wire order. Re-enabling must follow the
+        // acknowledgement so old compressed updates can finish decoding.
+        server.write_all(&raw_update()).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(35), server.read_u8())
+                .await
+                .is_err()
+        );
+        server.write_all(&[150]).await.unwrap();
+        server.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command[..2], &[150, 1]);
+
+        let mut modes = Vec::new();
+        loop {
+            match timeout(Duration::from_millis(35), session.next_event()).await {
+                Ok(Some(Event::ContinuousUpdates { live })) => modes.push(live),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(modes, [false, true]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn standard_continuous_updates_negotiates_fence_and_waits_for_stop() {
     timeout(Duration::from_secs(4), async {
         let (client, mut server) = duplex(64 * 1024);

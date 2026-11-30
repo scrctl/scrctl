@@ -39,6 +39,9 @@ const APPLE_UPDATE_REARM_INTERVAL: std::time::Duration = std::time::Duration::fr
 // Apple may consume an incremental request without returning a frame when
 // the only dirty area lies outside the viewport.
 const APPLE_PULL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const CONTINUOUS_PRESSURE_WINDOW: std::time::Duration = std::time::Duration::from_millis(180);
+const CONTINUOUS_MAX_SAMPLE_GAP: std::time::Duration = std::time::Duration::from_millis(300);
+const CONTINUOUS_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const READ_CHUNK: usize = 64 * 1024;
 const MAX_CUT_TEXT_LEN: usize = 16 * 1024 * 1024;
 
@@ -478,6 +481,16 @@ impl FrameRequests {
         framebuffer_update_request(incremental, rect.x, rect.y, rect.width, rect.height)
     }
 
+    fn resume_standard_updates(&mut self, live: bool, size: (u16, u16)) -> [u8; 10] {
+        if live {
+            self.continuous = ContinuousState::Live;
+            continuous_update_request(true, self.area(size))
+        } else {
+            self.continuous = ContinuousState::Pull;
+            self.request(true, size)
+        }
+    }
+
     fn apple_auto_request(&self, area: Rect) -> [u8; 16] {
         match self.apple_frame_updates {
             AppleFrameUpdateMode::ServerDriven => apple_auto_update_request(area, 0),
@@ -516,6 +529,7 @@ enum ContinuousState {
     Unconfirmed,
     Pull,
     Live,
+    Draining,
     Stopping,
 }
 
@@ -1627,6 +1641,9 @@ async fn reader_task<R>(
     let mut last_bytes = bytes_read.load(Ordering::Relaxed);
     let mut automatic = AutomaticFrames::new(automatic_frame_updates, tokio::time::Instant::now());
     let mut automatic_target = None;
+    let mut continuous_pressure = None;
+    let mut continuous_stop_deadline = None;
+    let mut continuous_can_drain = true;
 
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
@@ -1666,6 +1683,7 @@ async fn reader_task<R>(
                         mode_changes.recv().await
                     } => {
                         let mut requests = frame_requests.lock().await;
+                        continuous_pressure = None;
                         if change.applied.is_some() {
                             automatic = AutomaticFrames::new(change.automatic, tokio::time::Instant::now());
                         }
@@ -1733,6 +1751,30 @@ async fn reader_task<R>(
                             break 'read;
                         }
                     }
+                    _ = async {
+                        if let Some(deadline) = continuous_stop_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if continuous_stop_deadline.is_some() => {
+                        let mut requests = frame_requests.lock().await;
+                        // Some implementations advertise the extension yet omit the
+                        // stop acknowledgement. Resume once and avoid further drains.
+                        continuous_stop_deadline = None;
+                        continuous_can_drain = false;
+                        let size = {
+                            let framebuffer = framebuffer.lock().expect("framebuffer lock");
+                            (framebuffer.width(), framebuffer.height())
+                        };
+                        let live = requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
+                        let packet = requests.resume_standard_updates(live, size);
+                        if commands.send(WriteCommand::Bytes(packet.to_vec())).await.is_err() {
+                            break 'read;
+                        }
+                        drop(requests);
+                        if !live && events.send(Event::ContinuousUpdates { live: false }).await.is_err() {
+                            break 'read;
+                        }
+                    }
                     _ = &mut initial_frame_deadline, if waiting_for_dct => {
                         waiting_for_dct = false;
                         initial_dct_pending = false;
@@ -1797,22 +1839,21 @@ async fn reader_task<R>(
                     continue;
                 }
                 let stopped = requests.continuous == ContinuousState::Stopping;
-                if !stopped && requests.continuous != ContinuousState::Unconfirmed {
+                let draining = requests.continuous == ContinuousState::Draining;
+                if !stopped && !draining && requests.continuous != ContinuousState::Unconfirmed {
                     continue;
                 }
                 let Some(size) = state.size() else { break };
                 let live = sequence > 0
                     && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
-                requests.continuous = if live {
-                    ContinuousState::Live
+                if draining {
+                    continuous_stop_deadline = None;
+                    ready_bytes.store(0, Ordering::Relaxed);
+                }
+                let packet = if live || stopped || draining {
+                    Some(requests.resume_standard_updates(live, size))
                 } else {
-                    ContinuousState::Pull
-                };
-                let packet = if live {
-                    Some(continuous_update_request(true, requests.area(size)))
-                } else if stopped {
-                    Some(requests.request(true, size))
-                } else {
+                    requests.continuous = ContinuousState::Pull;
                     None
                 };
                 if let Some(packet) = packet
@@ -1823,43 +1864,69 @@ async fn reader_task<R>(
                 {
                     break;
                 }
-                if events
-                    .send(Event::ContinuousUpdates { live })
-                    .await
-                    .is_err()
+                if (!draining || !live)
+                    && events
+                        .send(Event::ContinuousUpdates { live })
+                        .await
+                        .is_err()
                 {
                     break;
                 }
             }
             Ok(message) => {
-                if automatic_target.is_none()
-                    && message == ServerMessage::Framebuffer
-                    && sequence != previous_sequence
-                {
-                    let received = bytes_read
+                if sequence != previous_sequence && message == ServerMessage::Framebuffer {
+                    let bytes = bytes_read
                         .load(Ordering::Relaxed)
                         .saturating_sub(previous_bytes);
-                    if received >= 1_024 {
-                        let requests = frame_requests.lock().await;
-                        let mode = if auto_update_armed {
-                            Some(requests.apple_frame_updates)
-                        } else {
-                            match requests.continuous {
-                                ContinuousState::Pull => Some(AppleFrameUpdateMode::OnDemand),
-                                ContinuousState::Live => Some(AppleFrameUpdateMode::ServerDriven),
-                                _ => None,
+                    let ahead = ready_bytes.load(Ordering::Relaxed).saturating_sub(bytes);
+                    let pressured = state.buffer.len() >= READ_CHUNK
+                        || ahead >= (READ_CHUNK * 2) as u64
+                        || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
+                    let auto_sample =
+                        automatic.is_enabled() && automatic_target.is_none() && bytes >= 1_024;
+                    let manual_standard =
+                        !automatic.is_enabled() && !apple_session && continuous_can_drain;
+                    if auto_sample || manual_standard {
+                        let mut requests = frame_requests.lock().await;
+                        if auto_sample {
+                            let mode = if auto_update_armed {
+                                Some(requests.apple_frame_updates)
+                            } else {
+                                match requests.continuous {
+                                    ContinuousState::Pull => Some(AppleFrameUpdateMode::OnDemand),
+                                    ContinuousState::Live => {
+                                        Some(AppleFrameUpdateMode::ServerDriven)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(mode) = mode {
+                                automatic_target =
+                                    automatic.observe(tokio::time::Instant::now(), mode, pressured);
                             }
-                        };
-                        if let Some(mode) = mode {
-                            // Surplus already-readable data and queued events
-                            // indicate distinct transport and consumer pressure.
-                            let ahead =
-                                ready_bytes.load(Ordering::Relaxed).saturating_sub(received);
-                            let pressured = state.buffer.len() >= READ_CHUNK
-                                || ahead >= (READ_CHUNK * 2) as u64
-                                || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
-                            automatic_target =
-                                automatic.observe(tokio::time::Instant::now(), mode, pressured);
+                        } else if requests.continuous == ContinuousState::Live && pressured {
+                            let now = tokio::time::Instant::now();
+                            let (start, latest) = continuous_pressure.get_or_insert((now, now));
+                            if now.duration_since(*latest) > CONTINUOUS_MAX_SAMPLE_GAP {
+                                *start = now;
+                            }
+                            *latest = now;
+                            if now.duration_since(*start) >= CONTINUOUS_PRESSURE_WINDOW {
+                                let Some(size) = state.size() else { break };
+                                let pause = continuous_update_request(false, requests.area(size));
+                                if commands
+                                    .send(WriteCommand::Bytes(pause.to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                requests.continuous = ContinuousState::Draining;
+                                continuous_pressure = None;
+                                continuous_stop_deadline = Some(now + CONTINUOUS_STOP_TIMEOUT);
+                            }
+                        } else {
+                            continuous_pressure = None;
                         }
                     }
                 }
@@ -1930,7 +1997,10 @@ async fn reader_task<R>(
                         || pull
                         || (!auto_update_armed
                             && !standard_live
-                            && requests.continuous != ContinuousState::Stopping);
+                            && !matches!(
+                                requests.continuous,
+                                ContinuousState::Stopping | ContinuousState::Draining
+                            ));
                     if request_pixels {
                         packet.extend_from_slice(&requests.request(!full_refresh, size));
                     }
