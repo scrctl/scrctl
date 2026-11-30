@@ -617,6 +617,9 @@ pub struct FrameDiagnostics {
     pub published_updates: u64,
     pub pending_tcp_bytes: Option<u64>,
     pub received_bytes: u64,
+    pub coalesced_updates: u64,
+    pub live_pause_count: u64,
+    pub live_paused: Option<bool>,
 }
 
 #[derive(uniffi::Object)]
@@ -684,6 +687,9 @@ impl RemoteSession {
                 published_updates: state.published_updates,
                 pending_tcp_bytes: state.pending_tcp_bytes,
                 received_bytes: state.received_bytes,
+                coalesced_updates: state.coalesced_updates,
+                live_pause_count: state.live_pause_count,
+                live_paused: state.live_paused,
             })
     }
 

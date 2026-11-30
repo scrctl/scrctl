@@ -546,6 +546,10 @@ pub struct FrameDiagnostics {
     pub pending_tcp_bytes: Option<u64>,
     /// Bytes read from the RFB stream after the handshake.
     pub received_bytes: u64,
+    pub coalesced_updates: u64,
+    pub live_pause_count: u64,
+    /// Current pause state for a negotiated, active standard live subscription.
+    pub live_paused: Option<bool>,
 }
 
 #[derive(Default)]
@@ -554,6 +558,8 @@ struct DiagnosticCounters {
     received: AtomicU64,
     published: AtomicU64,
     received_bytes: Arc<AtomicU64>,
+    coalesced_updates: AtomicU64,
+    live_pause_count: AtomicU64,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     socket: Mutex<Option<std::os::fd::OwnedFd>>,
 }
@@ -576,6 +582,9 @@ impl DiagnosticCounters {
             published_updates: self.published.load(Ordering::Relaxed),
             pending_tcp_bytes,
             received_bytes: self.received_bytes.load(Ordering::Relaxed),
+            coalesced_updates: self.coalesced_updates.load(Ordering::Relaxed),
+            live_pause_count: self.live_pause_count.load(Ordering::Relaxed),
+            live_paused: None,
         })
     }
 }
@@ -601,7 +610,7 @@ impl EventReceiver {
         self.queue.recv().await
     }
 
-    async fn next_display(&mut self) -> Option<Event> {
+    async fn next_display(&mut self, diagnostics: &DiagnosticCounters) -> Option<Event> {
         let event = self.next().await?;
         // Leave normal delivery timing alone, including isolated refinements.
         if self.queue.len() < 3 {
@@ -614,6 +623,7 @@ impl EventReceiver {
         else {
             return Some(event);
         };
+        let first_sequence = sequence;
         // Drain a bounded burst. Keep non-frame events in order, especially
         // resize/layout notifications that change the meaning of coordinates.
         for _ in 0..EVENT_CHANNEL_CAPACITY - 1 {
@@ -647,6 +657,11 @@ impl EventReceiver {
                     break;
                 }
             }
+        }
+        if sequence != first_sequence && diagnostics.enabled.load(Ordering::Relaxed) {
+            diagnostics
+                .coalesced_updates
+                .fetch_add(sequence.wrapping_sub(first_sequence), Ordering::Relaxed);
         }
         Some(Event::Frame { sequence, rects })
     }
@@ -999,7 +1014,17 @@ impl Session {
     }
 
     pub fn frame_diagnostics(&self) -> Option<FrameDiagnostics> {
-        self.diagnostics.snapshot()
+        let mut snapshot = self.diagnostics.snapshot()?;
+        snapshot.live_paused =
+            self.frame_requests
+                .try_lock()
+                .ok()
+                .and_then(|requests| match requests.continuous {
+                    ContinuousState::Draining => Some(true),
+                    ContinuousState::Live => Some(false),
+                    _ => None,
+                });
+        Some(snapshot)
     }
 
     pub async fn next_event(&self) -> Option<Event> {
@@ -1008,7 +1033,11 @@ impl Session {
 
     /// Coalesces queued pixel updates for consumers drawing the latest desktop.
     pub async fn next_display_event(&self) -> Option<Event> {
-        self.events.lock().await.next_display().await
+        self.events
+            .lock()
+            .await
+            .next_display(&self.diagnostics)
+            .await
     }
 
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionError> {
@@ -1925,6 +1954,12 @@ async fn reader_task<R>(
                                     break;
                                 }
                                 requests.continuous = ContinuousState::Draining;
+                                if state.diagnostics.enabled.load(Ordering::Relaxed) {
+                                    state
+                                        .diagnostics
+                                        .live_pause_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                                 continuous_pressure = None;
                                 continuous_stop_deadline = Some(now + CONTINUOUS_STOP_TIMEOUT);
                             }
@@ -3139,6 +3174,8 @@ mod tests {
     #[tokio::test]
     async fn display_delivery_keeps_latest_damage_without_crossing_a_resize() {
         let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let diagnostics = DiagnosticCounters::default();
+        diagnostics.enabled.store(true, Ordering::Relaxed);
         let mut receive = EventReceiver {
             queue,
             deferred: None,
@@ -3175,12 +3212,19 @@ mod tests {
         }
 
         assert_eq!(
-            receive.next_display().await,
+            receive.next_display(&diagnostics).await,
             Some(frame(4, vec![whole, distinct]))
         );
-        assert_eq!(receive.next_display().await, Some(resize));
-        assert_eq!(receive.next_display().await, Some(frame(5, vec![left])));
-        assert_eq!(receive.next_display().await, Some(frame(6, vec![whole])));
+        assert_eq!(diagnostics.snapshot().unwrap().coalesced_updates, 3);
+        assert_eq!(receive.next_display(&diagnostics).await, Some(resize));
+        assert_eq!(
+            receive.next_display(&diagnostics).await,
+            Some(frame(5, vec![left]))
+        );
+        assert_eq!(
+            receive.next_display(&diagnostics).await,
+            Some(frame(6, vec![whole]))
+        );
     }
 
     #[test]

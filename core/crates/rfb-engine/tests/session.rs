@@ -1956,6 +1956,7 @@ async fn manual_continuous_updates_resume_after_sustained_backpressure() {
         perform_handshake(&mut server).await;
         read_setup(&mut server).await;
         let session = task.await.unwrap();
+        session.set_frame_diagnostics_enabled(true);
         server.write_all(&[150]).await.unwrap();
         server.write_all(&raw_update()).await.unwrap();
         let mut command = [0; 10];
@@ -1978,6 +1979,9 @@ async fn manual_continuous_updates_resume_after_sustained_backpressure() {
                 .await
                 .is_err()
         );
+        let draining = session.frame_diagnostics().unwrap();
+        assert_eq!(draining.live_paused, Some(true));
+        assert_eq!(draining.live_pause_count, 1);
         server.write_all(&[150]).await.unwrap();
         server.read_exact(&mut command).await.unwrap();
         assert_eq!(&command[..2], &[150, 1]);
@@ -1991,6 +1995,9 @@ async fn manual_continuous_updates_resume_after_sustained_backpressure() {
             }
         }
         assert_eq!(modes, [false, true]);
+        let resumed = session.frame_diagnostics().unwrap();
+        assert_eq!(resumed.live_paused, Some(false));
+        assert_eq!(resumed.live_pause_count, 1);
     })
     .await
     .unwrap();
