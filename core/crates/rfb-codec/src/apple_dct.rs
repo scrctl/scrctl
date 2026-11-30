@@ -66,6 +66,41 @@ struct TileBase {
     threshold: u8,
 }
 
+// Type-0 visits tiles in raster order. Keep adjacent coefficient histories
+// together. Allocate a page only when its first base tile arrives.
+const BASE_PAGE_SIZE: usize = 64;
+type BasePage = [Option<TileBase>; BASE_PAGE_SIZE];
+
+#[derive(Default)]
+struct TileBases {
+    pages: Vec<Option<Box<BasePage>>>,
+}
+
+impl TileBases {
+    fn get(&self, index: usize) -> Option<&TileBase> {
+        self.pages.get(index / BASE_PAGE_SIZE)?.as_ref()?[index % BASE_PAGE_SIZE].as_ref()
+    }
+
+    fn set(&mut self, index: usize, base: Option<TileBase>) {
+        let page_index = index / BASE_PAGE_SIZE;
+        let slot = index % BASE_PAGE_SIZE;
+        if let Some(base) = base {
+            if page_index >= self.pages.len() {
+                self.pages.resize_with(page_index + 1, || None);
+            }
+            let page = self.pages[page_index]
+                .get_or_insert_with(|| Box::new([const { None }; BASE_PAGE_SIZE]));
+            page[slot] = Some(base);
+        } else if let Some(Some(page)) = self.pages.get_mut(page_index) {
+            page[slot] = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+    }
+}
+
 impl TileBase {
     fn refine(
         &self,
@@ -188,7 +223,7 @@ pub struct AdaptiveDctDecoder {
     framebuffer: Vec<u8>,
     quant_y: [u16; 64],
     quant_cbcr: [u16; 64],
-    bases: std::collections::HashMap<TilePosition, TileBase>,
+    bases: TileBases,
     refinement_sources: std::collections::HashMap<TilePosition, TilePosition>,
     tile_generations: Vec<u32>,
     generation: u32,
@@ -415,10 +450,12 @@ impl AdaptiveDctDecoder {
                 }
 
                 let key = (tile_x as u16, tile_y as u16);
-                self.bases.remove(&key);
                 self.refinement_sources.remove(&key);
                 let index = self.tile_index(key);
                 self.tile_generations[index] = self.generation;
+                if command != 5 {
+                    self.bases.set(index, None);
+                }
                 match command {
                     0 => {
                         let tile = [0xFFu8; TILE_BYTES];
@@ -496,17 +533,13 @@ impl AdaptiveDctDecoder {
                             prev = planes;
                             planes
                         };
-                        if let Some(threshold) = previous_threshold {
-                            self.bases.insert(
-                                key,
-                                TileBase {
-                                    y: std::array::from_fn(|i| planes[ZIGZAG[i]] as i8),
-                                    cb: planes[64] as i8,
-                                    cr: planes[128] as i8,
-                                    threshold,
-                                },
-                            );
-                        }
+                        let base = previous_threshold.map(|threshold| TileBase {
+                            y: std::array::from_fn(|i| planes[ZIGZAG[i]] as i8),
+                            cb: planes[64] as i8,
+                            cr: planes[128] as i8,
+                            threshold,
+                        });
+                        self.bases.set(index, base);
                         // New and duplicate type-0 tiles carry only DC chroma.
                         let tile = self.idct_tile(&planes, true);
                         self.blit_tile(rect, column, row, &tile);
@@ -569,9 +602,9 @@ impl AdaptiveDctDecoder {
                 match bits.read(2)? {
                     0 => continue,
                     1 => {
-                        let base = self.bases.get(&key).ok_or(DecodeError::InvalidData(
-                            "adaptive DCT refinement without a base tile",
-                        ))?;
+                        let base = self.bases.get(self.tile_index(key)).ok_or(
+                            DecodeError::InvalidData("adaptive DCT refinement without a base tile"),
+                        )?;
                         let planes = base.refine(&mut bits, message[1], message[2])?;
                         self.store_refined(&planes);
                         self.blit_tile(rect, col, row, &self.idct_tile(&planes, false));
@@ -1381,6 +1414,29 @@ mod tests {
         push_dc_tile(&mut coefficients, y_magnitude);
         let message = make_type0(&commands, &coefficients);
         decode_apple_dct_message(&message, width, height, &PixelFormat::bgra8888()).unwrap()
+    }
+
+    #[test]
+    fn sparse_bases_overwrite_and_clear_across_page_boundaries() {
+        let base = |cb| TileBase {
+            y: [0; 64],
+            cb,
+            cr: 0,
+            threshold: 0,
+        };
+        let mut bases = TileBases::default();
+        for (index, cb) in [(63, 1), (64, 2), (2048, 3), (64, 4)] {
+            bases.set(index, Some(base(cb)));
+        }
+        bases.set(63, None);
+        bases.set(4096, None);
+        assert!(bases.get(63).is_none());
+        assert!(bases.get(65).is_none());
+        assert_eq!(bases.get(64).unwrap().cb, 4);
+        assert_eq!(bases.get(2048).unwrap().cb, 3);
+        bases.clear();
+        assert!(bases.get(64).is_none());
+        assert!(bases.get(2048).is_none());
     }
 
     #[test]
