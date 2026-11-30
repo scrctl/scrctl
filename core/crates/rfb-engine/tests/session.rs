@@ -1580,6 +1580,7 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
     let (client, mut server) = duplex(64 * 1024);
     let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
 
+    let (streaming, pixels_ready) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         perform_apple_handshake(&mut server).await;
         assert!(read_setup(&mut server).await.contains(&1011));
@@ -1600,6 +1601,17 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
         server.read_exact(&mut request).await.unwrap();
         assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
         server.write_all(&frame[2..]).await.unwrap();
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request[0..2], [3, 1]);
+        streaming.send(()).unwrap();
+        let retry = read_encodings(&mut server).await;
+        assert_eq!(retry.first(), Some(&1011));
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request[0..2], [3, 0]);
+
+        let mut base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
+        base[8..12].copy_from_slice(&[0, 2, 0, 2]);
+        server.write_all(&base).await.unwrap();
     });
 
     let mut config = SessionConfig::new("mock", 5900);
@@ -1616,6 +1628,14 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
         .await
         .unwrap();
     assert!(matches!(frame, Some(Event::Frame { sequence: 1, .. })));
+    pixels_ready.await.unwrap();
+    session.set_quality(9).await.unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .unwrap(),
+        Some(Event::Frame { sequence: 2, .. })
+    ));
     task.await.unwrap();
 }
 
@@ -1835,14 +1855,14 @@ async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
         for _ in 0..64 {
             raw.extend_from_slice(&[40, 50, 60, 255]);
         }
-        peer.write_all(&raw).await.unwrap();
+        let base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
+        peer.write_all(&base).await.unwrap();
         assert!(matches!(
             session.next_event().await,
             Some(Event::Frame { sequence: 1, .. })
         ));
 
-        let base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
-        peer.write_all(&base).await.unwrap();
+        peer.write_all(&raw).await.unwrap();
         assert!(matches!(
             session.next_event().await,
             Some(Event::Frame { sequence: 2, .. })

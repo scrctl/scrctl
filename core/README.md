@@ -330,8 +330,10 @@ explicitly re-advertising 1011 was not tested in this static investigation.
 
 Core now places 1011 first when selecting High in an eligible Apple session.
 A duplex RFB test confirms that the same connection can publish an Adaptive
-DCT frame after that change. First-frame timeout and decode failure still
-keep the fallback in effect for the rest of the session.
+DCT frame after that change. If the first image times out, Scrctl requests
+standard pixels. After the first image arrives, selecting High can offer
+1011 again. An actual decoder failure keeps the fallback in effect for the
+rest of that connection to avoid reusing an inconsistent dictionary.
 
 A real-server retest used a Core `6124d75` probe on the same Mac. One
 4112 × 2570 Apple RFB 3.889 loopback session stayed in Live Streaming while

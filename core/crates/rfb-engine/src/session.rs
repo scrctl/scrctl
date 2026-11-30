@@ -1863,8 +1863,8 @@ async fn reader_task<R>(
                         waiting_for_dct = false;
                         initial_dct_pending = false;
                         let mut requests = frame_requests.lock().await;
-                        requests.adaptive_dct_available = false;
                         if requests.offer_dct {
+                            requests.adaptive_dct_available = false;
                             // Some Macs accept Adaptive DCT but fail to encode initial pixels.
                             requests.offer_dct = false;
                             let size = {
@@ -2042,6 +2042,11 @@ async fn reader_task<R>(
                     let update_bytes = total_bytes.saturating_sub(last_bytes);
                     last_bytes = total_bytes;
                     let mut changed = false;
+                    // A slow first image leaves the decoder intact. Once pixels arrive,
+                    // allow an explicit High selection without retrying on every update.
+                    if previous_sequence == 0 && sequence > 0 && state.dct_active {
+                        requests.adaptive_dct_available = true;
+                    }
                     if std::mem::take(&mut state.dct_failed) {
                         requests.adaptive_dct_available = false;
                         changed = std::mem::replace(&mut requests.offer_dct, false);
@@ -2836,7 +2841,7 @@ where
         decode_rect(read, state, rect, encoding).await?;
         state.dct_needs_seed = true;
         if let Some(decoder) = &mut state.dct {
-            decoder.invalidate_refinement_bases();
+            decoder.invalidate_region(rect);
         }
         if collect_encodings {
             pixel_encodings |= pixel_encoding_bit(encoding);

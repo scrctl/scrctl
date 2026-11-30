@@ -566,6 +566,39 @@ impl AdaptiveDctDecoder {
         self.refinement_sources.clear();
     }
 
+    /// Standard pixels supersede the DCT history of each tile they touch.
+    /// Other tiles can still receive refinements from the preceding base update.
+    pub fn invalidate_region(&mut self, rect: Rect) {
+        if rect.width == 0
+            || rect.height == 0
+            || rect.x >= self.width
+            || rect.y >= self.height
+            || (self.bases.pages.is_empty() && self.refinement_sources.is_empty())
+        {
+            return;
+        }
+        let right = (usize::from(rect.x) + usize::from(rect.width)).min(usize::from(self.width));
+        let bottom = (usize::from(rect.y) + usize::from(rect.height)).min(usize::from(self.height));
+        if rect.x == 0
+            && rect.y == 0
+            && right == usize::from(self.width)
+            && bottom == usize::from(self.height)
+        {
+            self.invalidate_refinement_bases();
+            return;
+        }
+        for y in usize::from(rect.y) / TILE..bottom.div_ceil(TILE) {
+            for x in usize::from(rect.x) / TILE..right.div_ceil(TILE) {
+                let key = (x as u16, y as u16);
+                let index = self.tile_index(key);
+                self.bases.set(index, None);
+                self.refinement_sources.remove(&key);
+                // Also invalidate copies whose source was overwritten.
+                self.tile_generations[index] = 0;
+            }
+        }
+    }
+
     fn tile_index(&self, (x, y): TilePosition) -> usize {
         usize::from(y) * usize::from(self.width).div_ceil(TILE) + usize::from(x)
     }
@@ -627,7 +660,7 @@ impl AdaptiveDctDecoder {
                         let index = if bits.read(1)? == 0 {
                             bits.read(16)? as u16
                         } else {
-                            self.cache_last_read + 1
+                            next_cache_index(self.cache_last_read)
                         };
                         self.copy_from_cache(index, rect, col, row)?;
                     }
@@ -1836,6 +1869,11 @@ mod tests {
             decoder.decode_message(message, rect).unwrap();
             assert_eq!(decoder.framebuffer(), row.repeat(8));
         }
+        // Sequential refinement reads use the same one-based ring as base reads and writes.
+        decoder.cache_last_read = MAX_CACHE_INDEX;
+        decoder.decode_message(&[1, 0, 0, 0xe0], rect).unwrap();
+        assert_eq!(decoder.cache_last_read, 1);
+        assert_eq!(decoder.framebuffer(), first_row.repeat(8));
         decoder.invalidate_refinement_bases();
         assert!(decoder.decode_message(&first, rect).is_err());
     }
