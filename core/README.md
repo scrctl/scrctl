@@ -362,6 +362,22 @@ Two independent release runs alternated the baseline and combined implementation
 
 The independent wall-time reductions were 8.15% and 10.22%. Both verification passes compared every byte of the full BGRA framebuffer after each rectangle: 997,549,056 bytes matched per pass, cumulative FNV-1a `7a5a3921fed9b97f`. This measures decoder processing on the fixed Mac workload.
 
+### Adaptive DCT inverse transform on Mac
+
+Compared `bd76c58` and `a9ecdab` on the same 49 base rectangles. In the baseline command-5 sample, 130 of 54,675 luma blocks used the pure DC path. Among the remaining 54,545 blocks, 301,347 of 436,360 columns (69.06%) had only zero coefficients below their first entry after dequantisation. In 44,721 blocks (81.99%) all four higher-frequency rows were zero.
+
+Timed the baseline stages in a separate instrumented release binary. Median accumulated times from three passes: pure-DC check 1.069 ms, dequantisation 1.059 ms, column transform 1.993 ms, row transform 1.379 ms, constant-chroma conversion and BGRA packing 1.199 ms. The middle three stages skip pure DC blocks. Each stage includes a clock pair per sampled block; the empty-pair control was 0.983 ms for the full sample. Use these figures for ranking, not absolute decoder stage costs.
+
+The new column pass selects four or eight input rows once per block, allowing the compiler to process adjacent columns in parallel. The inspected arm64 release build used four-lane integer multiply and multiply-add instructions. Both paths use the same fixed-point transform and rounding. The row transform and color conversion are unchanged.
+
+| Full decoder, pooled medians (24 passes per version) | `bd76c58` | `a9ecdab` |
+| --- | ---: | ---: |
+| Wall time for 49 rectangles | 578.60 ms | 505.02 ms |
+| Thread CPU time for 49 rectangles | 576.25 ms | 503.88 ms |
+| Per-rectangle P90, median across passes | 11.90 ms | 10.48 ms |
+
+Two independent release runs each alternated implementations in ABBA order, 12 passes per version per run. The wall-time reductions within the two runs were 11.79% and 11.86%. In each run, a separate check compared every complete BGRA framebuffer after each rectangle. All 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. These timings cover the decoder on this Mac and input corpus.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
