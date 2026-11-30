@@ -303,6 +303,17 @@ Replay the same SHA-256-verified input and identical CPU pipeline on iPhone 13 m
 
 The captured rectangles begin mid-session, so both devices replay a deterministic seeded dictionary; equivalence is relative to that common initial state. This corpus exercises Adaptive DCT base rectangles, not TCP fragmentation, server pacing, ZRLE or final presentation.
 
+### Adaptive DCT coefficient decode on mobile
+
+Core `899f028` replaces per-bit reads with a buffered MSB-first reader and two eight-bit AC prefix tables. Compare the preceding decoder and the optimized decoder within the same release auxiliary binary on each phone. Use the same 49 captured 3008 × 1692 base rectangles and the same synthetic initial dictionary described above. Load the inputs before timing, initialize a fresh decoder per pass, and run old/new in ABBAAB order. Time only `decode_message` through the write to the decoder's full-resolution framebuffer. Each reported number is the median of the three corresponding passes.
+
+| Device | 49 rectangles, old → new | Source MP/s, old → new | Per-rectangle P90, old → new |
+|---|---:|---:|---:|
+| Xiaomi 13 Ultra | 1542.94 → 1400.09 ms | 161.63 → 178.12 | 31.17 → 28.08 ms |
+| iPhone 13 mini | 886.08 → 758.12 ms | 281.45 → 328.96 | 18.58 → 15.37 ms |
+
+In a separate untimed verification pass, compare the complete BGRA framebuffers byte for byte immediately after **each** rectangle. Both devices matched across all 997,549,056 bytes and produced cumulative FNV-1a hash `7a5a3921fed9b97f`. The corpus exercises the base-update workload. End-to-end streaming latency and the performance of refinement updates require separate measurements.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
