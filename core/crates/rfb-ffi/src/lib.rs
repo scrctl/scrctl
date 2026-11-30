@@ -87,6 +87,7 @@ impl From<SessionConfig> for EngineConfig {
             apple_session: true,
             apple_frame_updates: AppleFrameUpdateMode::default(),
             continuous_updates: false,
+            automatic_frame_updates: false,
             mac_session_choice: None,
             adaptive_dct: true,
             wireguard: config
@@ -537,17 +538,20 @@ pub struct ConnectionAttempt {
     cancelled: tokio::sync::watch::Sender<bool>,
     apple_frame_updates: AppleFrameUpdateMode,
     continuous_updates: bool,
+    automatic_frame_updates: bool,
 }
 
 impl ConnectionAttempt {
     fn with_update_mode(
         apple_frame_updates: AppleFrameUpdateMode,
         continuous_updates: bool,
+        automatic_frame_updates: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             cancelled: tokio::sync::watch::Sender::new(false),
             apple_frame_updates,
             continuous_updates,
+            automatic_frame_updates,
         })
     }
 }
@@ -556,18 +560,23 @@ impl ConnectionAttempt {
 impl ConnectionAttempt {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
-        Self::with_update_mode(AppleFrameUpdateMode::default(), false)
+        Self::with_update_mode(AppleFrameUpdateMode::default(), false, false)
     }
 
     /// Requests Apple framebuffer data at the rate the decoder can consume it.
     #[uniffi::constructor]
     pub fn with_on_demand_updates() -> Arc<Self> {
-        Self::with_update_mode(AppleFrameUpdateMode::OnDemand, false)
+        Self::with_update_mode(AppleFrameUpdateMode::OnDemand, false, false)
     }
 
     #[uniffi::constructor]
     pub fn with_frame_updates(on_demand: bool) -> Arc<Self> {
-        Self::with_update_mode(update_mode(on_demand), true)
+        Self::with_update_mode(update_mode(on_demand), true, false)
+    }
+
+    #[uniffi::constructor]
+    pub fn with_automatic_frame_updates() -> Arc<Self> {
+        Self::with_update_mode(AppleFrameUpdateMode::OnDemand, true, true)
     }
 
     pub fn cancel(&self) {
@@ -589,6 +598,7 @@ impl ConnectionAttempt {
                 let mut config: EngineConfig = config.into();
                 config.apple_frame_updates = self.apple_frame_updates;
                 config.continuous_updates = self.continuous_updates;
+                config.automatic_frame_updates = self.automatic_frame_updates;
                 config.mac_session_choice = target.map(|target| match target {
                     MacSessionTarget::Personal => MacSessionChoice::Personal,
                     MacSessionTarget::Shared => MacSessionChoice::Share,
@@ -830,10 +840,17 @@ impl RemoteSession {
         self.session.set_quality(level).await.map_err(to_failure)
     }
 
-    /// Changes Apple's frame subscription without reconnecting.
+    /// Selects manual delivery without reconnecting.
     pub async fn set_on_demand_updates(&self, enabled: bool) -> Result<(), SessionFailure> {
         self.session
             .set_frame_updates(update_mode(enabled))
+            .await
+            .map_err(to_failure)
+    }
+
+    pub async fn set_automatic_frame_updates(&self) -> Result<(), SessionFailure> {
+        self.session
+            .set_automatic_frame_updates()
             .await
             .map_err(to_failure)
     }

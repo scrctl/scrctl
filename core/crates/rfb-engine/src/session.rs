@@ -29,6 +29,7 @@ use crate::apple_displays;
 use crate::apple_download::{DownloadEvent as AppleDownloadEvent, DownloadTransfer};
 use crate::apple_file_transfer::{self, MAX_TRANSFER_PAYLOAD, RemoteFile};
 use crate::apple_input;
+use crate::frame_policy::AutomaticFrames;
 use crate::handshake::{self, ClientConfig, HandshakeError};
 use crate::quality::AdaptiveQuality;
 
@@ -130,6 +131,8 @@ pub struct SessionConfig {
     pub apple_frame_updates: AppleFrameUpdateMode,
     /// Offer standard RFB ContinuousUpdates and Fence to non-Apple servers.
     pub continuous_updates: bool,
+    /// Start with incremental requests and adapt the negotiated delivery mode.
+    pub automatic_frame_updates: bool,
     /// User selection when a Mac offers another logged-in session.
     pub mac_session_choice: Option<handshake::MacSessionChoice>,
     /// Advertise and decode Apple Adaptive DCT (encoding 1011).
@@ -197,6 +200,7 @@ impl SessionConfig {
             apple_session: false,
             apple_frame_updates: AppleFrameUpdateMode::default(),
             continuous_updates: false,
+            automatic_frame_updates: false,
             mac_session_choice: None,
             adaptive_dct: false,
             wireguard: None,
@@ -318,7 +322,7 @@ pub enum Event {
     /// call [`Session::send_clipboard`] when shared clipboard is enabled.
     ClipboardRequest,
     Bell,
-    /// A standard RFB server confirmed ContinuousUpdates or changed delivery mode.
+    /// The connection supports live delivery and reports the current delivery mode.
     ContinuousUpdates {
         live: bool,
     },
@@ -522,7 +526,8 @@ fn continuous_update_request(enable: bool, rect: Rect) -> [u8; 10] {
 
 struct FrameUpdateChange {
     mode: AppleFrameUpdateMode,
-    applied: oneshot::Sender<()>,
+    automatic: bool,
+    applied: Option<oneshot::Sender<()>>,
 }
 
 /// A connected RFB session.
@@ -670,7 +675,11 @@ impl Session {
             level: config.quality.min(9),
             local_cursor: config.local_cursor && apple_session,
             apple_session,
-            apple_frame_updates: config.apple_frame_updates,
+            apple_frame_updates: if config.automatic_frame_updates {
+                AppleFrameUpdateMode::OnDemand
+            } else {
+                config.apple_frame_updates
+            },
             offer_dct: config.adaptive_dct && apple_session,
             apple_auto_update: false,
             offer_continuous: config.continuous_updates && !apple_session,
@@ -682,6 +691,7 @@ impl Session {
 
         let (read_half, write_half) = tokio::io::split(stream);
         let bytes_read = Arc::new(AtomicU64::new(0));
+        let ready_bytes = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (frame_update_changes, mode_changes) = mpsc::channel(1);
@@ -711,6 +721,7 @@ impl Session {
             CountingReader {
                 inner: read_half,
                 counter: bytes_read.clone(),
+                ready_bytes: ready_bytes.clone(),
             },
             command_tx.clone(),
             framebuffer.clone(),
@@ -725,6 +736,8 @@ impl Session {
             apple_session,
             config.adaptive_dct && apple_session,
             bytes_read.clone(),
+            ready_bytes,
+            config.automatic_frame_updates,
             downloads.clone(),
             clipboard.clone(),
         ));
@@ -1038,7 +1051,7 @@ impl Session {
                 "Apple frame update switching is unavailable",
             ));
         }
-        self.change_frame_updates(mode).await
+        self.change_frame_updates(mode, false).await
     }
 
     /// Change delivery using the negotiated Apple or standard RFB mechanism.
@@ -1049,23 +1062,34 @@ impl Session {
         {
             let mut requests = self.frame_requests.lock().await;
             if requests.continuous == ContinuousState::Unconfirmed {
-                return if mode == AppleFrameUpdateMode::OnDemand {
-                    requests.apple_frame_updates = mode;
-                    Ok(())
-                } else {
-                    Err(SessionError::InvalidInput(
+                if mode == AppleFrameUpdateMode::ServerDriven {
+                    return Err(SessionError::InvalidInput(
                         "ContinuousUpdates was not negotiated",
-                    ))
-                };
+                    ));
+                }
+                requests.apple_frame_updates = mode;
             }
         }
-        self.change_frame_updates(mode).await
+        self.change_frame_updates(mode, false).await
     }
 
-    async fn change_frame_updates(&self, mode: AppleFrameUpdateMode) -> Result<(), SessionError> {
+    pub async fn set_automatic_frame_updates(&self) -> Result<(), SessionError> {
+        self.change_frame_updates(AppleFrameUpdateMode::OnDemand, true)
+            .await
+    }
+
+    async fn change_frame_updates(
+        &self,
+        mode: AppleFrameUpdateMode,
+        automatic: bool,
+    ) -> Result<(), SessionError> {
         let (applied, result) = oneshot::channel();
         self.frame_update_changes
-            .send(FrameUpdateChange { mode, applied })
+            .send(FrameUpdateChange {
+                mode,
+                automatic,
+                applied: Some(applied),
+            })
             .await
             .map_err(|_| SessionError::Closed)?;
         result.await.map_err(|_| SessionError::Closed)
@@ -1332,6 +1356,8 @@ where
 struct CountingReader<R> {
     inner: R,
     counter: Arc<AtomicU64>,
+    // Successful bytes since the last transport read that had to wait.
+    ready_bytes: Arc<AtomicU64>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
@@ -1346,6 +1372,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
         if let Poll::Ready(Ok(())) = &result {
             let read = buf.filled().len().saturating_sub(before);
             this.counter.fetch_add(read as u64, Ordering::Relaxed);
+            this.ready_bytes.fetch_add(read as u64, Ordering::Relaxed);
+        } else if result.is_pending() {
+            this.ready_bytes.store(0, Ordering::Relaxed);
         }
         result
     }
@@ -1386,6 +1415,8 @@ async fn reader_task<R>(
     apple_session: bool,
     adaptive_dct: bool,
     bytes_read: Arc<AtomicU64>,
+    ready_bytes: Arc<AtomicU64>,
+    automatic_frame_updates: bool,
     downloads: Arc<Mutex<HashMap<u32, DownloadTransfer>>>,
     clipboard: Arc<Mutex<ClipboardState>>,
 ) where
@@ -1429,6 +1460,8 @@ async fn reader_task<R>(
     let mut last_request_size = (width, height);
     let mut pull_bootstrapped = false;
     let mut last_bytes = bytes_read.load(Ordering::Relaxed);
+    let mut automatic = AutomaticFrames::new(automatic_frame_updates, tokio::time::Instant::now());
+    let mut automatic_target = None;
 
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
@@ -1440,6 +1473,8 @@ async fn reader_task<R>(
     tokio::pin!(pull_retry_deadline);
 
     'read: loop {
+        let previous_sequence = sequence;
+        let previous_bytes = bytes_read.load(Ordering::Relaxed);
         let message = {
             let mut waiting_for_dct = initial_dct_pending && sequence == 0;
             let has_frame = sequence > 0;
@@ -1454,8 +1489,21 @@ async fn reader_task<R>(
             loop {
                 tokio::select! {
                     message = &mut receive => break message,
-                    Some(change) = mode_changes.recv() => {
+                    Some(change) = async {
+                        if let Some(mode) = automatic_target.take() {
+                            // An explicit mode selection takes priority over this recommendation.
+                            return Some(mode_changes.try_recv().unwrap_or(FrameUpdateChange {
+                                mode,
+                                automatic: true,
+                                applied: None,
+                            }));
+                        }
+                        mode_changes.recv().await
+                    } => {
                         let mut requests = frame_requests.lock().await;
+                        if change.applied.is_some() {
+                            automatic = AutomaticFrames::new(change.automatic, tokio::time::Instant::now());
+                        }
                         if !apple_session {
                             requests.apple_frame_updates = change.mode;
                             let size = {
@@ -1471,7 +1519,7 @@ async fn reader_task<R>(
                                 requests.continuous = ContinuousState::Live;
                                 last_request_size = size;
                                 drop(requests);
-                                let _ = change.applied.send(());
+                                if let Some(applied) = change.applied { let _ = applied.send(()); }
                                 if events.send(Event::ContinuousUpdates { live: true }).await.is_err() {
                                     break 'read;
                                 }
@@ -1483,11 +1531,12 @@ async fn reader_task<R>(
                                     }
                                     requests.continuous = ContinuousState::Stopping;
                                 }
-                                let _ = change.applied.send(());
+                                if let Some(applied) = change.applied { let _ = applied.send(()); }
                             }
                             continue;
                         }
-                        if change.mode != requests.apple_frame_updates {
+                        let changed = change.mode != requests.apple_frame_updates;
+                        if changed {
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
                             pull_bootstrapped = pull && has_frame;
@@ -1511,7 +1560,13 @@ async fn reader_task<R>(
                                 tokio::time::Instant::now() + pull_retry_interval,
                             );
                         }
-                        let _ = change.applied.send(());
+                        drop(requests);
+                        if let Some(applied) = change.applied { let _ = applied.send(()); }
+                        if changed && auto_update_armed
+                            && events.send(Event::ContinuousUpdates { live: !pull }).await.is_err()
+                        {
+                            break 'read;
+                        }
                     }
                     _ = &mut initial_frame_deadline, if waiting_for_dct => {
                         waiting_for_dct = false;
@@ -1611,6 +1666,37 @@ async fn reader_task<R>(
                 }
             }
             Ok(message) => {
+                if automatic_target.is_none()
+                    && message == ServerMessage::Framebuffer
+                    && sequence != previous_sequence
+                {
+                    let received = bytes_read
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(previous_bytes);
+                    if received >= 1_024 {
+                        let requests = frame_requests.lock().await;
+                        let mode = if auto_update_armed {
+                            Some(requests.apple_frame_updates)
+                        } else {
+                            match requests.continuous {
+                                ContinuousState::Pull => Some(AppleFrameUpdateMode::OnDemand),
+                                ContinuousState::Live => Some(AppleFrameUpdateMode::ServerDriven),
+                                _ => None,
+                            }
+                        };
+                        if let Some(mode) = mode {
+                            // Surplus already-readable data and queued events
+                            // indicate distinct transport and consumer pressure.
+                            let ahead =
+                                ready_bytes.load(Ordering::Relaxed).saturating_sub(received);
+                            let pressured = state.buffer.len() >= READ_CHUNK
+                                || ahead >= (READ_CHUNK * 2) as u64
+                                || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
+                            automatic_target =
+                                automatic.observe(tokio::time::Instant::now(), mode, pressured);
+                        }
+                    }
+                }
                 if message != ServerMessage::Other
                     && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly)
                 {

@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         apple_session: false,
         apple_frame_updates: Default::default(),
         continuous_updates: false,
+        automatic_frame_updates: false,
         mac_session_choice: None,
         adaptive_dct: false,
         wireguard: None,
