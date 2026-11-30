@@ -2881,19 +2881,30 @@ async fn decode_rect<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let mut tiles = rfb_codec::HextileProgress::default();
     loop {
         let result = {
             let mut framebuffer = state
                 .framebuffer
                 .lock()
                 .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
-            state.decoder.decode(
-                &mut framebuffer,
-                rect,
-                encoding,
-                &state.buffer,
-                state.pixel_format,
-            )
+            if encoding == Encoding::Hextile {
+                state.decoder.decode_hextile(
+                    &mut framebuffer,
+                    rect,
+                    &state.buffer,
+                    state.pixel_format,
+                    &mut tiles,
+                )
+            } else {
+                state.decoder.decode(
+                    &mut framebuffer,
+                    rect,
+                    encoding,
+                    &state.buffer,
+                    state.pixel_format,
+                )
+            }
         };
 
         match result {

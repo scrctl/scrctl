@@ -21,6 +21,7 @@ use crate::pixel::{Cursor, store_pixel};
 use crate::tight::TightDecoder;
 
 pub use crate::cursor::{CursorShape, decode_cursor};
+pub use crate::hextile::HextileProgress;
 
 /// A tightly packed BGRA8888 framebuffer.
 pub struct Framebuffer {
@@ -138,20 +139,39 @@ impl Decoder {
                 self.blit(framebuffer, rect);
                 Ok(consumed)
             }
-            Encoding::Hextile => {
-                let width = usize::from(rect.width);
-                let height = usize::from(rect.height);
-                self.prepare_scratch(width, height);
-                let consumed =
-                    hextile::decode(data, pixel_format, width, height, &mut self.scratch)?;
-                self.blit(framebuffer, rect);
-                Ok(consumed)
-            }
+            Encoding::Hextile => self.decode_hextile(
+                framebuffer,
+                rect,
+                data,
+                pixel_format,
+                &mut HextileProgress::default(),
+            ),
             Encoding::Zrle => self.decode_zrle(framebuffer, rect, data, pixel_format),
             Encoding::Zlib => self.decode_zlib(framebuffer, rect, data, pixel_format),
             Encoding::Tight => self.tight.decode(framebuffer, rect, data, pixel_format),
             other => Err(DecodeError::UnsupportedEncoding(other.to_id())),
         }
+    }
+
+    /// On Incomplete, retry with the same rectangle, decoder and extended input prefix.
+    /// Other decoder calls may reuse scratch and must wait until this rectangle finishes.
+    pub fn decode_hextile(
+        &mut self,
+        framebuffer: &mut Framebuffer,
+        rect: Rect,
+        data: &[u8],
+        format: PixelFormat,
+        progress: &mut HextileProgress,
+    ) -> Result<usize, DecodeError> {
+        if !framebuffer.contains(rect) {
+            return Err(DecodeError::InvalidData("rectangle out of bounds"));
+        }
+        let width = usize::from(rect.width);
+        let height = usize::from(rect.height);
+        self.prepare_scratch(width, height);
+        let consumed = hextile::decode(data, format, width, height, &mut self.scratch, progress)?;
+        self.blit(framebuffer, rect);
+        Ok(consumed)
     }
 
     fn prepare_scratch(&mut self, width: usize, height: usize) {
@@ -497,6 +517,39 @@ mod tests {
                 .iter()
                 .all(|p| *p == red())
         );
+    }
+
+    #[test]
+    fn fragmented_hextile_preserves_colours_and_publishes_only_complete_rectangles() {
+        // The first tile establishes both colours, the next inherits them,
+        // and the clipped final column contains raw pixels.
+        let mut data = vec![2 | 4];
+        data.extend(blue());
+        data.extend(red());
+        data.extend([8, 1, 0, 0, 1]);
+        data.extend(green());
+        data.extend(white());
+        let mut framebuffer = Framebuffer::new(33, 2);
+        let area = rect(0, 0, 33, 2);
+        let format = PixelFormat::bgra8888();
+        let mut decoder = Decoder::new();
+        let mut tiles = HextileProgress::default();
+        for end in 0..data.len() {
+            assert_eq!(
+                decoder.decode_hextile(&mut framebuffer, area, &data[..end], format, &mut tiles),
+                Err(DecodeError::Incomplete)
+            );
+            assert!(framebuffer.pixels().iter().all(|b| *b == 0));
+        }
+        assert_eq!(
+            decoder.decode_hextile(&mut framebuffer, area, &data, format, &mut tiles),
+            Ok(data.len())
+        );
+        let pixels = framebuffer.pixels().as_chunks::<4>().0;
+        assert_eq!(pixels[16], red());
+        assert_eq!(pixels[17], blue());
+        assert_eq!(pixels[32], green());
+        assert_eq!(pixels[65], white());
     }
 
     #[test]
