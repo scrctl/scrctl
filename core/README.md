@@ -122,6 +122,68 @@ parsing, decoding, framebuffer writes, and event publication. It excludes
 GUI rendering. This workload isolates sparse refinements and leaves base
 frame, dense refinement and real-video throughput to separate tests.
 
+### Fragmented Hextile and ARM64 colour conversion
+
+The Core candidates are `f613c2f` (Hextile) and `b35cdc1` (Apple type-0 DCT).
+The Hextile fixture sent a 3840 × 2160 rectangle with 32,400 solid-colour
+tiles and a changing sequence marker. On M2 Max, a 24-update release replay
+through the engine with a 4 KiB in-memory transport took a median of 511 ms
+before and 56 ms after (three runs each). With a 64 KiB transport the same
+input took 82 and 51 ms. Both produced final BGRA checksum
+`1396f418e9f3c325`. A second replay scheduled 120 updates at 60/s over the
+4 KiB transport, with the client's request pacing disabled in both versions.
+It delivered every numbered event and checked the final framebuffer. On M2
+Max the median of three per-run P90s for scheduled time to Core publication
+fell from 433 to 4.7 ms. This includes producer scheduling and transport
+backpressure. The fixture excludes physical networking and GUI rendering.
+
+The Apple type-0 benchmark ran 327,680 inverse transforms and BGRA
+conversions with varying AC luma and per-tile constant chroma in each run.
+The final output block sequence hashed to `6e56973d9760b021` in every run.
+Five interleaved release runs per revision gave the following median times.
+
+| CPU target | Original | Updated |
+| --- | ---: | ---: |
+| M2 Max, native arm64 | 40.08 ms | 20.44 ms |
+| Xiaomi 13 Ultra, native arm64 | 95.02 ms | 45.97 ms |
+| ROCK5, native arm64 | 162.69 ms | 101.70 ms |
+| x86-64 macOS under Rosetta on M2 Max | 41.82 ms | 27.47 ms |
+
+ARM64 Android release code contained NEON saturating narrowing instructions.
+Both 32-bit x86 and x86-64 Android artifacts used XMM instructions. Native
+Intel hardware throughput was not measured. The DCT benchmark isolates
+reconstruction from coefficient parsing, protocol and rendering. A colour
+conversion-only probe on M2 Max (4,096 tiles, preallocated CPU-visible
+buffers) took 27 µs on the CPU and 177 µs with Metal including dispatch and
+wait for CPU-visible results. GPU-only rendering and asynchronous pipelines
+have a different transfer contract.
+
+The equivalent offscreen OpenGL ES 3.1 compute experiment on Android
+processed the same varying luma and chroma, waited for a CPU-readable
+mapped result, and verified every output pixel. At 4,096 tiles the
+Adreno 740 took 1,344 µs versus 123 µs in the CPU routine. The Mali-G57
+MC2 took 1,669 µs versus 105 µs. Buffers were preallocated. Each result
+is the median of 30 samples after five warmups. This measures the current
+CPU-output boundary, not a GPU-resident presentation pipeline.
+
+On the Android devices the scheduled 4 KiB Hextile replay ran through the
+Core locally. Every run delivered 120 events and had final framebuffer
+checksum `e9ced7cfdfe7bf25`. Two runs per device and candidate:
+
+| Device | Original P90 | Resume only P90 | Resume, full-buffer swap and fixed-width fills P90 | Last candidate rate |
+| --- | ---: | ---: | ---: | ---: |
+| Xiaomi 13 Ultra | 1.93–2.74 s | 41.8–41.9 ms | 14.1–15.7 ms | 60.1–60.2 updates/s |
+| ROCK5 | 27.8–29.5 s | 330–358 ms | 22.2–24.6 ms | 60.0–60.1 updates/s |
+
+A separate interleaved run isolated the ROCK5 bandwidth cost: resuming alone
+gave 51.9–52.2 updates/s, swapping full-frame buffers raised this to 60.0/s,
+and fixed-width row fills further reduced the P90. The figures above refer
+to the Android candidate before final checked row-offset arithmetic in
+`657620a`. The devices went offline before the final native rerun. On M2 Max, the final build
+delivered 60.2–60.4 updates/s with a 4.0–8.1 ms P90 in three runs. This
+fixture exercises all tiles every update; it does not sample Wi-Fi, Android
+presentation, or an Apple server streaming a live video.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
