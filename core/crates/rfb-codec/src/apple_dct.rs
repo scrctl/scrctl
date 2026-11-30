@@ -664,18 +664,14 @@ impl AdaptiveDctDecoder {
     fn idct_tile(&self, planes: &Planes, dc_only_chroma: bool) -> [u8; TILE_BYTES] {
         let planes = planes.as_chunks::<64>().0;
         let y = reconstruct_plane(&planes[0], &self.quant_y);
-        let (cb, cr) = if dc_only_chroma {
+        if dc_only_chroma {
             let quant = self.quant_cbcr[0] as i16;
-            (
-                [idct_dc(planes[1][0].wrapping_mul(quant)); 64],
-                [idct_dc(planes[2][0].wrapping_mul(quant)); 64],
-            )
-        } else {
-            (
-                reconstruct_plane(&planes[1], &self.quant_cbcr),
-                reconstruct_plane(&planes[2], &self.quant_cbcr),
-            )
-        };
+            let cb = idct_dc(planes[1][0].wrapping_mul(quant));
+            let cr = idct_dc(planes[2][0].wrapping_mul(quant));
+            return constant_chroma_tile(&y, cb, cr);
+        }
+        let cb = reconstruct_plane(&planes[1], &self.quant_cbcr);
+        let cr = reconstruct_plane(&planes[2], &self.quant_cbcr);
         let mut tile = [0u8; TILE_BYTES];
         for row in 0..TILE {
             for column in 0..TILE {
@@ -1210,6 +1206,28 @@ const FLOAT2FIXED_0_71414: i32 = 2925 << 8;
 const FLOAT2FIXED_0_34414: i32 = 1410 << 8;
 const FLOAT2FIXED_1_772: i32 = 7258 << 8;
 
+/// All pixels in a type-0 tile share chroma. Round the fixed-point offsets
+/// once, then add to the luma lanes before saturating to BGRA.
+fn constant_chroma_tile(y: &[u8; 64], cb: u8, cr: u8) -> [u8; TILE_BYTES] {
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    let round = |offset: i32| ((offset + (1 << 19)) >> 20) as i16;
+    let blue = round(cb * FLOAT2FIXED_1_772);
+    let green = round(cr * -FLOAT2FIXED_0_71414 + ((cb * -FLOAT2FIXED_0_34414) & !0xFFFF));
+    let red = round(cr * FLOAT2FIXED_1_402);
+    let mut tile = [0; TILE_BYTES];
+    for (pixel, &luma) in tile.as_chunks_mut::<4>().0.iter_mut().zip(y) {
+        let luma = i16::from(luma);
+        *pixel = [
+            (luma + blue).clamp(0, 255) as u8,
+            (luma + green).clamp(0, 255) as u8,
+            (luma + red).clamp(0, 255) as u8,
+            255,
+        ];
+    }
+    tile
+}
+
 /// stb_image's fixed-point YCbCr to BGRA conversion.
 fn ycbcr_to_bgra(y: u8, cb: u8, cr: u8) -> [u8; 4] {
     let y_fixed = (i32::from(y) << 20) + (1 << 19);
@@ -1449,6 +1467,19 @@ mod tests {
         for value in i16::MIN..=i16::MAX {
             block[0] = value;
             assert_eq!(reconstruct_plane(&block, &[1; 64]), idct_block(&block));
+        }
+    }
+
+    #[test]
+    fn constant_chroma_matches_scalar_at_rounding_and_saturation_boundaries() {
+        let y = std::array::from_fn(|i| (i as u8).wrapping_mul(37));
+        for cb in 0..=255 {
+            for cr in 0..=255 {
+                let tile = constant_chroma_tile(&y, cb, cr);
+                for (&luma, pixel) in y.iter().zip(tile.as_chunks::<4>().0) {
+                    assert_eq!(*pixel, ycbcr_to_bgra(luma, cb, cr));
+                }
+            }
         }
     }
 
