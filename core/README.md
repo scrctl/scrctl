@@ -133,6 +133,61 @@ The path does not include the iPhone's Wi-Fi hop. Use the run to validate
 the local path and its stage timings; these differences prevent attributing
 the entire desktop/mobile gap to client performance.
 
+### Static verification on macOS 27.2.1
+
+This analysis covers macOS 27.2.1 (26B131), Screen Sharing 3.9.8
+(766.12), and the installed `arm64e` slice. The launchd job
+`com.apple.screensharing` names
+`/System/Library/CoreServices/RemoteManagement/screensharingd.bundle/Contents/MacOS/screensharingd`
+as the executable for the VNC listener. Its slice UUID is
+`C8AD81A4-CC65-357E-89FE-D3D2B28ADD32`. The standard RFB parser and local
+MVS (Adaptive DCT) and ZRLE encoders are in this executable. The screen
+rectangle sender can also call the per-user `ScreensharingAgent` via
+`SSAgent_SendUnscaledScreenMVS_rpc`. That agent is version 766.12, UUID
+`4095B66E-DC85-344B-874D-12AB31FE99CE`, with references to
+`Agent_EncodeMVSCL` (for example at `+0x3ad90`). Its imports include
+ScreenCaptureKit 1.0.0, SkyLight 600.0.0 and VideoToolbox 3385.14.5.
+The codec selector's call sites below are in the daemon. The separately installed `AppleVNCServer` bundle also
+contains RFB code. The listener's launchd configuration identifies
+`screensharingd` for the path examined here.
+
+Offsets below are relative to the Mach-O preferred `__TEXT` address
+`0x100000000`. Function names are identified
+by diagnostic-string references where the installed binary has no symbol.
+
+| Offset in `screensharingd` | Evidence in the installed binary |
+| --- | --- |
+| `+0x36af8`, `+0x38950`, `+0x38bd0`, `+0x3d3b8` | The viewer command table sends RFB message 2 to `HandleSetEncodingsMessage`. The handler scans the advertised list in order. Its primary-codec comparisons accept `6`, `16`, and `1000 + n` for bits set in mask `0xc07` (1000, 1001, 1002, 1010, 1011). The first match is written to the primary slot. If nothing matches, it writes `0` (Raw). |
+| `+0x3d4ac` to `+0x3db18` | A second pass handles capabilities and a separate slot logged as `lossless codec`. That slot can record 6, 16, or 1000–1002. Tight `7` does not match the primary scan, and the searched handler has no branch for the Tight JPEG hints `-32…-23`. The separate lossless slot by itself does not establish when the server uses it. |
+| `+0x3dba8`, `+0x23d94`–`+0x23e30` | The handler saves the old primary and compares it with the newly selected primary on each message. A different value marks a codec change. The framebuffer sender consumes that flag and calls `AllocateMultiVariantCodecMemoryBuffers` at `+0x42974` when the new primary is 1011. An unchanged primary skips this change path. |
+| `+0x26560`–`+0x26624` | The local send path dispatches 1011 to `EncodeMVS` at `+0x44618`, and 16 to `EncodeZRLE` at `+0x4a9dc`. |
+| `+0x444b4`, `+0x44378`, `+0x2a2cc` | MVS has its own parameter and quantization-table machinery. `DetermineEncodingParameters` reads session flags and the field populated by `TCPSend` after logging an estimated byte rate. `EncodeMVSQuantizationTables` emits a type-2 table update with encoding 1011. It is distinct from a pixel update. |
+| `+0x391a8`–`+0x39288`, `+0x3cd14` | RFB message 9 has a separate Apple auto-update branch that stores the interval and rectangle and can request screen-change monitoring from the user agent. It does not perform the primary-codec selection. |
+
+The dynamic high → low → high result matches these branches. Scrctl's
+`set_quality` withdraws 1011 for all manual quality presets, then moves
+Tight to the front. This server skips Tight and selects the next accepted
+codec, 16 in Scrctl's list. Sending another Tight hint without 1011 does
+not put MVS back in the list. The parser can select 1011 on a later
+`SetEncodings` in the same session, and the sender has a corresponding
+codec-change path. Whether a real Scrctl session recovers pixels after
+explicitly re-advertising 1011 was not tested in this static investigation.
+
+The fresh-low video count from the earlier measurement cannot say
+whether the initial 1011 rectangle carried pixels or only tables.
+Scrctl can withdraw 1011 itself after its three-second first-pixel
+deadline or an MVS decode failure. The earlier trace does not record
+the timing or cause of the outgoing change. No static evidence in
+this handler links the low Tight hint directly to a server-side change
+from 1011 to ZRLE, and a server fallback outside these traced branches
+has not been ruled out.
+
+Reproduce the inspection with `launchctl print system/com.apple.screensharing`,
+`xcrun dwarfdump --uuid`, `otool -L`, and
+`xcrun llvm-objdump --macho --arch=arm64e --disassemble` on the installed
+executables. Other macOS builds and architecture slices, other screen
+sharing modes, and broader codec support were outside this inspection.
+
 ## Optional XDB GUI bindings
 
 The default `rfb-ffi` build exports the existing VNC and Mac Screen Sharing
