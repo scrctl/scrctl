@@ -41,6 +41,8 @@ const APPLE_UPDATE_REARM_INTERVAL: std::time::Duration = std::time::Duration::fr
 // the only dirty area lies outside the viewport.
 const APPLE_PULL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const APPLE_PULL_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const APPLE_AUTO_TRANSFER_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+const APPLE_AUTO_TRANSFER_MIN_BYTES: u64 = 64 * 1024;
 const CONTINUOUS_PRESSURE_WINDOW: std::time::Duration = std::time::Duration::from_millis(180);
 const CONTINUOUS_MAX_SAMPLE_GAP: std::time::Duration = std::time::Duration::from_millis(300);
 const CONTINUOUS_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1869,6 +1871,11 @@ async fn reader_task<R>(
     let mut continuous_stop_deadline = None;
     let mut continuous_can_drain = true;
 
+    let pixel_update_in_flight = AtomicBool::new(false);
+    let mut transfer_sample_bytes = last_bytes;
+    let transfer_check_deadline = tokio::time::sleep(APPLE_AUTO_TRANSFER_CHECK);
+    tokio::pin!(transfer_check_deadline);
+
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
     let mut auto_update_armed = false;
@@ -1884,6 +1891,11 @@ async fn reader_task<R>(
         let message = {
             let dct_progress = matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry)
                 .then_some(&dct_payload_progress);
+            // Keep tracking across the read in which Auto switches to live.
+            let watch_transfer = apple_session && automatic.is_enabled();
+            if watch_transfer {
+                pixel_update_in_flight.store(false, Ordering::Relaxed);
+            }
             let has_frame = sequence > 0;
             let bytes_at_boundary = state
                 .buffer
@@ -1897,6 +1909,7 @@ async fn reader_task<R>(
                 &mut sequence,
                 progress_area,
                 dct_progress,
+                watch_transfer.then_some(&pixel_update_in_flight),
             );
             tokio::pin!(receive);
             // Keep polling the same read after a timer fires. It may have
@@ -1955,6 +1968,11 @@ async fn reader_task<R>(
                         if changed {
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
+                            automatic.clear_transfer_pressure();
+                            transfer_sample_bytes = bytes_read.load(Ordering::Relaxed);
+                            transfer_check_deadline.as_mut().reset(
+                                tokio::time::Instant::now() + APPLE_AUTO_TRANSFER_CHECK,
+                            );
                             pull_bootstrapped = pull && has_frame;
                             pull_recovery = None;
                             if auto_update_armed {
@@ -1963,12 +1981,19 @@ async fn reader_task<R>(
                                     (framebuffer.width(), framebuffer.height())
                                 };
                                 let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
-                                packet.extend_from_slice(&requests.request(false, size));
+                                let drain_current_update = change.applied.is_none()
+                                    && pull && watch_transfer && pixel_update_in_flight.load(Ordering::Relaxed);
+                                if !drain_current_update {
+                                    packet.extend_from_slice(&requests.request(false, size));
+                                    last_request = Some(std::time::Instant::now());
+                                    last_request_size = size;
+                                }
+                                // Disable pixel push immediately. For a pressure-driven
+                                // downgrade, the current read will request the next
+                                // incremental update after its in-flight pixels finish.
                                 if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                                     break 'read;
                                 }
-                                last_request = Some(std::time::Instant::now());
-                                last_request_size = size;
                                 auto_update_deadline.as_mut().reset(
                                     tokio::time::Instant::now() + APPLE_UPDATE_REARM_INTERVAL,
                                 );
@@ -2008,6 +2033,18 @@ async fn reader_task<R>(
                         if !live && events.send(Event::ContinuousUpdates { live: false }).await.is_err() {
                             break 'read;
                         }
+                    }
+                    _ = &mut transfer_check_deadline,
+                        if watch_transfer && auto_update_armed && !pull
+                            && automatic.is_enabled() && automatic_target.is_none() =>
+                    {
+                        let now = tokio::time::Instant::now();
+                        let received = bytes_read.load(Ordering::Relaxed);
+                        let pressured = pixel_update_in_flight.load(Ordering::Relaxed)
+                            && received.saturating_sub(transfer_sample_bytes) >= APPLE_AUTO_TRANSFER_MIN_BYTES;
+                        transfer_sample_bytes = received;
+                        automatic_target = automatic.observe_transfer_pressure(now, pressured);
+                        transfer_check_deadline.as_mut().reset(now + APPLE_AUTO_TRANSFER_CHECK);
                     }
                     _ = &mut dct_startup_deadline,
                         if matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry) =>
@@ -2124,6 +2161,9 @@ async fn reader_task<R>(
             }
             Ok(message) => {
                 let first_frame = previous_sequence == 0 && sequence > 0;
+                if apple_session && automatic.is_enabled() && sequence != previous_sequence {
+                    automatic.clear_transfer_pressure();
+                }
                 if !state.dct_active
                     || (dct_startup == DctStartup::FirstFrame && first_frame)
                     || (dct_startup == DctStartup::Retry
@@ -2144,8 +2184,10 @@ async fn reader_task<R>(
                     let pressured = state.buffer.len() >= READ_CHUNK
                         || ahead >= (READ_CHUNK * 2) as u64
                         || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
-                    let auto_sample =
-                        automatic.is_enabled() && automatic_target.is_none() && bytes >= 1_024;
+                    let auto_sample = automatic.is_enabled()
+                        && automatic_target.is_none()
+                        && (!apple_session || !pull || dct_startup == DctStartup::Done)
+                        && bytes >= 1_024;
                     let manual_standard =
                         !automatic.is_enabled() && !apple_session && continuous_can_drain;
                     if auto_sample || manual_standard {
@@ -2393,6 +2435,7 @@ async fn read_message<R>(
     sequence: &mut u64,
     progress_area: Option<Rect>,
     dct_progress: Option<&DctPayloadProgress>,
+    pixel_update_in_flight: Option<&AtomicBool>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2410,6 +2453,7 @@ where
                 sequence,
                 progress_area,
                 dct_progress,
+                pixel_update_in_flight,
             )
             .await;
         }
@@ -2714,6 +2758,7 @@ async fn handle_framebuffer_update<R>(
     sequence: &mut u64,
     progress_area: Option<Rect>,
     dct_progress: Option<&DctPayloadProgress>,
+    pixel_update_in_flight: Option<&AtomicBool>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2936,10 +2981,17 @@ where
             state.buffer.advance(4);
             let base_progress = if state.dct_active
                 && length != 0
-                && let Some(progress) = dct_progress
+                && (dct_progress.is_some() || pixel_update_in_flight.is_some())
             {
                 fill_buffer(read, &mut state.buffer, 1).await?;
-                (state.buffer[0] == 0).then_some(progress)
+                if state.buffer[0] == 0 {
+                    if let Some(in_flight) = pixel_update_in_flight {
+                        in_flight.store(true, Ordering::Relaxed);
+                    }
+                    dct_progress
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -3107,6 +3159,9 @@ where
             width,
             height,
         };
+        if let Some(in_flight) = pixel_update_in_flight {
+            in_flight.store(true, Ordering::Relaxed);
+        }
         decode_rect(read, state, rect, encoding).await?;
         state.dct_needs_seed = true;
         if let Some(decoder) = &mut state.dct {

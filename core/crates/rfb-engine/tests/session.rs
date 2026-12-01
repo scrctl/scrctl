@@ -2102,6 +2102,108 @@ async fn apple_switches_frame_delivery_on_the_same_stream() {
 }
 
 #[tokio::test]
+async fn apple_automatic_leaves_live_while_large_update_is_still_arriving() {
+    const WIDTH: u16 = 640;
+    const HEIGHT: u16 = 480;
+    const CURSOR_ONLY: [u8; 16] = [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    const LIVE: [u8; 16] = [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 128, 1, 224];
+    const FULL: [u8; 10] = [3, 0, 0, 0, 0, 0, 2, 128, 1, 224];
+
+    timeout(Duration::from_secs(10), async {
+        let (client, mut server) = duplex(256 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut init = server_init();
+            init[..2].copy_from_slice(&WIDTH.to_be_bytes());
+            init[2..4].copy_from_slice(&HEIGHT.to_be_bytes());
+            apple_handshake_with_init(&mut server, init).await;
+            read_setup(&mut server).await;
+
+            let mut small = raw_update();
+            small[8..12].copy_from_slice(&[0, 32, 0, 32]);
+            small.resize(16 + 32 * 32 * 4, 0x48);
+            server.write_all(&small).await.unwrap();
+
+            let mut request = [0; 10];
+            let mut subscription = [0; 16];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, FULL);
+            server.read_exact(&mut subscription).await.unwrap();
+            assert_eq!(subscription, CURSOR_ONLY);
+
+            // Supply enough clean pull updates for Auto to try live.
+            loop {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                server.write_all(&small).await.unwrap();
+                let kind = server.read_u8().await.unwrap();
+                if kind == 9 {
+                    subscription[0] = kind;
+                    server.read_exact(&mut subscription[1..]).await.unwrap();
+                    assert_eq!(subscription, LIVE);
+                    server.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, FULL);
+                    break;
+                }
+                assert_eq!(kind, 3);
+                server.read_exact(&mut request[1..]).await.unwrap();
+                assert_eq!(request[1], 1);
+            }
+
+            // An idle subscription is not under transfer pressure.
+            assert!(
+                timeout(Duration::from_millis(1250), server.read_u8())
+                    .await
+                    .is_err()
+            );
+
+            let mut large = raw_update();
+            large[8..10].copy_from_slice(&WIDTH.to_be_bytes());
+            large[10..12].copy_from_slice(&HEIGHT.to_be_bytes());
+            large.resize(16 + usize::from(WIDTH) * usize::from(HEIGHT) * 4, 0x80);
+
+            let mut sent = 0;
+            loop {
+                let next = sent + 96 * 1024;
+                assert!(next < large.len(), "the client waited for the full update");
+                server.write_all(&large[sent..next]).await.unwrap();
+                sent = next;
+                if let Ok(kind) = timeout(Duration::from_millis(180), server.read_u8()).await {
+                    assert_eq!(kind.unwrap(), 9);
+                    subscription[0] = 9;
+                    server.read_exact(&mut subscription[1..]).await.unwrap();
+                    assert_eq!(subscription, CURSOR_ONLY);
+                    break;
+                }
+            }
+            assert!(
+                timeout(Duration::from_millis(60), server.read_u8())
+                    .await
+                    .is_err()
+            );
+
+            // A downgrade keeps reading the in-flight frame in protocol order
+            // and does not queue a second full image ahead of it.
+            server.write_all(&large[sent..]).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.automatic_frame_updates = true;
+        let session = Session::connect_stream(client, config).await.unwrap();
+        while let Some(event) = session.next_event().await {
+            if let Event::Disconnected { .. } = event {
+                break;
+            }
+        }
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn diagnostics_reports_recent_pixel_encodings_without_cursor_or_stale_data() {
     timeout(Duration::from_secs(3), async {
         let (client, mut server) = duplex(1024);

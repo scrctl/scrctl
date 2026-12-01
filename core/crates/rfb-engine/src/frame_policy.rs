@@ -11,12 +11,15 @@ const PRESSURE_WINDOW: Duration = Duration::from_millis(350);
 const INITIAL_HOLD: Duration = Duration::from_secs(2);
 const LIVE_HOLD: Duration = Duration::from_secs(1);
 const RETRY_HOLD: Duration = Duration::from_secs(12);
+const TRANSFER_PRESSURE_WINDOW: Duration = Duration::from_secs(1);
+const TRANSFER_RETRY_HOLD: Duration = Duration::from_secs(30);
 
 pub(crate) struct AutomaticFrames {
     enabled: bool,
     next_change: Instant,
     last_sample: Option<Instant>,
     window: Option<(Instant, u32)>,
+    transfer_pressure_since: Option<Instant>,
 }
 
 impl AutomaticFrames {
@@ -26,11 +29,42 @@ impl AutomaticFrames {
             next_change: now + INITIAL_HOLD,
             last_sample: None,
             window: None,
+            transfer_pressure_since: None,
         }
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// The Apple live subscription is still delivering a large pixel update
+    /// while no complete image can be published.
+    pub(crate) fn observe_transfer_pressure(
+        &mut self,
+        now: Instant,
+        pressured: bool,
+    ) -> Option<AppleFrameUpdateMode> {
+        if !self.enabled || !pressured {
+            self.transfer_pressure_since = None;
+            return None;
+        }
+        let start = *self.transfer_pressure_since.get_or_insert(now);
+        if now < self.next_change || now.duration_since(start) < TRANSFER_PRESSURE_WINDOW {
+            return None;
+        }
+        self.change(now, TRANSFER_RETRY_HOLD);
+        Some(OnDemand)
+    }
+
+    pub(crate) fn clear_transfer_pressure(&mut self) {
+        self.transfer_pressure_since = None;
+    }
+
+    fn change(&mut self, now: Instant, hold: Duration) {
+        self.clear_transfer_pressure();
+        self.window = None;
+        self.last_sample = None;
+        self.next_change = now + hold;
     }
 
     /// Accept only samples that carry new pixels and appreciable traffic.
@@ -67,9 +101,7 @@ impl AutomaticFrames {
             return None;
         }
 
-        self.window = None;
-        self.last_sample = None;
-        self.next_change = now + hold;
+        self.change(now, hold);
         Some(target)
     }
 }
@@ -95,6 +127,39 @@ mod tests {
         assert_eq!(
             changes,
             [(20, ServerDriven), (30, OnDemand), (150, ServerDriven)]
+        );
+    }
+
+    #[test]
+    fn sustained_transfer_pressure_delays_the_next_live_probe() {
+        let start = Instant::now();
+        let mut controller = AutomaticFrames::new(true, start);
+        let live = start + Duration::from_secs(3);
+        assert_eq!(controller.observe_transfer_pressure(live, true), None);
+        assert_eq!(
+            controller.observe_transfer_pressure(live + Duration::from_millis(500), false),
+            None
+        );
+        let busy = live + Duration::from_secs(1);
+        assert_eq!(controller.observe_transfer_pressure(busy, true), None);
+        let demotion = busy + TRANSFER_PRESSURE_WINDOW;
+        assert_eq!(
+            controller.observe_transfer_pressure(demotion, true),
+            Some(OnDemand)
+        );
+        for step in 1..300 {
+            assert_eq!(
+                controller.observe(
+                    demotion + Duration::from_millis(step * 100),
+                    OnDemand,
+                    false
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            controller.observe(demotion + TRANSFER_RETRY_HOLD, OnDemand, false),
+            Some(ServerDriven)
         );
     }
 
