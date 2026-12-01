@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, BytesMut};
-pub use rfb_codec::Rect;
-use rfb_codec::{CursorShape, DecodeError, Decoder, Framebuffer};
+pub use rfb_codec::{CursorShape, Rect};
+use rfb_codec::{DecodeError, Decoder, Framebuffer};
 use rfb_io::{HostKeyPolicy, SshAuth, SshConfig as IoSshConfig};
 use rfb_proto::encoding::Encoding;
 use rfb_proto::messages::{
@@ -1149,6 +1149,17 @@ impl Session {
             .is_err()
         {
             self.writer.abort();
+        }
+    }
+
+    /// Returns whether a live update subscription is active.
+    pub async fn frame_updates_live(&self) -> bool {
+        let requests = self.frame_requests.lock().await;
+        if requests.apple_session {
+            requests.apple_auto_update
+                && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven
+        } else {
+            matches!(requests.continuous, ContinuousState::Live)
         }
     }
 
