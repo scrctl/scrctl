@@ -410,6 +410,61 @@ On the Mac, per-run wall time reductions were 20.6%, 40.9% and 24.3%, with consi
 
 Separately, an on-device Vulkan stage replay on Xiaomi checked 3,498,070 command-5 tiles from all 49 rectangles (895,505,920 BGRA bytes). Across rectangles the median GPU-only duration was 2.46 ms, and the median with mapped upload, fence and host readback was 5.63 ms. In three large rectangles the CPU-only reference stage took 5.18–5.31 ms. The direct framebuffer removes the tile readback step, but still waits once per rectangle to return a CPU-readable image. Final display texture, compositor, network latency, other rectangle mixes and iPhone GPU performance were not measured. Reproduction sources and raw summaries are stored locally in `build/codec-replay-ee26118/handoff/gpu-1bc852e`.
 
+### Adaptive DCT short AC pairs and block endings on M2 Max
+
+Use the 49 base rectangles, initial dictionary, per-rectangle verification,
+and uninstrumented release ABBA procedure described above. The reference is
+`05f8063`. In two runs of 12 passes per implementation, compare the existing
+11-bit pair lookup with a 12-bit lookup that can also consume a following
+four-bit end marker. Precompute the two sets of per-position scaling steps
+once per rectangle. At the block boundary the decoder consumes the remaining
+symbols individually. Longer codes and the end of the input retain the
+general decoding path.
+
+| Median, 24 passes per implementation | Reference | Candidate |
+| --- | ---: | ---: |
+| Full decode, 49 rectangles | 482.53 ms | 454.91 ms |
+| Decode-thread CPU time | 475.77 ms | 452.13 ms |
+| Per-rectangle P90, median across passes | 10.59 ms | 9.79 ms |
+
+Wall time fell by 6.31% and 4.08% in the two independent runs. Full-frame
+comparison after each rectangle matched all 997,549,056 BGRA bytes (FNV-1a
+`7a5a3921fed9b97f`). A separate counting pass observed 1,480,432 instances
+where a pair and its end marker were consumed together. Expanding the lookup
+alone, without folding the marker or precomputing steps, measured 467.64 to
+468.97 ms in an exploratory run. The two group tables occupy 32 KiB in
+total, up from 16 KiB. No mobile or x86 timing was collected in this round.
+
+To find the hot path, instrument every 64th fresh command-5 tile on the
+reference. Across 54,657 sampled tiles, 249,457 loop iterations used the group
+table, 37,395 used the single-symbol table and 3,891 fell through to the
+general grammar. The lookup and bit consumption/coefficient writes dominate
+the sampled AC work. Individual symbol timings approach the clock resolution;
+use the counts to interpret branch frequency and uninstrumented replay to
+judge speed.
+
+### Metal framebuffer synchronization costs on M2 Max
+
+Replay the same 49 full desktop base rectangles using Core’s full-frame GPU backend and
+the production Metal decoder. Instrument only the CPU spans between the GPU
+fence and Core accepting its complete framebuffer. Six interleaved passes per
+implementation compare the existing full-frame merge with an Apple-only
+prototype that gathers GPU tiles into Core's canonical desktop. Both paths
+matched all 997,549,056 BGRA bytes (FNV-1a `7a5a3921fed9b97f`).
+
+| Existing path, median total per 49 rectangles | ms |
+| --- | ---: |
+| Fill gaps between GPU tiles from the software framebuffer | 46.79 |
+| Resolve protocol-specified tile copies | 9.78 |
+| Copy the completed shared desktop back to Core | 25.01 |
+
+The last copy alone measured 0.494 ms per rectangle (median) and 5.2% of
+total decode time. The three operations together accounted for 17.1%.
+Gathering only GPU tiles reduced median total time from 475.69 to 447.42 ms,
+but per-rectangle P90 rose from 10.60 to 12.27 ms. The prototype does not
+produce the complete shared surface required for Android direct presentation.
+The production ownership and synchronization policy remains as measured above.
+
 ## Apple RFB video and quality validation
 
 The 2026-11-30 comparison used an iPhone 13 mini running instrumented
