@@ -35,6 +35,7 @@ use crate::quality::AdaptiveQuality;
 
 const EVENT_CHANNEL_CAPACITY: usize = 32;
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
+const APPLE_DCT_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const APPLE_UPDATE_REARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 // Apple may consume an incremental request without returning a frame when
 // the only dirty area lies outside the viewport.
@@ -1762,6 +1763,34 @@ struct ReaderState {
     clipboard: Arc<Mutex<ClipboardState>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DctStartup {
+    FirstFrame,
+    FallbackFrame,
+    Retry,
+    Done,
+}
+
+#[derive(Default)]
+struct DctPayloadProgress {
+    retry_deadline: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl DctPayloadProgress {
+    fn received_bytes(&self) {
+        *self.retry_deadline.lock().expect("DCT progress lock") =
+            Some(tokio::time::Instant::now() + APPLE_DCT_STARTUP_TIMEOUT);
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        *self.retry_deadline.lock().expect("DCT progress lock")
+    }
+
+    fn reset(&self) {
+        *self.retry_deadline.lock().expect("DCT progress lock") = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reader_task<R>(
     mut read: R,
@@ -1799,9 +1828,14 @@ async fn reader_task<R>(
         return;
     }
 
-    let initial_frame_deadline = tokio::time::sleep(std::time::Duration::from_secs(3));
-    tokio::pin!(initial_frame_deadline);
-    let mut initial_dct_pending = adaptive_dct;
+    let dct_startup_deadline = tokio::time::sleep(APPLE_DCT_STARTUP_TIMEOUT);
+    tokio::pin!(dct_startup_deadline);
+    let mut dct_startup = if adaptive_dct {
+        DctStartup::FirstFrame
+    } else {
+        DctStartup::Done
+    };
+    let dct_payload_progress = DctPayloadProgress::default();
     let mut state = ReaderState {
         dct_selection,
         apple_cursors: AppleCursorCache::default(),
@@ -1848,15 +1882,22 @@ async fn reader_task<R>(
         let previous_sequence = sequence;
         let previous_bytes = bytes_read.load(Ordering::Relaxed);
         let message = {
-            let mut waiting_for_dct = initial_dct_pending && sequence == 0;
+            let dct_progress = matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry)
+                .then_some(&dct_payload_progress);
             let has_frame = sequence > 0;
             let bytes_at_boundary = state
                 .buffer
                 .is_empty()
                 .then(|| bytes_read.load(Ordering::Relaxed));
             let progress_area = pull_recovery.as_ref().map(|recovery| recovery.area);
-            let receive =
-                read_message(&mut read, &mut state, &events, &mut sequence, progress_area);
+            let receive = read_message(
+                &mut read,
+                &mut state,
+                &events,
+                &mut sequence,
+                progress_area,
+                dct_progress,
+            );
             tokio::pin!(receive);
             // Keep polling the same read after a timer fires. It may have
             // already consumed part of an update.
@@ -1968,13 +2009,25 @@ async fn reader_task<R>(
                             break 'read;
                         }
                     }
-                    _ = &mut initial_frame_deadline, if waiting_for_dct => {
-                        waiting_for_dct = false;
-                        initial_dct_pending = false;
+                    _ = &mut dct_startup_deadline,
+                        if matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry) =>
+                    {
+                        if let Some(deadline) = dct_payload_progress.deadline()
+                            && deadline > tokio::time::Instant::now()
+                        {
+                            // Defer fallback while the first DCT base is arriving,
+                            // but keep a deadline for a payload that stops mid-rectangle.
+                            dct_startup_deadline.as_mut().reset(deadline);
+                            continue;
+                        }
                         let mut requests = frame_requests.lock().await;
+                        let first_attempt = dct_startup == DctStartup::FirstFrame;
+                        dct_startup = DctStartup::Done;
                         if requests.offer_dct {
-                            requests.adaptive_dct_available = false;
-                            // Some Macs accept Adaptive DCT but fail to encode initial pixels.
+                            if first_attempt {
+                                requests.adaptive_dct_available = false;
+                                dct_startup = DctStartup::FallbackFrame;
+                            }
                             requests.offer_dct = false;
                             let size = {
                                 let framebuffer = framebuffer.lock().expect("framebuffer lock");
@@ -2070,7 +2123,15 @@ async fn reader_task<R>(
                 }
             }
             Ok(message) => {
-                if let ServerMessage::Framebuffer { pull_progress } = message
+                let first_frame = previous_sequence == 0 && sequence > 0;
+                if !state.dct_active
+                    || (dct_startup == DctStartup::FirstFrame && first_frame)
+                    || (dct_startup == DctStartup::Retry
+                        && matches!(message, ServerMessage::Framebuffer { dct_base: true, .. }))
+                {
+                    dct_startup = DctStartup::Done;
+                }
+                if let ServerMessage::Framebuffer { pull_progress, .. } = message
                     && sequence != previous_sequence
                 {
                     if pull_progress && let Some(recovery) = &mut pull_recovery {
@@ -2159,10 +2220,24 @@ async fn reader_task<R>(
                     let update_bytes = total_bytes.saturating_sub(last_bytes);
                     last_bytes = total_bytes;
                     let mut changed = false;
-                    // A slow first image leaves the decoder intact. Once pixels arrive,
-                    // allow an explicit High selection without retrying on every update.
-                    if previous_sequence == 0 && sequence > 0 && state.dct_active {
+                    // A timeout did not invalidate the decoder. Once the fallback
+                    // produces pixels, make one automatic retry at high quality.
+                    let mut retry_dct = false;
+                    if first_frame && state.dct_active {
                         requests.adaptive_dct_available = true;
+                        if dct_startup == DctStartup::FallbackFrame {
+                            dct_startup = DctStartup::Done;
+                            if requests.level == 9 && !requests.offer_dct {
+                                requests.offer_dct = true;
+                                retry_dct = true;
+                                changed = true;
+                                dct_startup = DctStartup::Retry;
+                                dct_payload_progress.reset();
+                                dct_startup_deadline
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + APPLE_DCT_STARTUP_TIMEOUT);
+                            }
+                        }
                     }
                     if std::mem::take(&mut state.dct_failed) {
                         requests.adaptive_dct_available = false;
@@ -2191,8 +2266,10 @@ async fn reader_task<R>(
                     let pull_refresh =
                         pull && ((!pull_bootstrapped && sequence > 0) || size != last_request_size);
                     pull_bootstrapped |= pull && sequence > 0;
-                    let full_refresh =
-                        std::mem::take(&mut state.full_refresh) || arm_auto || pull_refresh;
+                    let full_refresh = std::mem::take(&mut state.full_refresh)
+                        || arm_auto
+                        || pull_refresh
+                        || retry_dct;
                     let start_continuous = sequence > 0
                         && requests.continuous == ContinuousState::Pull
                         && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
@@ -2303,7 +2380,7 @@ impl ReaderState {
 
 #[derive(PartialEq, Eq)]
 enum ServerMessage {
-    Framebuffer { pull_progress: bool },
+    Framebuffer { pull_progress: bool, dct_base: bool },
     CursorOrRefinementOnly,
     EndOfContinuousUpdates,
     Other,
@@ -2315,6 +2392,7 @@ async fn read_message<R>(
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
     progress_area: Option<Rect>,
+    dct_progress: Option<&DctPayloadProgress>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2324,7 +2402,17 @@ where
     state.buffer.advance(1);
 
     match message_type {
-        0 => return handle_framebuffer_update(read, state, events, sequence, progress_area).await,
+        0 => {
+            return handle_framebuffer_update(
+                read,
+                state,
+                events,
+                sequence,
+                progress_area,
+                dct_progress,
+            )
+            .await;
+        }
         1 => skip_colour_map(read, state).await?,
         2 => {
             events
@@ -2625,6 +2713,7 @@ async fn handle_framebuffer_update<R>(
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
     progress_area: Option<Rect>,
+    dct_progress: Option<&DctPayloadProgress>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2640,6 +2729,7 @@ where
     let collect_encodings = state.diagnostics.enabled.load(Ordering::Relaxed);
     let mut pixel_encodings = 0;
     let mut received_dct_tables = false;
+    let mut dct_base = false;
     let mut pull_progress = false;
     let mut cursor_or_refinement_only = rect_count != 0;
 
@@ -2844,7 +2934,24 @@ where
                 return Err(SessionError::Protocol("adaptive DCT payload too large"));
             }
             state.buffer.advance(4);
-            fill_buffer(read, &mut state.buffer, length).await?;
+            let base_progress = if state.dct_active
+                && length != 0
+                && let Some(progress) = dct_progress
+            {
+                fill_buffer(read, &mut state.buffer, 1).await?;
+                (state.buffer[0] == 0).then_some(progress)
+            } else {
+                None
+            };
+            if let Some(progress) = base_progress {
+                progress.received_bytes();
+                while state.buffer.len() < length {
+                    read_more(read, &mut state.buffer).await?;
+                    progress.received_bytes();
+                }
+            } else {
+                fill_buffer(read, &mut state.buffer, length).await?;
+            }
             let payload = state.buffer.split_to(length);
             let kind = payload.first().copied();
             let refinement = kind == Some(1);
@@ -2912,6 +3019,7 @@ where
                         state.dct_needs_seed = false;
                     }
                     if let Some(damage) = damage {
+                        dct_base |= kind == Some(0);
                         let stride = usize::from(frame_width) * 4;
                         let row_bytes = usize::from(damage.width) * 4;
                         let source = decoder.framebuffer();
@@ -3068,7 +3176,10 @@ where
     Ok(if cursor_or_refinement_only {
         ServerMessage::CursorOrRefinementOnly
     } else {
-        ServerMessage::Framebuffer { pull_progress }
+        ServerMessage::Framebuffer {
+            pull_progress,
+            dct_base,
+        }
     })
 }
 

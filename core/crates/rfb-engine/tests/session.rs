@@ -1576,44 +1576,182 @@ async fn missing_adaptive_dct_cache_entry_falls_back_to_standard_encodings() {
 }
 
 #[tokio::test]
-async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
-    let (client, mut server) = duplex(64 * 1024);
-    let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
+async fn missing_first_adaptive_dct_frame_retries_after_standard_frame() {
+    timeout(Duration::from_secs(8), async {
+        let (client, mut server) = duplex(4096);
+        let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            assert!(read_setup(&mut server).await.contains(&1011));
 
-    let (streaming, pixels_ready) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        perform_apple_handshake(&mut server).await;
-        assert!(read_setup(&mut server).await.contains(&1011));
+            let frame = raw_update();
+            // A partial header alone must not defer fallback.
+            server.write_all(&frame[..2]).await.unwrap();
+            let fallback = read_encodings(&mut server).await;
+            assert!(!fallback.contains(&1011));
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
 
-        let frame = raw_update();
-        server.write_all(&frame[..2]).await.unwrap();
-        let fallback = timeout(Duration::from_secs(6), read_encodings(&mut server))
-            .await
-            .expect("the client should replace the stalled DCT encoding");
-        assert!(!fallback.contains(&1011));
-        let mut request = [0u8; 10];
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
+            fallback_sent.send(()).unwrap();
+            // A manual High selection does not withdraw the fallback before it
+            // has produced pixels.
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+            server.write_all(&frame[2..]).await.unwrap();
+            let retry = read_encodings(&mut server).await;
+            assert_eq!(retry.first(), Some(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
 
-        fallback_sent.send(()).unwrap();
-        let encodings = read_encodings(&mut server).await;
-        assert!(!encodings.contains(&1011));
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
-        server.write_all(&frame[2..]).await.unwrap();
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(request[0..2], [3, 1]);
-        streaming.send(()).unwrap();
-        let retry = read_encodings(&mut server).await;
-        assert_eq!(retry.first(), Some(&1011));
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(request[0..2], [3, 0]);
+            let mut subscription = [0; 16];
+            server.read_exact(&mut subscription).await.unwrap();
+            assert_eq!(
+                subscription,
+                [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
 
-        let mut base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
-        base[8..12].copy_from_slice(&[0, 2, 0, 2]);
-        server.write_all(&base).await.unwrap();
-    });
+            server.write_all(&small_adaptive_dct_base()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
+        config.local_cursor = true;
+        let session = Session::connect_stream(client, config).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+        fallback_ready.await.unwrap();
+        session.set_quality(9).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 2, .. })
+        ));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
 
+#[tokio::test]
+async fn slow_adaptive_dct_base_payload_keeps_its_encoding() {
+    timeout(Duration::from_secs(8), async {
+        let (client, mut server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            assert!(read_setup(&mut server).await.contains(&1011));
+
+            let frame = small_adaptive_dct_base();
+            // The first payload byte identifies a base rectangle, but the
+            // remaining bytes are still in transit at the startup deadline.
+            server.write_all(&frame[..22]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            server.write_all(&frame[22..25]).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(1500), server.read_u8())
+                    .await
+                    .is_err()
+            );
+            server.write_all(&frame[25..]).await.unwrap();
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let session = connect_adaptive_dct_test(client).await;
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ignored_adaptive_dct_retry_returns_to_standard_encodings_once() {
+    timeout(Duration::from_secs(10), async {
+        let (client, mut server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            read_setup(&mut server).await;
+
+            let mut request = [0; 10];
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            server.write_all(&raw_update()).await.unwrap();
+            assert_eq!(read_encodings(&mut server).await.first(), Some(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+
+            // Standard pixels may already be in flight and don't prove DCT works.
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let session = connect_adaptive_dct_test(client).await;
+        for expected in 1..=3 {
+            assert!(matches!(session.next_event().await, Some(Event::Frame { sequence, .. }) if sequence == expected));
+        }
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn lower_quality_during_adaptive_dct_fallback_stays_selected() {
+    timeout(Duration::from_secs(8), async {
+        let (client, mut server) = duplex(4096);
+        let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            read_setup(&mut server).await;
+
+            let mut request = [0; 10];
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            fallback_sent.send(()).unwrap();
+            let preset = read_encodings(&mut server).await;
+            assert!(!preset.contains(&1011));
+            assert!(preset.contains(&-28));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let session = connect_adaptive_dct_test(client).await;
+        fallback_ready.await.unwrap();
+        session.set_quality(4).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn connect_adaptive_dct_test(client: DuplexStream) -> Session {
     let mut config = SessionConfig::new("mock", 5900);
     config.apple_session = true;
     config.adaptive_dct = true;
@@ -1622,21 +1760,13 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
         session.next_event().await,
         Some(Event::Connected { .. })
     ));
-    fallback_ready.await.unwrap();
-    session.set_quality(9).await.unwrap();
-    let frame = timeout(Duration::from_secs(7), session.next_event())
-        .await
-        .unwrap();
-    assert!(matches!(frame, Some(Event::Frame { sequence: 1, .. })));
-    pixels_ready.await.unwrap();
-    session.set_quality(9).await.unwrap();
-    assert!(matches!(
-        timeout(Duration::from_secs(2), session.next_event())
-            .await
-            .unwrap(),
-        Some(Event::Frame { sequence: 2, .. })
-    ));
-    task.await.unwrap();
+    session
+}
+
+fn small_adaptive_dct_base() -> Vec<u8> {
+    let mut base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
+    base[8..12].copy_from_slice(&[0, 2, 0, 2]);
+    base
 }
 
 #[tokio::test]
