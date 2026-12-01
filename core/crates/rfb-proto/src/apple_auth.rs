@@ -173,6 +173,9 @@ pub fn encrypt_apple_input_message(
 /// `-[VncClient sendAppleMouseEvent:y:buttons:timeDeltaUS:]`:
 /// `[0..6)=0, u32 BE time delta at 6, 0xFF at 10, buttons at 11,
 /// u16 BE x at 12, u16 BE y at 14`.
+///
+/// `buttons` uses standard RFB numbering. In the Apple message, bit 1
+/// represents the secondary (right) button and bit 2 the middle button.
 pub fn encrypt_apple_pointer_event(
     key: &[u8; AES_KEY_LEN],
     x: u16,
@@ -183,7 +186,11 @@ pub fn encrypt_apple_pointer_event(
     let mut header = [0u8; AES_KEY_LEN];
     header[6..10].copy_from_slice(&time_delta_us.to_be_bytes());
     header[10] = 0xFF;
-    header[11] = buttons;
+    const RFB_MIDDLE: u8 = 1 << 1;
+    const RFB_RIGHT: u8 = 1 << 2;
+    header[11] = (buttons & !(RFB_MIDDLE | RFB_RIGHT))
+        | (buttons & RFB_MIDDLE) << 1
+        | (buttons & RFB_RIGHT) >> 1;
     header[12..14].copy_from_slice(&x.to_be_bytes());
     header[14..16].copy_from_slice(&y.to_be_bytes());
     encrypt_apple_input_message(key, &header, 1)
@@ -708,9 +715,22 @@ mod tests {
         let header: [u8; 16] = block.into();
         assert_eq!(&header[6..10], &0x0a0b0c0du32.to_be_bytes());
         assert_eq!(header[10], 0xff);
-        assert_eq!(header[11], 0x05);
+        assert_eq!(header[11], 0x03);
         assert_eq!(&header[12..14], &0x1234u16.to_be_bytes());
         assert_eq!(&header[14..16], &0x5678u16.to_be_bytes());
+    }
+
+    #[test]
+    fn apple_pointer_remaps_middle_and_right_buttons_only() {
+        use aes::cipher::BlockDecrypt;
+        let key = [0x11u8; AES_KEY_LEN];
+        let cipher = Aes128::new_from_slice(&key).unwrap();
+        for (rfb, apple) in [(0x00, 0x00), (0x02, 0x04), (0x04, 0x02), (0x7b, 0x7d)] {
+            let message = encrypt_apple_pointer_event(&key, 0, 0, rfb, 0);
+            let mut header = Block::<Aes128>::clone_from_slice(&message[2..]);
+            cipher.decrypt_block(&mut header);
+            assert_eq!(header[11], apple, "RFB mask {rfb:#04x}");
+        }
     }
 
     #[test]
