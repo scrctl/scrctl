@@ -429,8 +429,8 @@ impl AdaptiveDctDecoder {
                 "adaptive DCT type 0 message too short",
             ));
         }
-        let threshold1 = message[1];
-        let threshold2 = message[2];
+        let threshold1 = AcSteps::new(message[1]);
+        let threshold2 = AcSteps::new(message[2]);
         let data_offset = (usize::from(message[3]) << 16)
             | (usize::from(message[4]) << 8)
             | usize::from(message[5]);
@@ -578,8 +578,8 @@ impl AdaptiveDctDecoder {
                             previous_threshold = Some(decode_new_coefficients(
                                 &mut coefficients,
                                 &mut planes,
-                                threshold1,
-                                threshold2,
+                                &threshold1,
+                                &threshold2,
                             )?);
                         }
                         let base = previous_threshold.map(|threshold| TileBase {
@@ -1261,7 +1261,7 @@ struct AcGroup {
     first: i8,
     second: i8,
 }
-const GROUP_BITS: u8 = 11;
+const GROUP_BITS: u8 = 12;
 
 const fn ac_groups(prefixes: &[AcPrefix; 256]) -> [AcGroup; 1 << GROUP_BITS] {
     let mut groups = [AcGroup {
@@ -1288,6 +1288,12 @@ const fn ac_groups(prefixes: &[AcPrefix; 256]) -> [AcGroup; 1 << GROUP_BITS] {
                 entry.second = second.coefficient;
             }
         }
+        // An end marker uses the same four bits in both AC grammars.
+        // After two ordinary coefficients, consume a trailing end marker too.
+        if entry.advance == 2 && entry.bits + 4 <= GROUP_BITS && (left << entry.bits) >> 28 == 2 {
+            entry.bits += 4;
+            entry.advance = 64;
+        }
         groups[i] = entry;
         i += 1;
     }
@@ -1304,17 +1310,29 @@ fn ac_step(position: usize, maximum: u8) -> i16 {
     }
 }
 
+struct AcSteps {
+    maximum: u8,
+    steps: [i16; 64],
+}
+impl AcSteps {
+    fn new(maximum: u8) -> Self {
+        Self {
+            maximum,
+            steps: std::array::from_fn(|k| ac_step(k, maximum)),
+        }
+    }
+}
 /// Decodes a new tile's coefficients (`_decode_new_idct_coefficients`).
 fn decode_new_coefficients(
     reader: &mut BitReader<'_>,
     planes: &mut Planes,
-    threshold1: u8,
-    threshold2: u8,
+    threshold1: &AcSteps,
+    threshold2: &AcSteps,
 ) -> Result<u8, DecodeError> {
     // The three DC values predict the next tile. Type 0 only writes luma AC.
     planes[1..64].fill(0);
     let copy_chroma = reader.read(1)? == 1;
-    let maximum = if reader.read(1)? == 1 {
+    let scale = if reader.read(1)? == 1 {
         threshold2
     } else {
         threshold1
@@ -1328,9 +1346,10 @@ fn decode_new_coefficients(
 
     let mut k = 1usize;
     while k < 64 {
-        let step = ac_step(k, maximum);
-        // Positions 5 and 63 have no following position in the same grammar.
-        if k < 63 && k != 5 && reader.ensure(GROUP_BITS).is_ok() {
+        let step = scale.steps[k];
+        // Keep the second coefficient in the same grammar and leave room for
+        // a trailing end marker within this block.
+        if k < 62 && k != 5 && reader.ensure(GROUP_BITS).is_ok() {
             let index = (reader.window >> (64 - GROUP_BITS)) as usize;
             let group = if k <= 5 {
                 EARLY_GROUPS[index]
@@ -1343,7 +1362,7 @@ fn decode_new_coefficients(
                 planes[ZIGZAG[k]] = i16::from((i16::from(group.first) * step) as i8);
                 // A single-symbol entry stores zero in the next, still clear slot.
                 // A paired entry may cross the quantisation threshold.
-                let next_step = ac_step(k + 1, maximum);
+                let next_step = scale.steps[k + 1];
                 planes[ZIGZAG[k + 1]] = i16::from((i16::from(group.second) * next_step) as i8);
                 k += usize::from(group.advance);
                 continue;
@@ -1407,7 +1426,7 @@ fn decode_new_coefficients(
             k += 1;
         }
     }
-    Ok(maximum)
+    Ok(scale.maximum)
 }
 
 /// The zero / end-of-block / run sub-code (`_decode_small_or_0_idct_coefficients`).
@@ -1912,6 +1931,37 @@ mod tests {
     }
 
     #[test]
+    fn grouped_end_marker_respects_the_end_of_the_luma_block() {
+        for last in 1..=63 {
+            let mut bits = Bits::new();
+            bits.push(0b1000, 4); // Reuse chroma, first threshold, zero DC.
+            for _ in 1..=last {
+                bits.push(0b010, 3); // +1 in either AC grammar.
+            }
+            if last < 63 {
+                bits.push(0b0010, 4);
+            }
+            // The next tile may begin with the same four bits as an end marker.
+            bits.push(0b0010_1010_0110_1001, 16);
+            let bytes = bits.bytes();
+            let mut reader = BitReader::new(&bytes);
+            let mut planes = [0; 192];
+            decode_new_coefficients(
+                &mut reader,
+                &mut planes,
+                &AcSteps::new(15),
+                &AcSteps::new(25),
+            )
+            .unwrap();
+            for k in 1..64 {
+                let expected = if k <= last { ac_step(k, 15) } else { 0 };
+                assert_eq!(planes[ZIGZAG[k]], expected);
+            }
+            assert_eq!(reader.read(16), Ok(0x2a69));
+        }
+    }
+
+    #[test]
     fn grouped_ac_preserves_thresholds_grammar_boundaries_and_following_bits() {
         for maximum in [0, 2, 5, 6, 14, 15, 16, 62, 63, 64, 255] {
             for end in 1..=64 {
@@ -1935,7 +1985,12 @@ mod tests {
                 let mut reader = BitReader::new(&bytes);
                 let mut planes = [0; 192];
                 assert_eq!(
-                    decode_new_coefficients(&mut reader, &mut planes, maximum, 0),
+                    decode_new_coefficients(
+                        &mut reader,
+                        &mut planes,
+                        &AcSteps::new(maximum),
+                        &AcSteps::new(0)
+                    ),
                     Ok(maximum)
                 );
                 assert_eq!(planes, expected);
