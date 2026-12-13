@@ -29,7 +29,7 @@ use crate::apple_displays;
 use crate::apple_download::{DownloadEvent as AppleDownloadEvent, DownloadTransfer};
 use crate::apple_file_transfer::{self, MAX_TRANSFER_PAYLOAD, RemoteFile};
 use crate::apple_input;
-use crate::frame_policy::AutomaticFrames;
+use crate::frame_policy::{AppleBacklog, AutomaticFrames, BACKLOG_INTERVAL};
 use crate::handshake::{self, ClientConfig, HandshakeError};
 use crate::quality::AdaptiveQuality;
 
@@ -456,6 +456,7 @@ struct FrameRequests {
     adaptive_dct_available: bool,
     offer_dct: bool,
     apple_auto_update: bool,
+    apple_draining: bool,
     offer_continuous: bool,
     continuous: ContinuousState,
 }
@@ -497,8 +498,10 @@ impl FrameRequests {
 
     fn apple_auto_request(&self, area: Rect) -> [u8; 16] {
         match self.apple_frame_updates {
-            AppleFrameUpdateMode::ServerDriven => apple_auto_update_request(area, 0),
-            AppleFrameUpdateMode::OnDemand => {
+            AppleFrameUpdateMode::ServerDriven if !self.apple_draining => {
+                apple_auto_update_request(area, 0)
+            }
+            _ => {
                 // An empty area keeps cursor messages enabled without subscribing
                 // to the viewport. Some Macs pad it to a small pixel tile, so
                 // put a lower bound on the interval between unsolicited tiles.
@@ -649,7 +652,7 @@ pub struct FrameDiagnostics {
     pub received_bytes: u64,
     pub coalesced_updates: u64,
     pub live_pause_count: u64,
-    /// Current pause state for a negotiated, active standard live subscription.
+    /// Current pause state for an active live subscription.
     pub live_paused: Option<bool>,
     /// Encodings that wrote pixels in the most recent second.
     pub recent_pixel_encodings: Vec<String>,
@@ -669,10 +672,7 @@ struct DiagnosticCounters {
 }
 
 impl DiagnosticCounters {
-    fn snapshot(&self) -> Option<FrameDiagnostics> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return None;
-        }
+    fn pending_tcp_bytes(&self) -> Option<u64> {
         #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
         let pending_tcp_bytes = self
             .socket
@@ -681,10 +681,17 @@ impl DiagnosticCounters {
             .and_then(|socket| rustix::io::ioctl_fionread(socket.as_ref()?).ok());
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
         let pending_tcp_bytes = None;
+        pending_tcp_bytes
+    }
+
+    fn snapshot(&self) -> Option<FrameDiagnostics> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
         Some(FrameDiagnostics {
             received_updates: self.received.load(Ordering::Relaxed),
             published_updates: self.published.load(Ordering::Relaxed),
-            pending_tcp_bytes,
+            pending_tcp_bytes: self.pending_tcp_bytes(),
             received_bytes: self.received_bytes.load(Ordering::Relaxed),
             coalesced_updates: self.coalesced_updates.load(Ordering::Relaxed),
             live_pause_count: self.live_pause_count.load(Ordering::Relaxed),
@@ -926,7 +933,7 @@ impl Session {
             #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
             {
                 use std::os::fd::AsFd as _;
-                // The duplicate permits a once-per-snapshot FIONREAD without
+                // The duplicate permits a nonblocking FIONREAD without
                 // interrupting an in-progress read or the decoder.
                 *diagnostics.socket.lock().expect("new diagnostic socket") =
                     stream.as_fd().try_clone_to_owned().ok();
@@ -991,6 +998,7 @@ impl Session {
             adaptive_dct_available: config.adaptive_dct && apple_session,
             offer_dct: config.adaptive_dct && apple_session,
             apple_auto_update: false,
+            apple_draining: false,
             offer_continuous: config.continuous_updates && !apple_session,
             continuous: ContinuousState::Unconfirmed,
         }));
@@ -1177,6 +1185,11 @@ impl Session {
                 .try_lock()
                 .ok()
                 .and_then(|requests| match requests.continuous {
+                    _ if requests.apple_auto_update
+                        && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven =>
+                    {
+                        Some(requests.apple_draining)
+                    }
                     ContinuousState::Draining => Some(true),
                     ContinuousState::Live => Some(false),
                     _ => None,
@@ -1547,12 +1560,9 @@ impl Session {
     }
 
     pub async fn request_refresh(&self) -> Result<(), SessionError> {
-        let _requests = self.frame_requests.lock().await;
-        let Some((width, height)) = self.size() else {
-            return Err(SessionError::Closed);
-        };
-        self.send(framebuffer_update_request(false, 0, 0, width, height).to_vec())
-            .await
+        let requests = self.frame_requests.lock().await;
+        let size = self.size().ok_or(SessionError::Closed)?;
+        self.send(requests.request(false, size).to_vec()).await
     }
 
     /// Allocates the next Apple file transfer handle.
@@ -1838,6 +1848,7 @@ async fn reader_task<R>(
         DctStartup::Done
     };
     let dct_payload_progress = DctPayloadProgress::default();
+    let transport = diagnostics.clone();
     let mut state = ReaderState {
         dct_selection,
         apple_cursors: AppleCursorCache::default(),
@@ -1863,10 +1874,14 @@ async fn reader_task<R>(
     let mut last_request: Option<std::time::Instant> = None;
     let mut last_request_size = (width, height);
     let mut pull_bootstrapped = false;
+    let mut deferred_pull = false;
     let mut pull_recovery: Option<ApplePullRecovery> = None;
     let mut last_bytes = bytes_read.load(Ordering::Relaxed);
     let mut automatic = AutomaticFrames::new(automatic_frame_updates, tokio::time::Instant::now());
     let mut automatic_target = None;
+    let mut apple_backlog = AppleBacklog::default();
+    let mut backlog_tick = tokio::time::interval(BACKLOG_INTERVAL);
+    backlog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut continuous_pressure = None;
     let mut continuous_stop_deadline = None;
     let mut continuous_can_drain = true;
@@ -1892,7 +1907,7 @@ async fn reader_task<R>(
             let dct_progress = matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry)
                 .then_some(&dct_payload_progress);
             // Keep tracking across the read in which Auto switches to live.
-            let watch_transfer = apple_session && automatic.is_enabled();
+            let watch_transfer = apple_session && (automatic.is_enabled() || !pull);
             if watch_transfer {
                 pixel_update_in_flight.store(false, Ordering::Relaxed);
             }
@@ -1901,6 +1916,7 @@ async fn reader_task<R>(
                 .buffer
                 .is_empty()
                 .then(|| bytes_read.load(Ordering::Relaxed));
+            let buffered_at_boundary = state.buffer.len() as u64;
             let progress_area = pull_recovery.as_ref().map(|recovery| recovery.area);
             let receive = read_message(
                 &mut read,
@@ -1966,6 +1982,8 @@ async fn reader_task<R>(
                         }
                         let changed = change.mode != requests.apple_frame_updates;
                         if changed {
+                            apple_backlog = AppleBacklog::default();
+                            requests.apple_draining = false;
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
                             automatic.clear_transfer_pressure();
@@ -1974,6 +1992,7 @@ async fn reader_task<R>(
                                 tokio::time::Instant::now() + APPLE_AUTO_TRANSFER_CHECK,
                             );
                             pull_bootstrapped = pull && has_frame;
+                            deferred_pull = false;
                             pull_recovery = None;
                             if auto_update_armed {
                                 let size = {
@@ -1981,8 +2000,11 @@ async fn reader_task<R>(
                                     (framebuffer.width(), framebuffer.height())
                                 };
                                 let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
-                                let drain_current_update = change.applied.is_none()
-                                    && pull && watch_transfer && pixel_update_in_flight.load(Ordering::Relaxed);
+                                let drain_current_update = pull && (buffered_at_boundary > 0
+                                    || transport.pending_tcp_bytes().unwrap_or_default() > 0
+                                    || (watch_transfer
+                                        && pixel_update_in_flight.load(Ordering::Relaxed)));
+                                deferred_pull = drain_current_update;
                                 if !drain_current_update {
                                     packet.extend_from_slice(&requests.request(false, size));
                                     last_request = Some(std::time::Instant::now());
@@ -2031,6 +2053,41 @@ async fn reader_task<R>(
                         }
                         drop(requests);
                         if !live && events.send(Event::ContinuousUpdates { live: false }).await.is_err() {
+                            break 'read;
+                        }
+                    }
+                    _ = backlog_tick.tick(), if apple_session && auto_update_armed && !pull => {
+                        // A partial message already being read is not a backlog.
+                        // The decoder may have consumed its input buffer since the
+                        // last boundary. Never keep counting that stale snapshot.
+                        let queued = transport.pending_tcp_bytes().unwrap_or_default();
+                        let waiting = EVENT_CHANNEL_CAPACITY - events.capacity();
+                        let mut requests = frame_requests.lock().await;
+                        if !apple_backlog.sample(queued, waiting, requests.apple_draining) {
+                            continue;
+                        }
+                        if automatic.is_enabled() {
+                            if automatic_target.is_none() {
+                                automatic_target = automatic.demote_for_backlog(tokio::time::Instant::now());
+                            }
+                            continue;
+                        }
+                        // Keep the user's live preference and the cursor subscription.
+                        // Apple sends no stop acknowledgement. Resume only at low water.
+                        requests.apple_draining = !requests.apple_draining;
+                        let size = {
+                            let fb = framebuffer.lock().expect("framebuffer lock");
+                            (fb.width(), fb.height())
+                        };
+                        let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
+                        if requests.apple_draining {
+                            if transport.enabled.load(Ordering::Relaxed) {
+                                transport.live_pause_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            packet.extend_from_slice(&requests.request(true, size));
+                        }
+                        if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                             break 'read;
                         }
                     }
@@ -2095,13 +2152,15 @@ async fn reader_task<R>(
                     _ = &mut pull_retry_deadline, if pull_bootstrapped => {
                         // Only renew a request while idle at the message boundary.
                         // Receiving a partial update must not build a queue of pulls.
-                        if bytes_at_boundary == Some(bytes_read.load(Ordering::Relaxed)) {
+                        if bytes_at_boundary == Some(bytes_read.load(Ordering::Relaxed))
+                            && transport.pending_tcp_bytes().unwrap_or_default() == 0 {
                             let requests = frame_requests.lock().await;
                             let size = {
                                 let framebuffer = framebuffer.lock().expect("framebuffer lock");
                                 (framebuffer.width(), framebuffer.height())
                             };
                             let now = tokio::time::Instant::now();
+                            deferred_pull = false;
                             let recovery =
                                 ApplePullRecovery::track(&mut pull_recovery, requests.area(size), now);
                             let packet = requests.request(recovery.incremental_retry(now, &framebuffer), size).to_vec();
@@ -2171,20 +2230,31 @@ async fn reader_task<R>(
                 {
                     dct_startup = DctStartup::Done;
                 }
-                if let ServerMessage::Framebuffer { pull_progress, .. } = message
-                    && sequence != previous_sequence
-                {
-                    if pull_progress && let Some(recovery) = &mut pull_recovery {
+                let unread = if pull {
+                    transport.pending_tcp_bytes().unwrap_or_default()
+                } else {
+                    0
+                };
+                let queued = pull && (!state.buffer.is_empty() || unread > 0);
+                if sequence != previous_sequence {
+                    if let ServerMessage::Framebuffer {
+                        pull_progress: true,
+                        ..
+                    } = message
+                        && let Some(recovery) = &mut pull_recovery
+                    {
                         recovery.observe_pixels(tokio::time::Instant::now(), &framebuffer);
                     }
                     let bytes = bytes_read
                         .load(Ordering::Relaxed)
                         .saturating_sub(previous_bytes);
                     let ahead = ready_bytes.load(Ordering::Relaxed).saturating_sub(bytes);
-                    let pressured = state.buffer.len() >= READ_CHUNK
+                    let pressured = unread >= READ_CHUNK as u64
+                        || state.buffer.len() >= READ_CHUNK
                         || ahead >= (READ_CHUNK * 2) as u64
                         || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
                     let auto_sample = automatic.is_enabled()
+                        && (message != ServerMessage::CursorOrRefinementOnly || !pull)
                         && automatic_target.is_none()
                         && (!apple_session || !pull || dct_startup == DctStartup::Done)
                         && bytes >= 1_024;
@@ -2240,12 +2310,18 @@ async fn reader_task<R>(
                         }
                     }
                 }
-                if message != ServerMessage::Other
-                    && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly)
+                // A bell, cursor or refinement can be the last buffered message.
+                if (deferred_pull && !queued)
+                    || (message != ServerMessage::Other
+                        && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly))
                 {
                     let standard_pull =
                         frame_requests.lock().await.continuous != ContinuousState::Live;
-                    if (!auto_update_armed || pull)
+                    // Buffered updates are already in flight. Drain them at decoder
+                    // speed and issue one pull at the tail, not one per stale frame.
+                    let defer_pull = pull && pull_bootstrapped && queued;
+                    if !defer_pull
+                        && (!auto_update_armed || pull)
                         && standard_pull
                         && !frame_interval.is_zero()
                         && let Some(last) = last_request
@@ -2325,13 +2401,14 @@ async fn reader_task<R>(
                         last_request_size = size;
                     }
                     let request_pixels = full_refresh
-                        || pull
+                        || (pull && !defer_pull)
                         || (!auto_update_armed
                             && !standard_live
                             && !matches!(
                                 requests.continuous,
                                 ContinuousState::Stopping | ContinuousState::Draining
                             ));
+                    deferred_pull = defer_pull && !request_pixels;
                     if request_pixels {
                         packet.extend_from_slice(&requests.request(!full_refresh, size));
                     }

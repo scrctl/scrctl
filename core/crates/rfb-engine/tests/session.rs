@@ -2408,3 +2408,85 @@ async fn standard_continuous_updates_negotiates_fence_and_waits_for_stop() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn apple_on_demand_drains_a_burst_before_one_more_pull() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
+        config.frame_interval_ms = 16;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..4].copy_from_slice(&[0,8,0,8]);
+        apple_handshake_with_init(&mut peer, init).await;
+        read_setup(&mut peer).await;
+        let session = task.await.unwrap().unwrap();
+        assert!(matches!(session.next_event().await, Some(Event::Connected{..})));
+        let pixels = adaptive_dct_update(&[0,15,25,0,0,7,0x50,0,0x10,0,0]);
+        peer.write_all(&pixels).await.unwrap();
+        peer.read_exact(&mut [0;26]).await.unwrap();
+        let mut burst = pixels.repeat(12);
+        burst.extend_from_slice(&adaptive_dct_update(&[1,1,1,0x41,0x84,0,0,0]));
+        peer.write_all(&burst).await.unwrap();
+        for expected in 1..=14 {
+            assert!(matches!(session.next_event().await, Some(Event::Frame{sequence,..}) if sequence == expected));
+        }
+        let mut request = [0;10];
+        timeout(Duration::from_millis(100), peer.read_exact(&mut request)).await.unwrap().unwrap();
+        assert_eq!(request,[3,1,0,0,0,0,0,8,0,8]);
+        assert!(timeout(Duration::from_millis(70), peer.read_u8()).await.is_err());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
+    timeout(Duration::from_secs(4), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::ServerDriven;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..4].copy_from_slice(&[0,16,0,8]);
+        apple_handshake_with_init(&mut peer, init).await;
+        read_setup(&mut peer).await;
+        let session = task.await.unwrap().unwrap();
+        assert!(matches!(session.next_event().await,Some(Event::Connected{..})));
+        session.set_frame_diagnostics_enabled(true);
+        let pixels=adaptive_dct_update(&[0,15,25,0,0,7,0x50,0,0x10,0,0]);
+        peer.write_all(&pixels.repeat(7)).await.unwrap();
+        let mut auto=[0;16];
+        let mut request=[0;10];
+        peer.read_exact(&mut request).await.unwrap();
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,[9,0,0,1,0,0,0,0,0,0,0,0,0,16,0,8]);
+        let cursor=[9,0,0,1,0,0x98,0x96,0x80,0,0,0,0,0,0,0,0];
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,cursor);
+        assert_eq!(session.frame_diagnostics().unwrap().live_paused,Some(true));
+        session.set_viewport(Some(Rect{x:8,y:0,width:8,height:8})).await.unwrap();
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request,[3,0,0,8,0,0,0,8,0,8]);
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,cursor);
+        for expected in 1..=7 {
+            assert!(matches!(session.next_event().await, Some(Event::Frame{sequence,..}) if sequence == expected));
+        }
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,[9,0,0,1,0,0,0,0,0,8,0,0,0,8,0,8]);
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request,[3,1,0,8,0,0,0,8,0,8]);
+        let stats=session.frame_diagnostics().unwrap();
+        assert_eq!(stats.live_paused,Some(false));
+        assert_eq!(stats.live_pause_count,1);
+        session.request_refresh().await.unwrap();
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request,[3,0,0,8,0,0,0,8,0,8]);
+    }).await.unwrap();
+}

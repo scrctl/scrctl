@@ -14,6 +14,48 @@ const RETRY_HOLD: Duration = Duration::from_secs(12);
 const TRANSFER_PRESSURE_WINDOW: Duration = Duration::from_secs(1);
 const TRANSFER_RETRY_HOLD: Duration = Duration::from_secs(30);
 
+// Sample independently of framebuffer boundaries: a busy DCT stream may
+// consist almost entirely of small refinements. Ignore short network bursts.
+pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_millis(100);
+const HIGH_WATER: u64 = 256 * 1024;
+const LOW_WATER: u64 = 64 * 1024;
+
+#[derive(Default)]
+pub(crate) struct AppleBacklog {
+    previous: u64,
+    high_samples: u8,
+    low_samples: u8,
+}
+
+impl AppleBacklog {
+    pub(crate) fn sample(&mut self, queued: u64, waiting_events: usize, paused: bool) -> bool {
+        if paused {
+            self.high_samples = 0;
+            self.low_samples = if queued <= LOW_WATER && waiting_events <= 1 {
+                self.low_samples.saturating_add(1)
+            } else {
+                0
+            };
+            return self.low_samples >= 2;
+        }
+
+        self.low_samples = 0;
+        self.high_samples = if queued >= HIGH_WATER || waiting_events >= 4 {
+            self.high_samples.saturating_add(1)
+        } else {
+            0
+        };
+        // Give a shrinking queue longer to clear on its own.
+        let required = if queued < self.previous && waiting_events < 4 {
+            6
+        } else {
+            3
+        };
+        self.previous = queued;
+        self.high_samples >= required
+    }
+}
+
 pub(crate) struct AutomaticFrames {
     enabled: bool,
     next_change: Instant,
@@ -50,6 +92,14 @@ impl AutomaticFrames {
         }
         let start = *self.transfer_pressure_since.get_or_insert(now);
         if now < self.next_change || now.duration_since(start) < TRANSFER_PRESSURE_WINDOW {
+            return None;
+        }
+        self.change(now, TRANSFER_RETRY_HOLD);
+        Some(OnDemand)
+    }
+
+    pub(crate) fn demote_for_backlog(&mut self, now: Instant) -> Option<AppleFrameUpdateMode> {
+        if !self.enabled || now < self.next_change {
             return None;
         }
         self.change(now, TRANSFER_RETRY_HOLD);
@@ -109,6 +159,45 @@ impl AutomaticFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_backlog_ignores_bursts_and_waits_for_drain() {
+        let mut queue = AppleBacklog::default();
+        assert!(!queue.sample(HIGH_WATER * 3, 0, false));
+        assert!(!queue.sample(HIGH_WATER * 2, 0, false));
+        assert!(!queue.sample(HIGH_WATER, 0, false));
+        assert!(!queue.sample(0, 0, false));
+        for i in 1..=3 {
+            assert_eq!(queue.sample(HIGH_WATER * i, 0, false), i == 3);
+        }
+        assert!(!queue.sample(LOW_WATER, 0, true));
+        assert!(!queue.sample(LOW_WATER + 1, 0, true));
+        assert!(!queue.sample(0, 3, true));
+        assert!(!queue.sample(0, 0, true));
+        assert!(queue.sample(0, 0, true));
+        assert!(!queue.sample(HIGH_WATER, 0, false));
+    }
+
+    #[test]
+    fn backlog_respects_auto_hold_and_does_not_change_manual_mode() {
+        let start = Instant::now();
+        let mut manual = AutomaticFrames::new(false, start);
+        let mut auto = AutomaticFrames::new(true, start);
+        let busy = start + INITIAL_HOLD;
+        assert_eq!(manual.demote_for_backlog(busy), None);
+        assert_eq!(auto.demote_for_backlog(start), None);
+        assert_eq!(auto.demote_for_backlog(busy), Some(OnDemand));
+        for step in 1..300 {
+            assert_eq!(
+                auto.observe(busy + Duration::from_millis(step * 100), OnDemand, false),
+                None
+            );
+        }
+        assert_eq!(
+            auto.observe(busy + TRANSFER_RETRY_HOLD, OnDemand, false),
+            Some(ServerDriven)
+        );
+    }
 
     #[test]
     fn active_clean_samples_promote_and_sustained_pressure_demotes() {
