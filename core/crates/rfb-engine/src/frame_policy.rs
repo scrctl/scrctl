@@ -48,6 +48,11 @@ impl AppleBacklog {
         // Give a shrinking queue longer to clear on its own.
         let required = if queued < self.previous && waiting_events < 4 {
             6
+        } else if self.previous >= HIGH_WATER && queued >= 2 * HIGH_WATER && queued > self.previous
+        {
+            // Already growing through half a MiB. A further 100 ms of live
+            // traffic would be added to everything still in flight.
+            2
         } else {
             3
         };
@@ -168,7 +173,7 @@ mod tests {
         assert!(!queue.sample(HIGH_WATER, 0, false));
         assert!(!queue.sample(0, 0, false));
         for i in 1..=3 {
-            assert_eq!(queue.sample(HIGH_WATER * i, 0, false), i == 3);
+            assert_eq!(queue.sample(HIGH_WATER, 0, false), i == 3);
         }
         assert!(!queue.sample(LOW_WATER, 0, true));
         assert!(!queue.sample(LOW_WATER + 1, 0, true));
@@ -176,6 +181,18 @@ mod tests {
         assert!(!queue.sample(0, 0, true));
         assert!(queue.sample(0, 0, true));
         assert!(!queue.sample(HIGH_WATER, 0, false));
+    }
+
+    #[test]
+    fn growing_large_backlog_reacts_on_second_sample_only() {
+        let mut queue = AppleBacklog::default();
+        assert!(!queue.sample(HIGH_WATER * 4, 0, false));
+        assert!(!queue.sample(0, 0, false));
+        assert!(!queue.sample(HIGH_WATER, 0, false));
+        assert!(queue.sample(HIGH_WATER * 2, 0, false));
+        assert!(!queue.sample(0, 0, true));
+        assert!(queue.sample(0, 0, true));
+        assert!(!queue.sample(HIGH_WATER * 4, 0, false));
     }
 
     #[test]

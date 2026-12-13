@@ -667,19 +667,37 @@ struct DiagnosticCounters {
     coalesced_updates: AtomicU64,
     live_pause_count: AtomicU64,
     pixel_encoding_times: Mutex<[Option<std::time::Instant>; PIXEL_ENCODINGS.len()]>,
-    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
-    socket: Mutex<Option<std::os::fd::OwnedFd>>,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "linux",
+        windows
+    ))]
+    socket: Mutex<Option<rustix::fd::OwnedFd>>,
 }
 
 impl DiagnosticCounters {
     fn pending_tcp_bytes(&self) -> Option<u64> {
-        #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        ))]
         let pending_tcp_bytes = self
             .socket
             .lock()
             .ok()
             .and_then(|socket| rustix::io::ioctl_fionread(socket.as_ref()?).ok());
-        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        )))]
         let pending_tcp_bytes = None;
         pending_tcp_bytes
     }
@@ -930,9 +948,15 @@ impl Session {
             rfb_io::connect_ssh(&ssh_config).await?
         } else {
             let stream = rfb_io::connect_tcp(&config.host, config.port).await?;
-            #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "linux",
+                windows
+            ))]
             {
-                use std::os::fd::AsFd as _;
+                use rustix::fd::AsFd as _;
                 // The duplicate permits a nonblocking FIONREAD without
                 // interrupting an in-progress read or the decoder.
                 *diagnostics.socket.lock().expect("new diagnostic socket") =
@@ -1147,7 +1171,13 @@ impl Session {
     /// A stalled TCP peer must not keep the transport alive indefinitely.
     pub async fn disconnect(&self) {
         self.reader.abort();
-        #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        ))]
         if let Ok(mut socket) = self.diagnostics.socket.lock() {
             socket.take();
         }
@@ -3632,6 +3662,27 @@ fn copy_region_scaled_from(framebuffer: &Framebuffer, rect: Rect, scale: u16) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn backlog_observes_unread_bytes_without_consuming_them() {
+        use rustix::fd::AsFd as _;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        let counters = DiagnosticCounters::default();
+        *counters.socket.lock().unwrap() = Some(receiver.as_fd().try_clone_to_owned().unwrap());
+        sender.write_all(&[42]).unwrap();
+        let mut byte = [0];
+        assert_eq!(receiver.peek(&mut byte).unwrap(), 1);
+        assert_eq!(counters.pending_tcp_bytes(), Some(1));
+        receiver.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [42]);
+        assert_eq!(counters.pending_tcp_bytes(), Some(0));
+    }
 
     #[test]
     fn apple_pull_refreshes_once_until_viewport_pixels_change() {
