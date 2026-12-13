@@ -463,6 +463,7 @@ impl AdaptiveDctDecoder {
 
         let mut planes: Planes = [0; 3 * 64];
         let mut previous_threshold = None;
+        let mut last_dct_pixels = [0; TILE_BYTES];
         let mut last_single = [0xFFu8; 4];
         let mut last_a = [0u8; 4];
         let mut last_b = [0u8; 4];
@@ -604,8 +605,12 @@ impl AdaptiveDctDecoder {
                             tiles_done += 1;
                             continue;
                         }
-                        let tile = self.idct_tile(&planes, true);
-                        self.blit_tile(rect, column, row, &tile);
+                        // Literal commands preserve the coefficient predictor.
+                        // Keep each destination's independent refinement base.
+                        if !duplicate || previous_threshold.is_none() {
+                            last_dct_pixels = self.idct_tile(&planes, true);
+                        }
+                        self.blit_tile(rect, column, row, &last_dct_pixels);
                     }
                     6 => {
                         let index = coefficients.read(16)? as u16;
@@ -2398,6 +2403,26 @@ mod tests {
         let pixels = decode_apple_dct_message(&message, 16, 8, &PixelFormat::bgra8888()).unwrap();
         assert_eq!(pixels[..4], [120, 120, 120, 255]);
         assert_eq!(pixels[8 * 4..8 * 4 + 4], [120, 120, 120, 255]);
+    }
+
+    #[test]
+    fn repeated_coefficients_survive_literals_but_not_a_new_predictor() {
+        let mut commands = Bits::new();
+        push_skip_bit(&mut commands);
+        push_command(&mut commands, 5, 1);
+        push_command(&mut commands, 0, 1);
+        push_command(&mut commands, 5, 3);
+        let mut coefficients = Bits::new();
+        push_dc_tile(&mut coefficients, 4);
+        coefficients.push_bit(true);
+        push_dc_tile(&mut coefficients, 4);
+        coefficients.push_bit(true);
+        let message = make_type0(&commands, &coefficients);
+        let pixels = decode_apple_dct_message(&message, 40, 8, &PixelFormat::bgra8888()).unwrap();
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|i| pixels[i * 32]),
+            [120, 255, 120, 112, 112]
+        );
     }
 
     #[test]
