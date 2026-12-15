@@ -5,7 +5,7 @@ fn kind(e: &Error) -> SessionFailureKind {
         Error::Configuration | Error::Certificate | Error::Input => {
             SessionFailureKind::InvalidInput
         }
-        Error::Authentication => SessionFailureKind::AuthenticationFailed,
+        Error::Proxy | Error::Authentication => SessionFailureKind::AuthenticationFailed,
         Error::Closed => SessionFailureKind::Closed,
         Error::Network(_) | Error::Timeout => SessionFailureKind::Network,
         Error::Version => SessionFailureKind::UnsupportedVersion,

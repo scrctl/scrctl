@@ -1,10 +1,12 @@
 //! Portable SPICE 2.2 client. Each channel owns a verified TLS transport.
 //! Only the primary display surface is shared with the renderer. A bounded
 //! event stream carries damage and cursor changes without copying full frames.
+mod viewer;
 mod wire;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinSet};
+pub use viewer::Viewer;
 use wire::{Channel, Endpoint, u16_at, u32_at};
 
 #[derive(Debug, Error)]
@@ -17,6 +19,8 @@ pub enum Error {
     Certificate,
     #[error("SPICE TLS connection or certificate verification failed")]
     Tls,
+    #[error("SPICE proxy rejected the connection. Download a fresh .vv file.")]
+    Proxy,
     #[error("SPICE ticket rejected")]
     Authentication,
     #[error("Unsupported SPICE version or capabilities")]
@@ -127,7 +131,9 @@ impl Session {
         ca: Option<&str>,
         view_only: bool,
     ) -> Result<Self> {
-        let ep = Endpoint::new(host, port, ticket, ca)?;
+        Self::connect_endpoint(Endpoint::new(host, port, ticket, ca)?, view_only).await
+    }
+    async fn connect_endpoint(ep: Endpoint, view_only: bool) -> Result<Self> {
         tokio::time::timeout(
             std::time::Duration::from_secs(25),
             Self::start(ep, view_only),

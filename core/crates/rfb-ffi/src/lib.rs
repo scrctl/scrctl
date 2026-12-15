@@ -558,6 +558,29 @@ impl ConnectionAttempt {
     }
 }
 
+/// Parsed once and never serialized to a profile. Only the display address crosses back.
+#[derive(uniffi::Object)]
+pub struct SpiceViewerFile(spice_engine::Viewer);
+
+#[uniffi::export]
+impl SpiceViewerFile {
+    #[uniffi::constructor]
+    pub fn parse(contents: Vec<u8>) -> Result<Arc<Self>, SessionFailure> {
+        Ok(Arc::new(Self(
+            spice_engine::Viewer::parse(contents).map_err(spice::failure)?,
+        )))
+    }
+    pub fn address(&self) -> String {
+        self.0.address.clone()
+    }
+    pub fn port(&self) -> u16 {
+        self.0.port
+    }
+    pub fn proxied(&self) -> bool {
+        self.0.proxied
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl ConnectionAttempt {
     #[uniffi::constructor]
@@ -583,6 +606,21 @@ impl ConnectionAttempt {
 
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
+    }
+
+    pub async fn connect_spice_file(
+        &self,
+        file: Arc<SpiceViewerFile>,
+        view_only: bool,
+    ) -> Result<Arc<RemoteSession>, SessionFailure> {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            _=cancelled.wait_for(|value| *value)=>Err(spice::failure(spice_engine::Error::Closed)),
+            session=file.0.connect(view_only)=>{
+                Ok(Arc::new(RemoteSession{session:Backend::Spice(session.map_err(spice::failure)?)}))
+            }
+        }
     }
 
     /// Experimental SPICE 2.2. All channels require verified TLS.

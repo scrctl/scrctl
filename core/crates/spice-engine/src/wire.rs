@@ -2,7 +2,7 @@
 //! is required for every channel, including inputs and cursor.
 use crate::{Error, Result};
 use rsa::{Oaep, RsaPublicKey, pkcs8::DecodePublicKey};
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use rustls::{RootCertStore, pki_types::ServerName};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,10 +16,21 @@ pub(crate) struct Endpoint {
     port: u16,
     ticket: Zeroizing<Vec<u8>>,
     tls: TlsConnector,
+    proxy: Option<crate::viewer::Proxy>,
 }
 
 impl Endpoint {
     pub fn new(host: String, port: u16, ticket: String, ca: Option<&str>) -> Result<Self> {
+        Self::from_viewer(host, port, ticket, ca, None, None)
+    }
+    pub fn from_viewer(
+        host: String,
+        port: u16,
+        ticket: String,
+        ca: Option<&str>,
+        subject: Option<&str>,
+        proxy: Option<crate::viewer::Proxy>,
+    ) -> Result<Self> {
         let mut ticket = Zeroizing::new(ticket.into_bytes());
         if ticket.len() > 85 || ticket.contains(&0) || port == 0 || host.trim().is_empty() {
             return Err(Error::Configuration);
@@ -41,13 +52,9 @@ impl Endpoint {
         } else {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
-        let cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| Error::Configuration)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let cfg = crate::viewer::tls(roots, subject)?;
         Ok(Self {
+            proxy,
             host,
             port,
             ticket,
@@ -63,7 +70,10 @@ impl Endpoint {
 
     async fn open(&self, session: u32, kind: u8, id: u8) -> Result<Channel> {
         let name = ServerName::try_from(self.host.clone()).map_err(|_| Error::Configuration)?;
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let tcp = match &self.proxy {
+            Some(proxy) => proxy.open().await?,
+            None => TcpStream::connect((self.host.as_str(), self.port)).await?,
+        };
         tcp.set_nodelay(true)?;
         let mut io = self.tls.connect(name, tcp).await.map_err(|_| Error::Tls)?;
         let mut req = b"REDQ".to_vec();

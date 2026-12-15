@@ -16,7 +16,7 @@ cargo test --locked -p spice-engine --test qemu --no-run
     mkdir tls
     openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=Scrctl Test" -days 1 \
       -keyout tls/ca-key.pem -out tls/ca-cert.pem 2>/dev/null
-    openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+    openssl req -newkey rsa:2048 -nodes -subj "/OU=PVE Cluster Node/O=Proxmox Virtual Environment/CN=localhost" \
       -keyout tls/server-key.pem -out tls/server.csr 2>/dev/null
     echo 'subjectAltName=DNS:localhost' >tls/ext
     openssl x509 -req -in tls/server.csr -CA tls/ca-cert.pem -CAkey tls/ca-key.pem \

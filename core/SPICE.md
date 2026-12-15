@@ -17,7 +17,26 @@ Rust client verifies the name and chain of every channel with rustls.
 A non-empty PEM bundle replaces the public Mozilla roots. Only standard
 SPICE ticket authentication is negotiated over TLS. An empty ticket is
 allowed, and non-empty tickets are limited to 85 bytes without NUL.
-The client does not support SASL, client certificates or proxied sessions.
+The client does not support SASL or client certificates.
+
+### Temporary virt-viewer connections
+
+Open a trusted TLS SPICE .vv file, verify the endpoint shown and confirm.
+Files are limited to 256 KiB. The direct form uses host and tls-port.
+The Proxmox form uses the http proxy for each channel, keeps the opaque
+routing host out of DNS and SNI, and checks both the supplied CA chain and
+the full host-subject in certificate order before SPICE authentication.
+No plaintext fallback or arbitrary proxy credentials are supported.
+The file is not deleted or saved into the connection library. A consumed
+connection is not reused. Download a new file if the ticket expires.
+
+On 2026-12-15 tests/spice_tls.sh exercised a loopback CONNECT fixture
+against a TLS QEMU guest with a PVE-style certificate subject. It checked
+a mismatched subject, separate tunnels, the first framebuffer and single
+use, then repeated direct TLS and input tests. This is not a live PVE test.
+See the Proxmox remote_viewer_config and status implementation at
+https://github.com/proxmox/pve-access-control/blob/master/src/PVE/AccessControl.pm
+and https://github.com/proxmox/qemu-server/blob/master/src/PVE/API2/Qemu.pm.
 
 The main channel attaches display zero, cursor zero when available, and
 inputs zero for interactive sessions. The display requests uncompressed

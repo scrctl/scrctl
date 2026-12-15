@@ -53,6 +53,53 @@ async fn tls_guest() {
         Session::connect("127.0.0.1".into(), port, ticket.clone(), Some(&ca), true).await,
         Err(Error::Tls)
     ));
+    // Exercise a fresh tunnel for each channel, including a fragmented HTTP reply.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let vv = |subject: &str| {
+        let escaped = ca.replace('\n', "\\n");
+        let file = format!(
+            "[virt-viewer]\ntype=spice\nhost=pvespiceproxy:test::sample\ntls-port={port}\nproxy=http://{proxy}\nhost-subject={subject}\nca={escaped}\npassword={ticket}\n"
+        );
+        spice_engine::Viewer::parse(file.into_bytes()).unwrap()
+    };
+    let tunnels = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = tunnels.clone();
+    let service = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut client, _)) = listener.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let expected=b"CONNECT pvespiceproxy:test::sample:26091 HTTP/1.1\r\nHost: pvespiceproxy:test::sample:26091\r\n\r\n";
+                let mut buf = vec![0; expected.len()];
+                client.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, expected);
+                let mut guest = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                client
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n")
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+                client.write_all(b"\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut guest).await;
+            });
+        }
+    });
+    let wrong = vv("O=Other,CN=localhost");
+    assert!(matches!(wrong.connect(true).await, Err(Error::Tls)));
+    let viewer = vv("OU=PVE Cluster Node,O=Proxmox Virtual Environment,CN=localhost");
+    assert!(viewer.proxied);
+    let proxied = viewer.connect(false).await.unwrap();
+    color(&proxied, 0).await;
+    assert!(tunnels.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+    assert!(matches!(viewer.connect(false).await, Err(Error::Closed)));
+    proxied.disconnect();
+    drop(proxied);
+    service.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let s = Session::connect(host.clone(), port, ticket.clone(), Some(&ca), true)
         .await
         .unwrap();
