@@ -38,15 +38,23 @@ See the Proxmox remote_viewer_config and status implementation at
 https://github.com/proxmox/pve-access-control/blob/master/src/PVE/AccessControl.pm
 and https://github.com/proxmox/qemu-server/blob/master/src/PVE/API2/Qemu.pm.
 
-The main channel attaches display zero, cursor zero when available, and
-inputs zero for interactive sessions. The display requests uncompressed
-bitmaps when supported. A bounded event queue carries damage and layout
-metadata. The BGRA primary surface uses the existing region sampler and
-is limited to 16,777,216 pixels. The initial implementation handles raw
-24/32-bit bitmap copies without scaling, solid fills, black/white fills,
-copy-bits, clipping and multiple heads on one primary surface. Compressed
-images, video streams, additional display channels and unsupported drawing
-operations can end the session. This path can consume substantial bandwidth.
+The main channel opens up to eight independent display channels and their
+associated cursor channels. Each primary surface stays in its own BGRA
+buffer. The desktop combines active channels left to right in channel ID
+order, with a 16,777,216-pixel combined limit. The renderer receives ordered
+damage, layout and resize events. A single channel preserves the server's
+monitor rectangles. Absolute input maps desktop coordinates back to the
+channel and its local position. This layout is local to the client.
+
+The portable client requests AUTO_LZ on servers with preferred compression.
+The CPU decodes raw and indexed bitmaps, QUIC, LZ, GLZ, zlib-wrapped GLZ,
+JPEG and JPEG with alpha. Drawing includes scaled copies, clipping, solid
+fills, copy-bits, transparency and common raster operations. Unsupported
+instructions, including external masks, offscreen surfaces, glyphs, strokes
+and LZ4, can still end a session. Only MJPEG is advertised for video. Its
+per-stream decoder handles size changes, clip lists and abbreviated JPEG
+tables. There is no audio/video clock synchronization or hardware video
+decode. GPU presentation is separate from image decoding.
 
 Input covers US set-1 keyboard transitions, pointer motion, buttons and
 vertical wheel. On macOS the SPICE display menu requests a new mouse
@@ -72,14 +80,70 @@ not Windows processing. In a separate live PVE run, macOS build 434
 started in client mode but Windows Notepad still did not show a selection
 or context menu. This preceded the explicit guest-agent handshake.
 
-Unicode text injection and horizontal scrolling are unavailable.
-Interactive sessions start the agent stream when available and advertise
-only mouse support, once per attachment and subject to server credit.
-For diagnostic comparisons set SCRCTL_SPICE_RELATIVE_MOUSE=1 before
-launch to request server mode. Pointer acceleration in the guest can
-still affect the resulting position. The portable backend does not yet
-implement audio, clipboard, file transfer or guest resizing. The optional Linux viewer
-retains its independent spice-gtk implementation for those features.
+Horizontal steps on the normal pointer path are translated to Shift and
+vertical wheel pulses. Guest application support varies. Buttons 6 and 7
+are side buttons in SPICE. Unicode text uses the guest clipboard when
+available. The keyboard still sends US scan codes. Set
+`SCRCTL_SPICE_RELATIVE_MOUSE=1` before launch to request server mode.
+
+### Portable guest services
+
+Interactive sessions start the main-channel agent when present and handle
+token grants and fragmented messages. Text uses the UTF-8 clipboard type
+with a 1 MiB limit. Automatic sharing is opt-in on saved SPICE connections.
+Temporary viewer files only allow explicit transfers. Only one active
+monitor can be resized. A request must match an observed desktop size
+within six seconds. A guest reply alone cannot confirm the new geometry.
+
+An upload sends one base name and declared size. Wait for guest permission
+before reading chunks up to 64 KiB. The agent stream splits those chunks by
+server credit. Only final guest SUCCESS completes the transfer. Cancellation
+and timeout end the pending operation. Playback is opt-in. Channel 5
+negotiates raw signed little-endian 16-bit mono or stereo, and queues at most
+16 packets or 250 ms. No microphone channel is opened.
+
+### Portable verification on 2026-12-15
+
+* Mac test build 439 on a real PVE QXL Windows guest with a directly
+  attached SPICE agent (default clipboard) received clipboard and resize
+  capabilities. Send a unique string with Latin letters, Chinese characters
+  and digits to Notepad. Paste, drag-select a distinct substring, copy in
+  Windows, then fetch in the Mac menu. Both strings matched. Requests for
+  1280×720 and 1920×1080 left the 1280×800 desktop unchanged.
+* Mac build 440 opened a new PVE session with AUTO_LZ requested. Upload
+  a small text file from the session toolbar, open the received file on the
+  Windows desktop in Notepad, then compare its text with the source.
+  The text matched. This covers client-to-guest transfer of one file.
+* On iPhone, build 440 launched after signing both embedded debug
+  libraries and the enclosing app. A synthetic viewer file opened the
+  confirmation prompt. The live PVE connection and iOS input are pending.
+* Android test build 160 on a Xiaomi 13 Ultra opened a fresh PVE viewer
+  file with the quick-connect picker. The same desktop appeared. Tapping
+  cleared the selection, keyboard input added digits, and local actual-size
+  and fit actions changed the viewport. The 1280×720 request timed out
+  without a false success. These tests do not establish driver behavior on
+  other guests or prove hardware decoding.
+* Run `cargo test --locked -p spice-engine --lib` and `bash tests/spice_tls.sh`
+  on a Linux host with QEMU, SPICE, NASM and OpenSSL. Direct TLS, CONNECT,
+  input and three color stages passed. A separate QXL fixture with two
+  1024×768 heads on one canvas passed all three stages and cursor checks.
+  Independent display channels were tested with message fixtures only.
+* For the ignored `agent_bridge` test, use an isolated QXL TLS guest with
+  a synthetic agent on com.redhat.spice.0, VDI client port 1. Supply the
+  fixture directory as SCRCTL_SPICE_FIXTURE with ticket and tls/ca-cert.pem,
+  and the loopback port as SCRCTL_SPICE_PORT. Advertise monitor configuration
+  and on-demand text, offer guest-fixture-剪贴板, request and compare the
+  6,006-byte return text (6,000 ASCII A characters followed by 中文).
+  Keep the surface unchanged and trace qxl_client_monitors_config_crc.
+  The test passed. QXL consumed the 800×600 request directly, with the
+  expected 1,028-byte monitor block CRC 908696078. No guest resize was
+  inferred. A separate synthetic upload received 7,000 matching bytes in
+  five DATA messages before returning SUCCESS.
+* On a disposable QEMU TLS endpoint, compare no sound hardware with
+  `-audiodev spice,id=snd -device intel-hda -device hda-output,audiodev=snd`.
+  Enabling and reopening playback negotiated RAW only on the latter and
+  closing removed channel 5. No audio samples or audible output were
+  verified in this silent fixture.
 
 ### Isolating absolute pointer failures on QXL (2026-12-15)
 
@@ -138,8 +202,13 @@ refuses input. A control connection changes the image to red then green
 using A and B, and sends relative motion and a left click. A new connection
 reads the green frame. The original guest process stays up across these
 connections. This tests explicit reconnect, not the GUI retry timer.
-QEMU 10.0.13 passed with both off and auto_glz server settings. Both runs
-requested raw pixels, so neither demonstrates a GLZ decoder.
+The initial QEMU 10.0.13 runs with off and auto_glz server settings
+requested raw pixels. In a later run with client preference AUTO_LZ,
+the auto_lz, quic and auto_glz server configurations each produced 44
+LZ_RGB images (type 101). The server setting alone does not identify the
+wire codec. A separate comparison of 80 images from the reference QUIC
+encoder matched the decoded pixels, including alpha and 1080p cases.
+Live GLZ and MJPEG playback remain unverified.
 
 The separate ignored `rfb-ffi` test `qxl` needs an isolated TLS fixture
 with a Linux QXL X server. Set `SCRCTL_SPICE_FIXTURE` to the directory with
@@ -158,7 +227,8 @@ The shared interface returned the two offsets 0 and 1024, three matching
 pairs sampled on a 4-pixel grid and two distinct 64 × 64 cursor bitmaps.
 The second output was forced on in Xrandr. This verifies a combined
 2048 × 768 surface, not two native windows or separate display channels.
-Windows QXL, physical devices and native GUI rendering remain unverified.
+See the portable verification section for the separate Windows guest and
+physical device checks.
 
 ## Run the viewer
 
@@ -278,14 +348,13 @@ forwards dimensions through the display UI callback or sends result 3.
 has a SPICE monitor configuration callback but no equivalent console UI
 callback. [VirtIO GPU](https://github.com/qemu/qemu/blob/v10.0.13/hw/display/virtio-gpu-base.c#L153-L159)
 does implement the latter. Neither capability alone proves that a guest
-driver will apply a particular size. No live resize was attempted on QXL.
+driver will apply a particular size. The portable SPICE tests above cover a different path.
 
 ## Remaining integration work
 
-- Verify guest agent behavior on Windows QXL, including clipboard in both
-  directions and geometry independently confirmed inside the guest.
-- Verify automatic reconnect, native GUI rendering, multi-channel displays
-  and simultaneous windows. Keep the existing guest layout by default.
-- Extend the portable display decoder and add guest-agent features.
-- Review native dependencies and redistribution for every platform before
-  packaging. Check playback latency, large transfers and cancellation.
+- Investigate application of monitor changes in Windows QXL and verify
+  actual guest geometry independently. Exercise reconnection and expiry.
+- Validate independent display channels with real secondary hardware,
+  audible playback, cancellation and large file uploads on devices.
+- Extend drawing compatibility, video codecs and accelerated decoding.
+  Review native dependencies and redistribution before packaging.
