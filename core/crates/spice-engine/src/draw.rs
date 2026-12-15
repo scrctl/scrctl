@@ -1,4 +1,4 @@
-//! Rendering for the primary 32-bit surface. Validate the complete command
+//! Rendering for 32-bit surfaces. Validate the complete command
 //! before touching the framebuffer, including clipped or empty draws.
 use super::{Error, Framebuffer, Rect, Result, draw_image::Image, rect, small, u16_at, u32_at};
 
@@ -164,11 +164,74 @@ fn solid(b: &[u8], at: usize, id: u16) -> Result<u32> {
     u32_at(b, at + 1)
 }
 
-fn no_mask(b: &[u8], at: usize, id: u16) -> Result<()> {
-    if u32_at(b, at + 9)? != 0 {
-        return Err(Error::Unsupported(id));
+// QMask refers to a one-bit image. Read it directly, without allocating an
+// expanded RGBA image or interpreting mask bits as palette indices.
+struct Mask<'a> {
+    data: &'a [u8],
+    stride: usize,
+    width: u16,
+    height: u16,
+    x: i32,
+    y: i32,
+    invert: bool,
+    flip: bool,
+    msb_first: bool,
+}
+
+impl<'a> Mask<'a> {
+    fn parse(b: &'a [u8], at: usize, id: u16) -> Result<Option<Self>> {
+        let ptr = u32_at(b, at + 9)? as usize;
+        if ptr == 0 {
+            return Ok(None);
+        }
+        if ptr < at + 13 || b[at] > 1 {
+            return Err(Error::Protocol);
+        }
+        let image = b.get(ptr..).ok_or(Error::Protocol)?;
+        let data = image.get(36..).ok_or(Error::Protocol)?;
+        if image[8] != 0 || !matches!(image[18], 1 | 2) || image[19] & !4 != 0 {
+            return Err(Error::Unsupported(id));
+        }
+        let width = small(image, 10)?;
+        let height = small(image, 14)?;
+        super::bounds(width, height)?;
+        let stride = u32_at(image, 28)? as usize;
+        if width != small(image, 20)?
+            || height != small(image, 24)?
+            || stride < usize::from(width).div_ceil(8)
+            || stride > data.len() / usize::from(height)
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(Some(Self {
+            data,
+            stride,
+            width,
+            height,
+            x: u32_at(b, at + 1)? as i32,
+            y: u32_at(b, at + 5)? as i32,
+            invert: b[at] == 1,
+            flip: image[19] & 4 == 0,
+            msb_first: image[18] == 2,
+        }))
     }
-    Ok(())
+
+    // Coordinates are relative to the unclipped destination. Inversion
+    // applies only within the mask even when the origin is negative.
+    fn visible(&self, dx: u16, dy: u16) -> bool {
+        let x = self.x.saturating_add(i32::from(dx)) as usize;
+        let y = self.y.saturating_add(i32::from(dy)) as usize;
+        if x >= usize::from(self.width) || y >= usize::from(self.height) {
+            return false;
+        }
+        let row = if self.flip {
+            usize::from(self.height) - 1 - y
+        } else {
+            y
+        };
+        let bit = if self.msb_first { 7 - x % 8 } else { x % 8 };
+        (self.data[row * self.stride + x / 8] & (1 << bit) != 0) != self.invert
+    }
 }
 
 fn scale(b: &[u8], at: usize) -> Result<bool> {
@@ -188,6 +251,14 @@ pub(super) fn paint(
     dst: Rect,
     clips: &[Rect],
 ) -> Result<()> {
+    let mask = match id {
+        302 => Mask::parse(b, p + 7, id)?,
+        303 => Mask::parse(b, p + 28, id)?,
+        304 | 305 => Mask::parse(b, p + 23, id)?,
+        306..=308 => Mask::parse(b, p, id)?,
+        309 => Mask::parse(b, p + 27, id)?,
+        _ => None,
+    };
     let (source, op) = match id {
         104 => {
             let x = small(b, p)?;
@@ -211,11 +282,9 @@ pub(super) fn paint(
         }
         302 => {
             let brush = solid(b, p, id)?;
-            no_mask(b, p + 7, id)?;
             (Source::Solid(brush), Op::raster(u16_at(b, p + 5)?, 2)?)
         }
         306..=308 => {
-            no_mask(b, p, id)?;
             let code = match id {
                 306 => BLACK,
                 307 => WHITE,
@@ -228,21 +297,16 @@ pub(super) fn paint(
                 303 => {
                     let brush = solid(b, p + 20, id)?;
                     let rop = Rop::new(u16_at(b, p + 25)?, 2, 1)?;
-                    no_mask(b, p + 28, id)?;
                     (p, p + 41, scale(b, p + 27)?, Op::Opaque(brush, rop))
                 }
-                304 | 305 => {
-                    no_mask(b, p + 23, id)?;
-                    (
-                        p,
-                        p + 36,
-                        scale(b, p + 22)?,
-                        Op::raster(u16_at(b, p + 20)?, 1)?,
-                    )
-                }
+                304 | 305 => (
+                    p,
+                    p + 36,
+                    scale(b, p + 22)?,
+                    Op::raster(u16_at(b, p + 20)?, 1)?,
+                ),
                 309 => {
                     let brush = solid(b, p + 20, id)?;
-                    no_mask(b, p + 27, id)?;
                     (p, p + 40, scale(b, p + 26)?, Op::Ternary(brush, b[p + 25]))
                 }
                 312 => (p, p + 28, false, Op::Key(u32_at(b, p + 24)?)),
@@ -285,15 +349,29 @@ pub(super) fn paint(
             }
         }
     };
-    blit(display.surface_mut(surface)?, source, op, dst, clips);
+    blit(display.surface_mut(surface)?, source, op, dst, clips, mask);
     Ok(())
 }
 
 pub(super) fn video(f: &mut Framebuffer, image: Image<'_>, src: Rect, dst: Rect, clips: &[Rect]) {
-    blit(f, Source::Pixels(image, src, true), Op::Copy, dst, clips);
+    blit(
+        f,
+        Source::Pixels(image, src, true),
+        Op::Copy,
+        dst,
+        clips,
+        None,
+    );
 }
 
-fn blit(f: &mut Framebuffer, source: Source<'_>, op: Op, dst: Rect, clips: &[Rect]) {
+fn blit(
+    f: &mut Framebuffer,
+    source: Source<'_>,
+    op: Op,
+    dst: Rect,
+    clips: &[Rect],
+    mask: Option<Mask<'_>>,
+) {
     // Clip rectangles represent a union. A pixel covered twice must not
     // receive XOR, inversion or alpha blending twice.
     let mut visited = if clips.len() > 1 && !matches!(op, Op::Copy) {
@@ -310,7 +388,7 @@ fn blit(f: &mut Framebuffer, source: Source<'_>, op: Op, dst: Rect, clips: &[Rec
             let row = &mut f.pixels_mut()[start..start + usize::from(area.width) * 4];
             let row = row.as_chunks_mut::<4>().0;
             // Plain bitmap copies dominate the uncompressed path.
-            if matches!(op, Op::Copy) {
+            if mask.is_none() && matches!(op, Op::Copy) {
                 match &source {
                     Source::Solid(c) => {
                         row.fill((*c | OPAQUE).to_le_bytes());
@@ -330,6 +408,9 @@ fn blit(f: &mut Framebuffer, source: Source<'_>, op: Op, dst: Rect, clips: &[Rec
             }
             for (i, pixel) in row.iter_mut().enumerate() {
                 let x = dx + i as u16;
+                if mask.as_ref().is_some_and(|m| !m.visible(x, dy)) {
+                    continue;
+                }
                 if !visited.is_empty() {
                     let index = usize::from(dy) * usize::from(dst.width) + usize::from(x);
                     let word = &mut visited[index >> 6];

@@ -472,6 +472,39 @@ mod tests {
         assert_eq!(pixels(&d), [255, 0, 255, 255].repeat(8));
     }
     #[test]
+    fn masks_respect_bit_order_stride_origin_clipping_and_inversion() {
+        for (format, flags, data) in [(1, 4, [1, 0xff, 2, 0xff]), (2, 0, [0x40, 0xff, 0x80, 0xff])]
+        {
+            let mut d = surface();
+            let mut msg = base();
+            msg[20] = 1;
+            msg.extend(words(&[1, 0, 1, 2, 4]));
+            msg.push(1);
+            msg.extend(words(&[u32::MAX, 0, 54]));
+            msg.extend(descriptor(0, 2, 2));
+            msg.extend([format, flags]);
+            msg.extend(words(&[2, 2, 2, 0]));
+            msg.extend(data);
+            for size in 54..msg.len() {
+                assert!(d.message(307, &msg[..size]).is_err());
+            }
+            assert_eq!(pixels(&d), &[0; 32]);
+            d.message(307, &msg).unwrap();
+            let white = |d: &Display| {
+                pixels(d)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| x[0])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(white(&d), [0, 0, 255, 0, 0, 255, 0, 0]);
+            msg[41] = 0;
+            d.message(307, &msg).unwrap();
+            assert_eq!(white(&d), [0, 255, 255, 0, 0, 255, 255, 0]);
+        }
+    }
+    #[test]
     fn color_key_and_premultiplied_alpha() {
         let mut d = surface();
         let mut white = base();
