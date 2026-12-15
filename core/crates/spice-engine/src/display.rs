@@ -96,12 +96,28 @@ impl Clip {
 #[derive(Default)]
 pub(crate) struct Display {
     pub frame: Option<Framebuffer>,
+    offscreen: std::collections::HashMap<u32, Framebuffer>,
     seq: u64,
     images: draw_image::Images,
     streams: stream::Streams,
 }
 
 impl Display {
+    // Surface zero belongs to the visible desktop. Scratch surfaces have
+    // their own ID space per display channel and never publish damage.
+    pub(super) fn scratch_pixels(&self) -> usize {
+        self.offscreen.values().map(|f| f.pixels().len() / 4).sum()
+    }
+
+    fn surface_mut(&mut self, surface: u32) -> Result<&mut Framebuffer> {
+        if surface == 0 {
+            self.frame.as_mut()
+        } else {
+            self.offscreen.get_mut(&surface)
+        }
+        .ok_or(Error::Protocol)
+    }
+
     pub fn message(&mut self, id: u16, b: &[u8]) -> Result<Option<Event>> {
         self.images.invalidate(id, b)?;
         match id {
@@ -118,40 +134,62 @@ impl Display {
                 return Ok(None);
             }
             103 => {
+                self.offscreen.clear();
                 self.streams.clear();
                 self.frame = None;
                 return Ok(None);
             }
             314 => {
-                if u32_at(b, 0)? != 0
-                    || !matches!(u32_at(b, 12)?, 32 | 96)
-                    || u32_at(b, 16)? & 1 == 0
-                {
-                    return Err(Error::Unsupported(id));
-                }
+                let surface = u32_at(b, 0)?;
                 let w = small(b, 4)?;
                 let h = small(b, 8)?;
                 bounds(w, h)?;
+                let format = u32_at(b, 12)?;
+                let flags = u32_at(b, 16)?;
+                if flags & !3 != 0 || (flags & 1 != 0) != (surface == 0) {
+                    return Err(Error::Unsupported(id));
+                }
+                if surface != 0 {
+                    // ARGB scratch surfaces need alpha-preserving raster ops.
+                    if format != 32 {
+                        return Err(Error::Unsupported(id));
+                    }
+                    if self.offscreen.len() >= 256
+                        || self.offscreen.contains_key(&surface)
+                        || self.scratch_pixels() + usize::from(w) * usize::from(h) > 16_777_216
+                    {
+                        return Err(Error::Protocol);
+                    }
+                    self.offscreen.insert(surface, Framebuffer::new(w, h));
+                    return Ok(None);
+                }
+                if !matches!(format, 32 | 96) {
+                    return Err(Error::Unsupported(id));
+                }
                 self.streams.clear();
                 self.frame = Some(Framebuffer::new(w, h));
                 return Ok(Some(Event::Resized(w, h)));
             }
             315 => {
-                if u32_at(b, 0)? == 0 {
+                let surface = u32_at(b, 0)?;
+                if surface == 0 {
                     self.streams.clear();
                     self.frame = None;
+                } else {
+                    self.offscreen.remove(&surface);
                 }
                 return Ok(None);
             }
             _ => (),
         }
-        let f = self.frame.as_mut().ok_or(Error::Protocol)?;
-        let (w, h) = (f.width(), f.height());
         if matches!(id, 122..=124 | 316) {
+            let f = self.frame.as_mut().ok_or(Error::Protocol)?;
             let clips = self.streams.handle(f, id, b)?;
             return Ok(self.publish(clips));
         }
         if id == 317 {
+            let f = self.frame.as_ref().ok_or(Error::Protocol)?;
+            let (w, h) = (f.width(), f.height());
             let count = u16_at(b, 0)? as usize;
             if count > 64 || b.len() != 4 + 28 * count {
                 return Err(Error::Protocol);
@@ -187,13 +225,16 @@ impl Display {
         if !matches!(id, 104 | 302..=309 | 312 | 313) {
             return Err(Error::Unsupported(id));
         }
-        if u32_at(b, 0)? != 0 {
-            return Err(Error::Unsupported(id));
-        }
+        let surface = u32_at(b, 0)?;
+        let f = self.surface_mut(surface)?;
+        let (w, h) = (f.width(), f.height());
         let dst = rect(b, 4, w, h)?;
         let (clip, p) = Clip::parse(b, 20, w, h)?;
         let clips = clip.visible(dst, w, h)?;
-        draw::paint(f, &mut self.images, id, b, p, dst, &clips)?;
+        draw::paint(self, surface, id, b, p, dst, &clips)?;
+        if surface != 0 {
+            return Ok(None);
+        }
         Ok(self.publish(clips))
     }
     fn publish(&mut self, clips: Vec<Rect>) -> Option<Event> {
@@ -300,6 +341,32 @@ mod tests {
     }
     fn pixels(d: &Display) -> &[u8] {
         d.frame.as_ref().unwrap().pixels()
+    }
+    #[test]
+    fn scratch_draw_only_publishes_when_copied_to_primary() {
+        let mut d = surface();
+        let create = words(&[9, 4, 2, 32, 0]);
+        assert!(d.message(314, &create).unwrap().is_none());
+        assert!(d.message(314, &create).is_err());
+        let mut paint = bitmap();
+        paint[0] = 9;
+        assert!(d.message(304, &paint).unwrap().is_none());
+        assert_eq!(pixels(&d), &[0; 32]);
+        let mut msg = copy(4, 2, 0);
+        msg.extend(descriptor(104, 4, 2));
+        msg.extend(words(&[9]));
+        assert!(matches!(
+            d.message(304, &msg).unwrap(),
+            Some(Event::Frame(1, _))
+        ));
+        assert_eq!((pixels(&d)[0], pixels(&d)[16]), (22, 11));
+        d.message(315, &words(&[9])).unwrap();
+        assert!(d.message(304, &msg).is_err());
+        assert_eq!(d.scratch_pixels(), 0);
+        assert_eq!(pixels(&d)[0], 22);
+        d.message(314, &create).unwrap();
+        d.message(103, &[]).unwrap();
+        assert_eq!(d.scratch_pixels(), 0);
     }
     #[test]
     fn indexed_rows_use_cached_palette_until_invalidation() {

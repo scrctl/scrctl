@@ -1,10 +1,6 @@
 //! Rendering for the primary 32-bit surface. Validate the complete command
 //! before touching the framebuffer, including clipped or empty draws.
-use super::{
-    Error, Framebuffer, Rect, Result,
-    draw_image::{Image, Images},
-    rect, small, u16_at, u32_at,
-};
+use super::{Error, Framebuffer, Rect, Result, draw_image::Image, rect, small, u16_at, u32_at};
 
 const PUT: u16 = 8;
 const BLACK: u16 = 128;
@@ -184,8 +180,8 @@ fn scale(b: &[u8], at: usize) -> Result<bool> {
 }
 
 pub(super) fn paint(
-    f: &mut Framebuffer,
-    images: &mut Images,
+    display: &mut super::Display,
+    surface: u32,
     id: u16,
     b: &[u8],
     p: usize,
@@ -197,7 +193,8 @@ pub(super) fn paint(
             let x = small(b, p)?;
             let y = small(b, p + 4)?;
             let snapshot =
-                rfb_codec::copy_region_from(f, Rect { x, y, ..dst }).ok_or(Error::Protocol)?;
+                rfb_codec::copy_region_from(display.surface_mut(surface)?, Rect { x, y, ..dst })
+                    .ok_or(Error::Protocol)?;
             let image = Image {
                 width: dst.width,
                 height: dst.height,
@@ -262,12 +259,33 @@ pub(super) fn paint(
             if ptr < end {
                 return Err(Error::Protocol);
             }
-            let image = images.decode(b, ptr)?;
-            let src = rect(b, start + 4, image.width, image.height)?;
-            (Source::Pixels(image, src, linear), op)
+            let descriptor = b.get(ptr..).ok_or(Error::Protocol)?;
+            if descriptor.get(8) == Some(&104) {
+                let src = display.surface_mut(u32_at(descriptor, 18)?)?;
+                let area = rect(b, start + 4, src.width(), src.height())?;
+                // Snapshot only the requested source. A self-copy can overlap.
+                let data = rfb_codec::copy_region_from(src, area).ok_or(Error::Protocol)?;
+                let image = Image {
+                    width: area.width,
+                    height: area.height,
+                    bytes: 4,
+                    stride: usize::from(area.width) * 4,
+                    flip: false,
+                    alpha: false,
+                    data: data.into(),
+                };
+                (
+                    Source::Pixels(image, Rect { x: 0, y: 0, ..area }, linear),
+                    op,
+                )
+            } else {
+                let image = display.images.decode(b, ptr)?;
+                let src = rect(b, start + 4, image.width, image.height)?;
+                (Source::Pixels(image, src, linear), op)
+            }
         }
     };
-    blit(f, source, op, dst, clips);
+    blit(display.surface_mut(surface)?, source, op, dst, clips);
     Ok(())
 }
 

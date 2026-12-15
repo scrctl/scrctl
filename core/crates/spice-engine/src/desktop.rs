@@ -115,6 +115,14 @@ impl Desktop {
             return Err(Error::Protocol);
         }
         let mut total = w.checked_mul(h).ok_or(Error::Protocol)?;
+        if crate::wire::u32_at(b, 0)? != 0 {
+            let used: usize = self.channels.values().map(Display::scratch_pixels).sum();
+            return if total <= MAX_PIXELS.saturating_sub(used) {
+                Ok(())
+            } else {
+                Err(Error::Protocol)
+            };
+        }
         let mut sum_w = w;
         let mut max_h = h;
         for (&other, d) in &self.channels {
@@ -200,7 +208,7 @@ impl Desktop {
             .get(&channel)
             .and_then(|d| d.frame.as_ref())
             .is_some();
-        if kind == 314 || (had && !has) {
+        if matches!(event, Some(Event::Resized(..))) || (had && !has) {
             self.layouts.remove(&channel);
         }
         let after = self.geometry();
@@ -294,6 +302,24 @@ mod tests {
         b.push(0);
         b.extend([0; 13]);
         d.message(id, 307, &b).unwrap()
+    }
+    #[test]
+    fn scratch_surfaces_preserve_head_layout_and_share_a_budget() {
+        let mut d = Desktop::new(Display::default());
+        create(&mut d, 0, 4, 2);
+        d.message(0, 317, &words(&[0x10001, 7, 0, 4, 2, 0, 0, 0]))
+            .unwrap();
+        let scratch = words(&[1, 4, 2, 32, 0]);
+        for channel in [0, 2] {
+            assert!(d.message(channel, 314, &scratch).unwrap().is_empty());
+        }
+        assert_eq!(d.size(), Some((4, 2)));
+        assert_eq!(d.layout(4, 2)[0].id, 7);
+        assert!(d.message(2, 314, &words(&[2, 4096, 4096, 32, 0])).is_err());
+        assert_eq!(d.channels[&2].scratch_pixels(), 8);
+        assert!(d.message(0, 315, &words(&[1])).unwrap().is_empty());
+        assert_eq!(d.channels[&0].scratch_pixels(), 0);
+        assert_eq!(d.channels[&2].scratch_pixels(), 8);
     }
     #[test]
     fn side_by_side_mapping_and_copy() {
