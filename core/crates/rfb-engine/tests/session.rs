@@ -2291,7 +2291,7 @@ async fn manual_continuous_updates_resume_after_sustained_backpressure() {
         perform_handshake(&mut server).await;
         read_setup(&mut server).await;
         let session = task.await.unwrap();
-        session.set_frame_diagnostics_enabled(true);
+        assert!(session.frame_diagnostics().is_none());
         server.write_all(&[150]).await.unwrap();
         server.write_all(&raw_update()).await.unwrap();
         let mut command = [0; 10];
@@ -2314,6 +2314,7 @@ async fn manual_continuous_updates_resume_after_sustained_backpressure() {
                 .await
                 .is_err()
         );
+        session.set_frame_diagnostics_enabled(true);
         let draining = session.frame_diagnostics().unwrap();
         assert_eq!(draining.live_paused, Some(true));
         assert_eq!(draining.live_pause_count, 1);
@@ -2458,7 +2459,7 @@ async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
         read_setup(&mut peer).await;
         let session = task.await.unwrap().unwrap();
         assert!(matches!(session.next_event().await,Some(Event::Connected{..})));
-        session.set_frame_diagnostics_enabled(true);
+        assert!(session.frame_diagnostics().is_none());
         let pixels=adaptive_dct_update(&[0,15,25,0,0,7,0x50,0,0x10,0,0]);
         peer.write_all(&pixels.repeat(7)).await.unwrap();
         let mut auto=[0;16];
@@ -2469,6 +2470,7 @@ async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
         let cursor=[9,0,0,1,0,0x98,0x96,0x80,0,0,0,0,0,0,0,0];
         peer.read_exact(&mut auto).await.unwrap();
         assert_eq!(auto,cursor);
+        session.set_frame_diagnostics_enabled(true);
         assert_eq!(session.frame_diagnostics().unwrap().live_paused,Some(true));
         session.set_viewport(Some(Rect{x:8,y:0,width:8,height:8})).await.unwrap();
         peer.read_exact(&mut request).await.unwrap();

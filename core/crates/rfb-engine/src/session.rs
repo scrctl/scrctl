@@ -651,6 +651,7 @@ pub struct FrameDiagnostics {
     /// Bytes read from the RFB stream after the handshake.
     pub received_bytes: u64,
     pub coalesced_updates: u64,
+    /// Pause transitions since connection, including time with diagnostics off.
     pub live_pause_count: u64,
     /// Current pause state for an active live subscription.
     pub live_paused: Option<bool>,
@@ -2117,9 +2118,7 @@ async fn reader_task<R>(
                         };
                         let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
                         if requests.apple_draining {
-                            if transport.enabled.load(Ordering::Relaxed) {
-                                transport.live_pause_count.fetch_add(1, Ordering::Relaxed);
-                            }
+                            transport.live_pause_count.fetch_add(1, Ordering::Relaxed);
                         } else {
                             packet.extend_from_slice(&requests.request(true, size));
                         }
@@ -2332,12 +2331,10 @@ async fn reader_task<R>(
                                     break;
                                 }
                                 requests.continuous = ContinuousState::Draining;
-                                if state.diagnostics.enabled.load(Ordering::Relaxed) {
-                                    state
-                                        .diagnostics
-                                        .live_pause_count
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
+                                state
+                                    .diagnostics
+                                    .live_pause_count
+                                    .fetch_add(1, Ordering::Relaxed);
                                 continuous_pressure = None;
                                 continuous_stop_deadline = Some(now + CONTINUOUS_STOP_TIMEOUT);
                             }
