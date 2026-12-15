@@ -33,6 +33,20 @@ pub fn set_encodings(encodings: &[i32]) -> Vec<u8> {
     out
 }
 
+/// RFB SetDesktopSize, preserving the identity and flags of the sole output.
+pub fn set_desktop_size(width: u16, height: u16, id: u32, flags: u32) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0] = 251;
+    out[2..4].copy_from_slice(&width.to_be_bytes());
+    out[4..6].copy_from_slice(&height.to_be_bytes());
+    out[6] = 1;
+    out[8..12].copy_from_slice(&id.to_be_bytes());
+    out[16..18].copy_from_slice(&width.to_be_bytes());
+    out[18..20].copy_from_slice(&height.to_be_bytes());
+    out[20..24].copy_from_slice(&flags.to_be_bytes());
+    out
+}
+
 pub fn framebuffer_update_request(
     incremental: bool,
     x: u16,

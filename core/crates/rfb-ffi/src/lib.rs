@@ -928,6 +928,17 @@ impl RemoteSession {
             .map_err(to_failure)
     }
 
+    pub fn supports_desktop_resize(&self) -> bool {
+        self.session.supports_desktop_resize()
+    }
+
+    pub async fn set_desktop_size(&self, width: u16, height: u16) -> Result<bool, SessionFailure> {
+        self.session
+            .set_desktop_size(width, height)
+            .await
+            .map_err(to_failure)
+    }
+
     /// Selects an Apple display by id; `None` shows all displays.
     pub async fn select_display(&self, display_id: Option<u32>) -> Result<(), SessionFailure> {
         self.session

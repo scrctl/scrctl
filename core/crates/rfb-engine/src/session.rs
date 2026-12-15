@@ -243,9 +243,19 @@ struct DisplayOrigin {
 }
 
 #[derive(Debug, Default)]
-struct AppleDisplayState {
+struct DisplayState {
+    // Only populated by a standard ExtendedDesktopSize, never Apple DisplayInfo.
+    single: Option<DisplayScreen>,
+    pending: Option<PendingResize>,
     origins: Vec<DisplayOrigin>,
     selected: Option<u32>,
+}
+
+#[derive(Debug)]
+struct PendingResize {
+    size: (u16, u16),
+    result: oneshot::Sender<bool>,
+    forwarded: bool,
 }
 
 /// Machine-readable classification of a session failure. Frontends localize on
@@ -936,7 +946,7 @@ pub struct Session {
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
-    displays: Arc<Mutex<AppleDisplayState>>,
+    displays: Arc<Mutex<DisplayState>>,
     input_key: Option<[u8; 16]>,
     apple_session: bool,
     apple_keyboard: AsyncMutex<apple_input::AppleKeyboard>,
@@ -1115,7 +1125,7 @@ impl Session {
             offer_continuous: config.continuous_updates && !apple_session,
             continuous: ContinuousState::Unconfirmed,
         }));
-        let displays = Arc::new(Mutex::new(AppleDisplayState::default()));
+        let displays = Arc::new(Mutex::new(DisplayState::default()));
         let downloads = Arc::new(Mutex::new(HashMap::new()));
         let clipboard = Arc::new(Mutex::new(ClipboardState::default()));
 
@@ -1717,6 +1727,56 @@ impl Session {
         self.send(packet).await
     }
 
+    /// Only a confirmed, single-screen RFB layout can be resized without
+    /// removing other heads. Servers may still refuse individual requests.
+    pub fn supports_desktop_resize(&self) -> bool {
+        !self.apple_session && self.displays.lock().is_ok_and(|d| d.single.is_some())
+    }
+
+    /// Wait for the applied size. An asynchronous acknowledgement alone
+    /// (QEMU result 4) is not a confirmation.
+    pub async fn set_desktop_size(&self, width: u16, height: u16) -> Result<bool, SessionError> {
+        if self.apple_session
+            || !(320..=8192).contains(&width)
+            || !(200..=8192).contains(&height)
+            || u32::from(width) * u32::from(height) > 16_777_216
+        {
+            return Err(SessionError::InvalidInput("unsupported desktop size"));
+        }
+        let (reply, received) = oneshot::channel();
+        let packet = {
+            let mut state = self.displays.lock().map_err(|_| SessionError::Closed)?;
+            let screen = state
+                .single
+                .ok_or(SessionError::InvalidInput("single RFB screen required"))?;
+            // A timed-out caller has dropped its receiver. A forwarded
+            // request may never be applied, so allow an explicit retry.
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|p| !p.result.is_closed())
+            {
+                return Ok(false);
+            }
+            if (screen.width, screen.height) == (width, height) {
+                return Ok(true);
+            }
+            state.pending = Some(PendingResize {
+                size: (width, height),
+                result: reply,
+                forwarded: false,
+            });
+            rfb_proto::messages::set_desktop_size(width, height, screen.id, screen.flags)
+        };
+        self.send(packet.to_vec()).await?;
+        // No request IDs on the wire. A positive reply only confirms
+        // the exact dimensions requested; a timeout stops auto-fit.
+        Ok(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(6), received).await,
+            Ok(Ok(true))
+        ))
+    }
+
     /// Selects an Apple display (message 13). `None` selects all displays.
     pub async fn select_display(&self, display_id: Option<u32>) -> Result<(), SessionError> {
         if !self.apple_session {
@@ -1932,7 +1992,7 @@ struct ReaderState {
     buffer: BytesMut,
     decoder: Decoder,
     framebuffer: Arc<Mutex<Framebuffer>>,
-    displays: Arc<Mutex<AppleDisplayState>>,
+    displays: Arc<Mutex<DisplayState>>,
     pixel_format: PixelFormat,
     dct: Option<rfb_codec::apple_dct::AdaptiveDctDecoder>,
     dct_active: bool,
@@ -1990,7 +2050,7 @@ async fn reader_task<R>(
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
     mut mode_changes: mpsc::Receiver<FrameUpdateChange>,
     dct_selection: DctSelection,
-    displays: Arc<Mutex<AppleDisplayState>>,
+    displays: Arc<Mutex<DisplayState>>,
     apple_session: bool,
     adaptive_dct: bool,
     bytes_read: Arc<AtomicU64>,
@@ -3078,6 +3138,9 @@ where
                     (framebuffer.width(), framebuffer.height()) != (width, height);
                 framebuffer.resize(width, height);
             }
+            let mut displays = state.displays.lock().map_err(|_| SessionError::Closed)?;
+            displays.single = None;
+            displays.pending = None;
             resized = Some((width, height));
             continue;
         }
@@ -3091,29 +3154,42 @@ where
             fill_buffer(read, &mut state.buffer, payload_len).await?;
             let screens = parse_desktop_screens(&state.buffer[..payload_len], screen_count)?;
             state.buffer.advance(payload_len);
-            // TigerVNC puts the new framebuffer size in x/y. libvncserver
-            // (x11vnc, QEMU) leaves x/y zero and carries the size only in the
-            // screen records (or, for some versions, in w/h), so fall back to
-            // the screen bounds instead of resizing to 0x0.
-            let screen_width = screens
-                .iter()
-                .map(|screen| u32::from(screen.x) + u32::from(screen.width))
-                .max()
-                .unwrap_or(0);
-            let screen_height = screens
-                .iter()
-                .map(|screen| u32::from(screen.y) + u32::from(screen.height))
-                .max()
-                .unwrap_or(0);
-            let (new_width, new_height) = if x > 0 && y > 0 {
-                (x, y)
-            } else if screen_width > 0 && screen_height > 0 {
-                (
-                    u16::try_from(screen_width).unwrap_or(width),
-                    u16::try_from(screen_height).unwrap_or(height),
-                )
-            } else {
+            // RFB -308 uses x for the reason and y for the result. On
+            // failure the other fields are undefined. Consume, never apply.
+            if x == 1 && y != 0 {
+                let mut displays = state.displays.lock().map_err(|_| SessionError::Closed)?;
+                if y == 4 {
+                    if let Some(pending) = &mut displays.pending {
+                        pending.forwarded = true;
+                    }
+                } else if let Some(pending) = displays.pending.take() {
+                    let _ = pending.result.send(false);
+                }
+                continue;
+            }
+            let (new_width, new_height) = if width != 0 && height != 0 {
                 (width, height)
+            } else {
+                // Some servers only include dimensions in the screen records.
+                let mut bounds = (0, 0);
+                for screen in &screens {
+                    bounds.0 = bounds.0.max(
+                        screen
+                            .x
+                            .checked_add(screen.width)
+                            .ok_or(SessionError::Protocol("invalid screen width"))?,
+                    );
+                    bounds.1 = bounds.1.max(
+                        screen
+                            .y
+                            .checked_add(screen.height)
+                            .ok_or(SessionError::Protocol("invalid screen height"))?,
+                    );
+                }
+                if bounds.0 == 0 || bounds.1 == 0 {
+                    return Err(SessionError::Protocol("missing desktop dimensions"));
+                }
+                bounds
             };
             {
                 let mut framebuffer = state
@@ -3123,6 +3199,27 @@ where
                 state.dct_needs_seed |=
                     (framebuffer.width(), framebuffer.height()) != (new_width, new_height);
                 framebuffer.resize(new_width, new_height);
+            }
+            {
+                let mut displays = state.displays.lock().map_err(|_| SessionError::Closed)?;
+                displays.single = match screens.as_slice() {
+                    [screen]
+                        if (screen.x, screen.y, screen.width, screen.height)
+                            == (0, 0, new_width, new_height) =>
+                    {
+                        Some(*screen)
+                    }
+                    _ => None,
+                };
+                if let Some(pending) = &displays.pending
+                    && (x == 1 || (pending.forwarded && (new_width, new_height) == pending.size))
+                    && let Some(pending) = displays.pending.take()
+                {
+                    let accepted =
+                        displays.single.is_some() && (new_width, new_height) == pending.size;
+                    state.full_refresh |= accepted;
+                    let _ = pending.result.send(accepted);
+                }
             }
             layout = Some((new_width, new_height, screens));
             continue;

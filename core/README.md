@@ -24,6 +24,37 @@ This development CLI opens a device session and prints the first decoded BGRA
 frame's dimensions. The Rust session also exposes touch and keyboard methods.
 The iOS crate currently has no UniFFI exports.
 
+## Remote resolution over RFB
+
+A non-Apple session can offer remote resolution once the server reports
+[ExtendedDesktopSize](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#extendeddesktopsize-pseudo-encoding)
+with one screen covering the entire framebuffer. Local scaling and viewport
+subscription are independent. The default keeps the server's current size.
+An explicit request uses SetDesktopSize (251), preserves the output ID and
+flags, and waits for the applied layout. The rectangle origin carries the
+reason and result, never the dimensions. A rejection leaves the previous
+framebuffer intact. Result 4 only acknowledges forwarding. Wait up to six
+seconds for a matching layout before stopping automatic requests. A timeout
+cannot revoke an already forwarded change.
+
+The initial UI limits are 320–8192 px wide, 200–8192 px tall and at most
+16,777,216 pixels. These limits apply to outgoing requests, not the RFB
+specification. The clients debounce window changes for 450 ms and limit
+automatic sizes to 4096 per axis. They do not persist automatic resizing.
+Multiple heads are read-only for layout changes until we can preserve their
+topology.
+
+### Validation on 2026-12-15
+
+With a private, loopback-only TigerVNC desktop initially at 1024×768, call
+`Session::set_desktop_size` for 1280×720, 1920×1080 and 1024×768, waiting
+for each result. The Core framebuffer and the X server's `xrandr --current`
+matched each request. The temporary desktop was then stopped. This exercise
+used the Rust client directly. See the session tests for unsupported, refused,
+forwarded, timed-out and multi-screen cases. QEMU/QXL and the GUI menus have
+not been verified end to end. See [SPICE transport notes](SPICE.md) for
+the separate native protocol.
+
 ## RFB text clipboard
 
 Ordinary VNC sessions advertise Extended Clipboard (`0xc0a1e5ce`) in

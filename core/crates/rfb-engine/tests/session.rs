@@ -110,11 +110,9 @@ fn desktop_layout_message(
     update.push(0);
     update.push(0);
     update.extend_from_slice(&1u16.to_be_bytes());
-    // For -308 the rect header x and y fields carry the new framebuffer size.
+    update.extend_from_slice(&[0; 4]); // server initiated, success
     update.extend_from_slice(&width.to_be_bytes());
     update.extend_from_slice(&height.to_be_bytes());
-    update.extend_from_slice(&0u16.to_be_bytes());
-    update.extend_from_slice(&0u16.to_be_bytes());
     update.extend_from_slice(&(-308i32).to_be_bytes());
     update.push(declared_screens);
     update.extend_from_slice(&[0, 0, 0]); // padding before the screen records
@@ -292,6 +290,150 @@ async fn extended_desktop_size_resizes_framebuffer() {
 
     assert_eq!(session.size(), Some((4, 3)));
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn resize_rejection_and_forwarding_do_not_replace_the_framebuffer() {
+    let (client, mut server) = duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    read_setup(&mut server).await;
+    let session = task.await.unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::Connected { .. })
+    ));
+    assert!(!session.supports_desktop_resize());
+    assert!(session.set_desktop_size(800, 600).await.is_err());
+    server
+        .write_all(&desktop_layout_message(1, 2, 2, &[(7, 0, 0, 2, 2, 9)]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::DesktopLayout { .. })
+    ));
+    assert!(session.supports_desktop_resize());
+    assert!(session.set_desktop_size(8192, 8192).await.is_err());
+    let mut update_request = [0; 10];
+    server.read_exact(&mut update_request).await.unwrap();
+    for status in [3u16, 4, 0] {
+        let peer = async {
+            let mut bytes = [0; 24];
+            server.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(
+                bytes,
+                [
+                    251, 0, 3, 32, 2, 88, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 3, 32, 2, 88, 0, 0, 0, 9
+                ]
+            );
+            let mut response = desktop_layout_message(1, 800, 600, &[(7, 0, 0, 800, 600, 9)]);
+            response[5] = 1;
+            response[6..8].copy_from_slice(&status.to_be_bytes());
+            server.write_all(&response).await.unwrap();
+            server.read_exact(&mut update_request).await.unwrap();
+            if status != 0 {
+                assert_eq!(session.size(), Some((2, 2)));
+                if status == 4 {
+                    assert!(!session.set_desktop_size(1024, 768).await.unwrap());
+                    response[5] = 0;
+                    response[7] = 0;
+                    server.write_all(&response).await.unwrap();
+                    server.read_exact(&mut update_request).await.unwrap();
+                }
+            }
+        };
+        let (accepted, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(session.set_desktop_size(800, 600), peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.unwrap(), status != 3);
+        if status != 3 {
+            assert_eq!(session.size(), Some((800, 600)));
+            assert_eq!(update_request, [3, 0, 0, 0, 0, 0, 3, 32, 2, 88]);
+            assert!(matches!(
+                session.next_event().await,
+                Some(Event::DesktopLayout {
+                    width: 800,
+                    height: 600,
+                    ..
+                })
+            ));
+            server
+                .write_all(&desktop_layout_message(1, 2, 2, &[(7, 0, 0, 2, 2, 9)]))
+                .await
+                .unwrap();
+            assert!(matches!(
+                session.next_event().await,
+                Some(Event::DesktopLayout { .. })
+            ));
+            server.read_exact(&mut update_request).await.unwrap();
+        }
+    }
+    server
+        .write_all(&desktop_layout_message(
+            2,
+            4,
+            2,
+            &[(7, 0, 0, 2, 2, 9), (8, 2, 0, 2, 2, 0)],
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::DesktopLayout { .. })
+    ));
+    assert!(!session.supports_desktop_resize());
+    assert!(session.set_desktop_size(800, 600).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_resize_timeout_allows_manual_retry() {
+    let (client, mut server) = duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    read_setup(&mut server).await;
+    let session = task.await.unwrap();
+    session.next_event().await.unwrap();
+    let mut layout = desktop_layout_message(1, 2, 2, &[(7, 0, 0, 2, 2, 9)]);
+    server.write_all(&layout).await.unwrap();
+    session.next_event().await.unwrap();
+    let mut update = [0; 10];
+    server.read_exact(&mut update).await.unwrap();
+    let wait = async {
+        let mut bytes = [0; 24];
+        server.read_exact(&mut bytes).await.unwrap();
+        layout[5] = 1;
+        layout[7] = 4;
+        server.write_all(&layout).await.unwrap();
+        server.read_exact(&mut update).await.unwrap();
+    };
+    let (first, ()) = tokio::join!(session.set_desktop_size(800, 600), wait);
+    assert!(!first.unwrap());
+    assert_eq!(session.size(), Some((2, 2)));
+    let retry = async {
+        let mut bytes = [0; 24];
+        server.read_exact(&mut bytes).await.unwrap();
+        let mut applied = desktop_layout_message(1, 1024, 768, &[(7, 0, 0, 1024, 768, 9)]);
+        applied[5] = 1;
+        server.write_all(&applied).await.unwrap();
+    };
+    let (second, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(session.set_desktop_size(1024, 768), retry)
+    })
+    .await
+    .unwrap();
+    assert!(second.unwrap());
+    assert_eq!(session.size(), Some((1024, 768)));
 }
 
 #[tokio::test]
