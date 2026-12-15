@@ -19,5 +19,8 @@ tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] 
 [target.'cfg(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "linux", windows))'.dependencies]
 rustix = "1"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [lints.rust]
 unsafe_code = "forbid"

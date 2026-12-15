@@ -760,6 +760,7 @@ struct FrameUpdateChange {
 struct EventReceiver {
     queue: mpsc::Receiver<Event>,
     deferred: Option<Event>,
+    last_delivery: Option<tokio::time::Instant>,
 }
 
 impl EventReceiver {
@@ -770,60 +771,73 @@ impl EventReceiver {
         self.queue.recv().await
     }
 
-    async fn next_display(&mut self, diagnostics: &DiagnosticCounters) -> Option<Event> {
-        let event = self.next().await?;
-        // Leave normal delivery timing alone, including isolated refinements.
-        if self.queue.len() < 3 {
-            return Some(event);
+    async fn next_display(
+        &mut self,
+        diagnostics: &DiagnosticCounters,
+        pace: bool,
+    ) -> Option<Event> {
+        use tokio::time::{Instant, timeout_at};
+        let first = self.next().await?;
+        if !matches!(first, Event::Frame { .. }) {
+            self.last_delivery = None;
+            return Some(first);
         }
-        let Event::Frame {
-            mut sequence,
-            mut rects,
-        } = event
-        else {
-            return Some(event);
-        };
-        let first_sequence = sequence;
-        // Drain a bounded burst. Keep non-frame events in order, especially
-        // resize/layout notifications that change the meaning of coordinates.
-        for _ in 0..EVENT_CHANNEL_CAPACITY - 1 {
-            let Ok(next) = self.queue.try_recv() else {
-                break;
+
+        // Only group rapid live bursts. A first frame, an idle refinement, or
+        // a consumer already paced by its own renderer never waits for a timer.
+        let deadline = self
+            .last_delivery
+            .filter(|last| pace && last.elapsed() < std::time::Duration::from_millis(6))
+            .map(|last| last + std::time::Duration::from_millis(8));
+        // Keep the accumulated damage in the receiver across awaits: cancelling
+        // a foreign-language poll must not consume a partial desktop update.
+        self.deferred = Some(first);
+        let mut following = None;
+        for _ in 1..EVENT_CHANNEL_CAPACITY {
+            let next = match self.queue.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    let Some(end) = deadline.filter(|end| *end > Instant::now()) else {
+                        break;
+                    };
+                    let Ok(Some(event)) = timeout_at(end, self.queue.recv()).await else {
+                        break;
+                    };
+                    event
+                }
+            };
+            let Some(Event::Frame { sequence, rects }) = &mut self.deferred else {
+                unreachable!()
             };
             match next {
                 Event::Frame {
                     sequence: newer,
-                    rects: mut damage,
-                } => {
-                    // Don't turn highly fragmented traffic into an unbounded
-                    // amount of per-delivery region bookkeeping.
-                    if rects.len() + damage.len() > 64 {
-                        self.deferred = Some(Event::Frame {
-                            sequence: newer,
-                            rects: damage,
-                        });
-                        break;
-                    }
-                    for rect in damage.drain(..) {
+                    rects: damage,
+                } if rects.len() + damage.len() <= 64 => {
+                    for rect in damage {
                         if !rects.iter().any(|previous| contains_rect(*previous, rect)) {
                             rects.retain(|previous| !contains_rect(rect, *previous));
                             rects.push(rect);
                         }
                     }
-                    sequence = newer;
+                    *sequence = newer;
+                    if diagnostics.enabled.load(Ordering::Relaxed) {
+                        diagnostics
+                            .coalesced_updates
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                event => {
-                    self.deferred = Some(event);
+                // Never cross a layout, cursor or other non-frame event, or
+                // grow the per-delivery list beyond the existing damage budget.
+                other => {
+                    following = Some(other);
                     break;
                 }
             }
         }
-        if sequence != first_sequence && diagnostics.enabled.load(Ordering::Relaxed) {
-            diagnostics
-                .coalesced_updates
-                .fetch_add(sequence.wrapping_sub(first_sequence), Ordering::Relaxed);
-        }
-        Some(Event::Frame { sequence, rects })
+        self.last_delivery = pace.then(Instant::now);
+        std::mem::replace(&mut self.deferred, following)
     }
 }
 
@@ -1094,6 +1108,7 @@ impl Session {
             events: AsyncMutex::new(EventReceiver {
                 queue: event_rx,
                 deferred: None,
+                last_delivery: None,
             }),
             diagnostics,
             framebuffer,
@@ -1234,10 +1249,15 @@ impl Session {
 
     /// Coalesces queued pixel updates for consumers drawing the latest desktop.
     pub async fn next_display_event(&self) -> Option<Event> {
+        let pace = self.apple_session
+            && self.frame_requests.try_lock().is_ok_and(|requests| {
+                requests.apple_auto_update
+                    && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven
+            });
         self.events
             .lock()
             .await
-            .next_display(&self.diagnostics)
+            .next_display(&self.diagnostics, pace)
             .await
     }
 
@@ -3773,6 +3793,7 @@ mod tests {
         let mut receive = EventReceiver {
             queue,
             deferred: None,
+            last_delivery: None,
         };
         let left = Rect {
             x: 0,
@@ -3806,19 +3827,81 @@ mod tests {
         }
 
         assert_eq!(
-            receive.next_display(&diagnostics).await,
+            receive.next_display(&diagnostics, false).await,
             Some(frame(4, vec![whole, distinct]))
         );
         assert_eq!(diagnostics.snapshot().unwrap().coalesced_updates, 3);
-        assert_eq!(receive.next_display(&diagnostics).await, Some(resize));
         assert_eq!(
-            receive.next_display(&diagnostics).await,
-            Some(frame(5, vec![left]))
+            receive.next_display(&diagnostics, false).await,
+            Some(resize)
         );
         assert_eq!(
-            receive.next_display(&diagnostics).await,
+            receive.next_display(&diagnostics, false).await,
             Some(frame(6, vec![whole]))
         );
+        assert_eq!(diagnostics.snapshot().unwrap().coalesced_updates, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_delivery_groups_bursts_without_stranding_final_damage() {
+        use tokio::time::{Duration, Instant, timeout};
+        let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let diagnostics = DiagnosticCounters::default();
+        let mut rx = EventReceiver {
+            queue,
+            deferred: None,
+            last_delivery: None,
+        };
+        let rect = |x| Rect {
+            x,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let frame = |sequence, rects| Event::Frame { sequence, rects };
+        let start = Instant::now();
+        send.try_send(frame(1, vec![rect(1)])).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(1, vec![rect(1)]))
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        send.try_send(frame(2, vec![rect(2)])).unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(2),
+                rx.next_display(&diagnostics, true)
+            )
+            .await
+            .is_err()
+        );
+        send.try_send(frame(3, vec![rect(3)])).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(3, vec![rect(2), rect(3)]))
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(8));
+
+        // Non-pixel events end a burst immediately without reordering.
+        send.try_send(frame(4, vec![rect(4)])).unwrap();
+        send.try_send(Event::Bell).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(4, vec![rect(4)]))
+        );
+        assert_eq!(rx.next_display(&diagnostics, true).await, Some(Event::Bell));
+        assert_eq!(start.elapsed(), Duration::from_millis(8));
+        send.try_send(frame(5, vec![rect(5)])).unwrap();
+        rx.next_display(&diagnostics, true).await.unwrap();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let idle = Instant::now();
+        send.try_send(frame(6, vec![rect(6)])).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(6, vec![rect(6)]))
+        );
+        assert_eq!(idle.elapsed(), Duration::ZERO);
     }
 
     #[test]
