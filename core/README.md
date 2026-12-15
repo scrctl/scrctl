@@ -24,6 +24,49 @@ This development CLI opens a device session and prints the first decoded BGRA
 frame's dimensions. The Rust session also exposes touch and keyboard methods.
 The iOS crate currently has no UniFFI exports.
 
+## RFB text clipboard
+
+Ordinary VNC sessions advertise Extended Clipboard (`0xc0a1e5ce`) in
+SetEncodings. Until the server advertises text in CAPS, the session uses
+Latin-1 ClientCutText and ServerCutText. Text that cannot be represented is
+rejected before sending. Apple pasteboard integration stays on its own path.
+
+When the peer advertises zero unsolicited bytes, the sender offers text with
+NOTIFY and supplies it on REQUEST. The extension transports UTF-8 text over
+the existing VNC connection. Compressed and expanded payloads are limited
+to 1 MiB each. Turning off automatic sharing revokes outstanding offers.
+Explicit user sends remain available. Images and files are out of scope.
+
+### Interoperability checks (2026-12-15)
+
+For a manual check, run a private loopback-only VNC server on an isolated
+X display. Enable clipboard sharing on a Core session. Send distinct ASCII,
+Latin-1 and Unicode samples in turn via `Session::send_clipboard`, reading
+each back from X11 CLIPBOARD. For the reverse direction, keep a selection
+owner alive until the session receives the matching `Event::Clipboard`.
+Use fresh text in each direction to avoid the echo guard.
+
+- TigerVNC 1.15.0. At `e2e64be`, ASCII and Latin-1 worked both ways and
+  sending Chinese failed locally. At `c446ed8`, the server sent CAPS
+  `0x1f000001` with a zero text limit. ASCII, Latin-1, Chinese and emoji
+  passed in both directions in one session.
+- x11vnc 0.9.17 on Xvfb. Standard CutText carried ASCII in both directions.
+  The first reverse check timed out. Waiting for the first framebuffer and
+  the server's `created selwin` log entry, then waiting another three seconds,
+  yielded two matching events for two successive X11 selections. This does
+  not establish a required delay. Sending Chinese and emoji failed locally
+  on this fallback path as expected.
+- QEMU. The in-memory test `extended_clipboard_qemu_notify_request_and_privacy`
+  exercises the QEMU-style zero limit without PEEK. Separately, macOS GUI
+  build 423 connected over VNC to QEMU 10.0.13 with a Windows guest. With
+  only the QEMU Guest Agent connected, the host received no test text.
+  After hot-adding the qemu-vdagent channel (clipboard enabled, virtio
+  target `com.redhat.spice.0`) and starting Windows SPICE VDAgent, the
+  channel opened without a reboot. ASCII copied from Windows to macOS.
+  Text containing Chinese, an emoji and an accented Latin letter pasted
+  into Notepad, and a Windows edit copied back with identical UTF-8 bytes.
+  This checks the live session only. Cold boot was not exercised.
+
 ## CLI structure
 
 The `scrctl-cli` crate owns the `scrctl` executable, target dispatch,
