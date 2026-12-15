@@ -1,6 +1,6 @@
 //! Native platform boundary for per-session hardware DCT decoding.
 #![allow(unsafe_code)]
-use rfb_codec::dct_backend::{DctBackend, DctJob};
+use rfb_codec::dct_backend::{DctBackend, DctJob, PackedDctJob};
 use std::{
     collections::HashMap as TokenMap,
     ffi::c_void,
@@ -20,7 +20,25 @@ static NEXT_DCT_TOKEN: TokenCounter = TokenCounter::new(1);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scrctl_dct_register(
     ctx: *mut c_void,
-    callbacks: *const DctCallbacks,
+    callbacks: *const DctCallbacks<LegacySubmit>,
+) -> u64 {
+    unsafe { register(ctx, callbacks, Submit::Legacy) }
+}
+
+/// # Safety
+/// Same ownership rules as scrctl_dct_register. The packed callback takes
+/// 76-byte records and a borrowed 64-byte luma quantisation table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scrctl_dct_register_packed(
+    ctx: *mut c_void,
+    callbacks: *const DctCallbacks<PackedSubmit>,
+) -> u64 {
+    unsafe { register(ctx, callbacks, Submit::Packed) }
+}
+unsafe fn register<T: Copy>(
+    ctx: *mut c_void,
+    callbacks: *const DctCallbacks<T>,
+    wrap: fn(T) -> Submit,
 ) -> u64 {
     let (Some(ctx), Some(callbacks)) = (NonNull::new(ctx), unsafe { callbacks.as_ref() }) else {
         return 0;
@@ -36,7 +54,14 @@ pub unsafe extern "C" fn scrctl_dct_register(
         token,
         NativeBackend {
             ctx,
-            callbacks: *callbacks,
+            callbacks: DctCallbacks {
+                begin: callbacks.begin,
+                submit: wrap(callbacks.submit),
+                finish: callbacks.finish,
+                end: callbacks.end,
+                publish: callbacks.publish,
+                destroy: callbacks.destroy,
+            },
             mapped: None,
             len: 0,
         },
@@ -53,11 +78,19 @@ pub extern "C" fn scrctl_dct_discard(token: u64) {
     drop(unused);
 }
 
+type LegacySubmit = unsafe extern "C" fn(*mut c_void, *const DctJob, u32) -> u8;
+type PackedSubmit = unsafe extern "C" fn(*mut c_void, *const PackedDctJob, u32, *const u8) -> u8;
+#[derive(Clone, Copy)]
+enum Submit {
+    Legacy(LegacySubmit),
+    Packed(PackedSubmit),
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct DctCallbacks {
+pub struct DctCallbacks<T> {
     pub begin: unsafe extern "C" fn(*mut c_void, u32, u32) -> *mut u8,
-    pub submit: unsafe extern "C" fn(*mut c_void, *const DctJob, u32) -> u8,
+    pub submit: T,
     pub finish: unsafe extern "C" fn(*mut c_void) -> u8,
     pub end: unsafe extern "C" fn(*mut c_void, u8),
     pub publish: unsafe extern "C" fn(*mut c_void, u64),
@@ -72,7 +105,7 @@ pub(super) fn take(token: u64) -> Option<Box<dyn DctBackend>> {
 }
 struct NativeBackend {
     ctx: NonNull<c_void>,
-    callbacks: DctCallbacks,
+    callbacks: DctCallbacks<Submit>,
     mapped: Option<NonNull<u8>>,
     len: usize,
 }
@@ -94,7 +127,26 @@ impl DctBackend for NativeBackend {
         self.mapped.is_some()
     }
     fn submit(&mut self, jobs: &[DctJob]) -> bool {
-        unsafe { (self.callbacks.submit)(self.ctx.as_ptr(), jobs.as_ptr(), jobs.len() as u32) != 0 }
+        let Submit::Legacy(send) = self.callbacks.submit else {
+            return false;
+        };
+        unsafe { send(self.ctx.as_ptr(), jobs.as_ptr(), jobs.len() as u32) != 0 }
+    }
+    fn supports_packed(&self) -> bool {
+        matches!(self.callbacks.submit, Submit::Packed(_))
+    }
+    fn submit_packed(&mut self, jobs: &[PackedDctJob], q: &[u8; 64]) -> bool {
+        let Submit::Packed(send) = self.callbacks.submit else {
+            return false;
+        };
+        unsafe {
+            send(
+                self.ctx.as_ptr(),
+                jobs.as_ptr(),
+                jobs.len() as u32,
+                q.as_ptr(),
+            ) != 0
+        }
     }
     fn finish(&mut self) -> Option<&mut [u8]> {
         if unsafe { (self.callbacks.finish)(self.ctx.as_ptr()) } == 0 {
@@ -115,5 +167,85 @@ impl DctBackend for NativeBackend {
 impl Drop for NativeBackend {
     fn drop(&mut self) {
         unsafe { (self.callbacks.destroy)(self.ctx.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_backends_receive_only_their_own_job_format() {
+        unsafe extern "C" fn begin(ctx: *mut c_void, _: u32, _: u32) -> *mut u8 {
+            ctx.cast()
+        }
+        unsafe extern "C" fn legacy(_: *mut c_void, jobs: *const DctJob, count: u32) -> u8 {
+            u8::from(count == 1 && unsafe { (*jobs).coeff[0] } == -17)
+        }
+        unsafe extern "C" fn packed(
+            _: *mut c_void,
+            jobs: *const PackedDctJob,
+            count: u32,
+            q: *const u8,
+        ) -> u8 {
+            u8::from(
+                count == 1
+                    && unsafe { (*jobs).dc == -300 && (*jobs).ac[63] == -8 && *q.add(63) == 249 },
+            )
+        }
+        unsafe extern "C" fn finish(_: *mut c_void) -> u8 {
+            1
+        }
+        unsafe extern "C" fn end(_: *mut c_void, _: u8) {}
+        unsafe extern "C" fn publish(_: *mut c_void, _: u64) {}
+        unsafe extern "C" fn destroy(_: *mut c_void) {}
+        let mut pixel = [0u8; 4];
+        let ctx = pixel.as_mut_ptr().cast();
+        let v1 = DctCallbacks {
+            begin,
+            submit: legacy as LegacySubmit,
+            finish,
+            end,
+            publish,
+            destroy,
+        };
+        let v2 = DctCallbacks {
+            begin,
+            submit: packed as PackedSubmit,
+            finish,
+            end,
+            publish,
+            destroy,
+        };
+        for (token, uses_packed) in [
+            (unsafe { scrctl_dct_register(ctx, &v1) }, false),
+            (unsafe { scrctl_dct_register_packed(ctx, &v2) }, true),
+        ] {
+            let mut backend = take(token).unwrap();
+            assert_eq!(backend.supports_packed(), uses_packed);
+            assert!(backend.begin(1, 1));
+            assert_eq!(
+                backend.submit(&[DctJob {
+                    tile: 0,
+                    coeff: [-17; 66]
+                }]),
+                !uses_packed
+            );
+            assert_eq!(
+                backend.submit_packed(
+                    &[PackedDctJob {
+                        tile: 0,
+                        ac: [-8; 64],
+                        dc: -300,
+                        reserved: 0,
+                        chroma: [0; 2]
+                    }],
+                    &[249; 64]
+                ),
+                uses_packed
+            );
+            assert_eq!(backend.finish().unwrap().len(), 4);
+            backend.end(true);
+        }
     }
 }

@@ -363,9 +363,13 @@ impl AdaptiveDctDecoder {
         {
             self.check_format()?;
             self.check_rect(rect)?;
-            if let Some(mut batch) =
-                crate::dct_backend::Batch::start(backend, self.width, self.height)
-            {
+            if let Some(mut batch) = crate::dct_backend::Batch::start(
+                backend,
+                self.width,
+                self.height,
+                &self.quant_y,
+                self.quant_cbcr[0],
+            ) {
                 self.decode_type0_inner::<true>(message, rect, Some(&mut batch))?;
                 return Ok((Some(rect), batch.valid));
             }
@@ -464,6 +468,7 @@ impl AdaptiveDctDecoder {
         let mut planes: Planes = [0; 3 * 64];
         let mut previous_threshold = None;
         let mut last_dct_pixels = [0; TILE_BYTES];
+        let mut pixels_ready = false;
         let mut last_single = [0xFFu8; 4];
         let mut last_a = [0u8; 4];
         let mut last_b = [0u8; 4];
@@ -475,7 +480,7 @@ impl AdaptiveDctDecoder {
             // VNCKit clamps an over-long final run to the remaining tiles.
             let count = count.min((total - tiles_done) as usize);
 
-            for _ in 0..count {
+            for run_index in 0..count {
                 let column = (tiles_done % rect_tiles_x) as usize;
                 let row = (tiles_done / rect_tiles_x) as usize;
                 let tile_x = u32::from(rect.x) / 8 + column as u32;
@@ -590,25 +595,26 @@ impl AdaptiveDctDecoder {
                             threshold,
                         });
                         self.bases.set(index, base);
-                        // New and duplicate type-0 tiles carry only DC chroma.
-                        if ACCEL {
-                            let mut coeff = [0; 66];
-                            for (i, c) in coeff[..64].iter_mut().enumerate() {
-                                *c = planes[i].wrapping_mul(self.quant_y[i] as i16);
-                            }
-                            coeff[64] = planes[64].wrapping_mul(self.quant_cbcr[0] as i16);
-                            coeff[65] = planes[128].wrapping_mul(self.quant_cbcr[0] as i16);
-                            batch.as_mut().unwrap().push(crate::dct_backend::DctJob {
-                                tile: tiles_done,
-                                coeff,
-                            });
+                        if !duplicate {
+                            pixels_ready = false;
+                        }
+                        // Inside a command-5 run the next bit is the next duplicate flag.
+                        // Decode repeated predictors once, including clipped edge tiles.
+                        // A later duplicate after a literal can still render from planes.
+                        if ACCEL
+                            && !duplicate
+                            && !(run_index + 1 < count
+                                && coefficients.ensure(1).is_ok()
+                                && coefficients.window >> 63 != 0)
+                            && planes[1..64].iter().any(|&v| v != 0)
+                        {
+                            batch.as_mut().unwrap().push(tiles_done, &planes);
                             tiles_done += 1;
                             continue;
                         }
-                        // Literal commands preserve the coefficient predictor.
-                        // Keep each destination's independent refinement base.
-                        if !duplicate || previous_threshold.is_none() {
+                        if !pixels_ready {
                             last_dct_pixels = self.idct_tile(&planes, true);
+                            pixels_ready = true;
                         }
                         self.blit_tile(rect, column, row, &last_dct_pixels);
                     }
@@ -627,47 +633,23 @@ impl AdaptiveDctDecoder {
         }
         if ACCEL {
             let batch = batch.unwrap();
-            let copies = std::mem::take(&mut batch.copies);
-            // Flush before taking jobs; finish needs the pending suffix as well.
-            if let Some((hardware_jobs, mapped)) = batch.finish() {
-                let mut start = 0u32;
-                // GPU wrote all command-5 tiles. Fill only intervening spans with software pixels.
-                for job in hardware_jobs {
-                    copy_tile_span(
-                        &self.framebuffer,
-                        mapped,
-                        start,
-                        job.tile,
-                        self.width,
-                        self.height,
-                    );
-                    start = job.tile + 1;
-                }
-                copy_tile_span(
-                    &self.framebuffer,
-                    mapped,
-                    start,
-                    total,
-                    self.width,
-                    self.height,
-                );
-                for (source, destination) in copies {
-                    copy_native_tile(mapped, source, destination, self.width, self.height);
-                }
-                self.framebuffer.copy_from_slice(mapped);
-                batch.valid = true;
-            } else {
-                for job in &batch.jobs {
-                    let c = &job.coeff;
-                    let y = idct_block(c[..64].try_into().unwrap());
-                    let tile = constant_chroma_tile(&y, idct_dc(c[64]), idct_dc(c[65]));
-                    self.blit_tile(
-                        rect,
-                        (job.tile % rect_tiles_x) as usize,
-                        (job.tile / rect_tiles_x) as usize,
-                        &tile,
-                    );
-                }
+            self.finish_batch(batch, rect, total, rect_tiles_x)?;
+        }
+        Ok(())
+    }
+
+    fn finish_batch(
+        &mut self,
+        batch: &mut crate::dct_backend::Batch<'_>,
+        rect: Rect,
+        total: u32,
+        rect_tiles_x: u32,
+    ) -> Result<(), DecodeError> {
+        let copies = std::mem::take(&mut batch.copies);
+        let jobs = std::mem::take(&mut batch.recovery);
+        if let Some(mapped) = batch.finish() {
+            if jobs.is_empty() {
+                // All pixels already live on the CPU. Publish once without reading back.
                 for (source, destination) in copies {
                     copy_native_tile(
                         &mut self.framebuffer,
@@ -677,6 +659,71 @@ impl AdaptiveDctDecoder {
                         self.height,
                     );
                 }
+                mapped.copy_from_slice(&self.framebuffer);
+            } else {
+                // A contiguous readback is cheaper than thousands of small
+                // alternating transfers when the frame contains sparse fills.
+                if jobs.len() != total as usize {
+                    let mut start = 0;
+                    for &(tile, _) in &jobs {
+                        if start != tile {
+                            copy_tile_span(
+                                &self.framebuffer,
+                                mapped,
+                                start,
+                                tile,
+                                self.width,
+                                self.height,
+                            );
+                        }
+                        start = tile + 1;
+                    }
+                    copy_tile_span(
+                        &self.framebuffer,
+                        mapped,
+                        start,
+                        total,
+                        self.width,
+                        self.height,
+                    );
+                }
+                for (source, destination) in copies {
+                    copy_native_tile(mapped, source, destination, self.width, self.height);
+                }
+                self.framebuffer.copy_from_slice(mapped);
+            }
+            batch.valid = true;
+        } else {
+            // Only full desktop updates reach this path, so tile and base
+            // indices coincide. AC values are signed bytes in the bitstream.
+            for (tile, dc) in jobs {
+                let base = self
+                    .bases
+                    .get(tile as usize)
+                    .ok_or(DecodeError::InvalidData(
+                        "missing adaptive DCT recovery base",
+                    ))?;
+                let mut values = [0; 192];
+                for (v, &y) in values[..64].iter_mut().zip(&base.y) {
+                    *v = i16::from(y);
+                }
+                [values[0], values[64], values[128]] = dc;
+                let pixels = self.idct_tile(&values, true);
+                self.blit_tile(
+                    rect,
+                    (tile % rect_tiles_x) as usize,
+                    (tile / rect_tiles_x) as usize,
+                    &pixels,
+                );
+            }
+            for (source, destination) in copies {
+                copy_native_tile(
+                    &mut self.framebuffer,
+                    source,
+                    destination,
+                    self.width,
+                    self.height,
+                );
             }
         }
         Ok(())
@@ -2319,6 +2366,7 @@ mod tests {
         struct Backend {
             frame: Vec<u8>,
             submitted: Vec<usize>,
+            packed: bool,
             fail_last: bool,
             valid: Option<bool>,
         }
@@ -2327,19 +2375,49 @@ mod tests {
                 self.frame = vec![0x42; usize::from(w) * usize::from(h) * 4];
                 true
             }
+            fn supports_packed(&self) -> bool {
+                self.packed
+            }
+            fn submit_packed(
+                &mut self,
+                jobs: &[crate::dct_backend::PackedDctJob],
+                q: &[u8; 64],
+            ) -> bool {
+                assert!(self.packed);
+                let decoded: Vec<_> = jobs
+                    .iter()
+                    .map(|j| {
+                        let mut coeff = [0; 66];
+                        for i in 0..64 {
+                            let v = if i == 0 { j.dc } else { i16::from(j.ac[i]) };
+                            coeff[i] = v.wrapping_mul(i16::from(q[i]));
+                        }
+                        coeff[64..].copy_from_slice(&j.chroma);
+                        DctJob {
+                            tile: j.tile,
+                            coeff,
+                        }
+                    })
+                    .collect();
+                self.submit(&decoded)
+            }
             fn submit(&mut self, jobs: &[DctJob]) -> bool {
                 self.submitted.push(jobs.len());
                 if self.fail_last && self.submitted.len() == 2 {
                     return false;
                 }
                 for job in jobs {
+                    let c = &job.coeff;
+                    let y = idct_block(c[..64].try_into().unwrap());
+                    let pixels = constant_chroma_tile(&y, idct_dc(c[64]), idct_dc(c[65]));
                     let x = job.tile as usize % COLUMNS * 8;
                     let y = job.tile as usize / COLUMNS * 8;
                     for row in y..(y + 8).min(usize::from(HEIGHT)) {
-                        for column in x..(x + 8).min(usize::from(WIDTH)) {
-                            let offset = (row * usize::from(WIDTH) + column) * 4;
-                            self.frame[offset..offset + 4].copy_from_slice(&[120, 120, 120, 255]);
-                        }
+                        let bytes = (usize::from(WIDTH) - x).min(8) * 4;
+                        let offset = (row * usize::from(WIDTH) + x) * 4;
+                        let from = (row - y) * 32;
+                        self.frame[offset..offset + bytes]
+                            .copy_from_slice(&pixels[from..from + bytes]);
                     }
                 }
                 true
@@ -2352,50 +2430,69 @@ mod tests {
             }
             fn publish(&mut self, _: u64) {}
         }
-        let mut commands = Bits::new();
-        let mut coefficients = Bits::new();
-        push_skip_bit(&mut commands);
-        let dct_tiles = TILES - 4;
-        let mut remaining = dct_tiles;
-        while remaining > 0 {
-            let count = remaining.min(144);
-            push_command(&mut commands, 5, count);
-            remaining -= count;
-        }
-        push_dc_tile(&mut coefficients, 4);
-        for _ in 1..dct_tiles {
-            coefficients.push_bit(true);
-        }
-        push_command(&mut commands, 1, 1);
-        push_command(&mut commands, 0, 1);
-        push_command(&mut commands, 1, 1);
-        push_command(&mut commands, 2, 1);
-        let message = make_type0(&commands, &coefficients);
-        let bounds = rect(WIDTH, HEIGHT);
-        let new_decoder = || AdaptiveDctDecoder::new(WIDTH, HEIGHT, PixelFormat::bgra8888());
-        let mut reference = new_decoder();
-        reference.decode_message(&message, bounds).unwrap();
-        for fail_last in [false, true] {
-            let mut backend = Backend {
-                frame: vec![],
-                submitted: vec![],
-                fail_last,
-                valid: None,
-            };
-            let mut decoder = new_decoder();
-            let (_, native) = decoder
-                .decode_with_backend(&message, bounds, &mut backend)
-                .unwrap();
-            assert_eq!(backend.submitted, [8192, dct_tiles - 8192]);
-            assert_eq!(native, !fail_last);
-            assert_eq!(backend.valid, Some(native));
-            assert!(decoder.framebuffer() == reference.framebuffer());
-            if native {
-                assert!(backend.frame == reference.framebuffer());
+        for simple in [false, true] {
+            let mut commands = Bits::new();
+            let mut coefficients = Bits::new();
+            push_skip_bit(&mut commands);
+            let dct_tiles = TILES - 4;
+            let mut remaining = dct_tiles;
+            while remaining > 0 {
+                let count = remaining.min(144);
+                push_command(&mut commands, 5, count);
+                remaining -= count;
+            }
+            // A clipped right edge may predict a full tile on the next row.
+            // Include predictors outside i8 for late-failure reconstruction.
+            for t in 0..dct_tiles {
+                if t == 0 || simple && t % 7 == 0 {
+                    push_dc_tile(&mut coefficients, 4);
+                } else if simple || t == COLUMNS || t == COLUMNS + 1 {
+                    coefficients.push_bit(true);
+                } else {
+                    coefficients.push(0, 3);
+                    push_dc_rice(&mut coefficients, 1);
+                    push_dc_rice(&mut coefficients, 2);
+                    push_dc_rice(&mut coefficients, 1);
+                    coefficients.push(0b010, 3);
+                    coefficients.push(0b0010, 4);
+                }
+            }
+            push_command(&mut commands, 1, 1);
+            push_command(&mut commands, 0, 1);
+            push_command(&mut commands, 1, 1);
+            push_command(&mut commands, 2, 1);
+            let message = make_type0(&commands, &coefficients);
+            let bounds = rect(WIDTH, HEIGHT);
+            let new_decoder = || AdaptiveDctDecoder::new(WIDTH, HEIGHT, PixelFormat::bgra8888());
+            let mut reference = new_decoder();
+            reference.decode_message(&message, bounds).unwrap();
+            for (packed, fail_last) in [(true, false), (true, true), (false, false), (false, true)]
+            {
+                let mut backend = Backend {
+                    frame: vec![],
+                    submitted: vec![],
+                    packed,
+                    fail_last,
+                    valid: None,
+                };
+                let mut decoder = new_decoder();
+                let (_, native) = decoder
+                    .decode_with_backend(&message, bounds, &mut backend)
+                    .unwrap();
+                if simple {
+                    assert!(backend.submitted.is_empty());
+                } else {
+                    assert_eq!(backend.submitted, [8192, dct_tiles - 4 - 8192]);
+                }
+                assert_eq!(native, simple || !fail_last);
+                assert_eq!(backend.valid, Some(native));
+                assert!(decoder.framebuffer() == reference.framebuffer());
+                if native {
+                    assert!(backend.frame == reference.framebuffer());
+                }
             }
         }
     }
-
     #[test]
     fn duplicate_command_copies_the_previous_tile() {
         let mut commands = Bits::new();
