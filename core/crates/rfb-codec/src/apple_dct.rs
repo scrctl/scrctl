@@ -1687,15 +1687,18 @@ fn constant_chroma_tile(y: &[u8; 64], cb: u8, cr: u8) -> [u8; TILE_BYTES] {
     let blue = round(cb * FLOAT2FIXED_1_772);
     let green = round(cr * -FLOAT2FIXED_0_71414 + ((cb * -FLOAT2FIXED_0_34414) & !0xFFFF));
     let red = round(cr * FLOAT2FIXED_1_402);
+    // Each rounded offset fits in -227..=225. At most one term is non-zero,
+    // so the two saturating byte operations exactly implement clamp(Y + offset).
+    let adjust = |luma: u8, offset: i16| {
+        luma.saturating_add(offset.max(0) as u8)
+            .saturating_sub((-offset).max(0) as u8)
+    };
     let mut tile = [0; TILE_BYTES];
-    for (pixel, &luma) in tile.as_chunks_mut::<4>().0.iter_mut().zip(y) {
-        let luma = i16::from(luma);
-        *pixel = [
-            (luma + blue).clamp(0, 255) as u8,
-            (luma + green).clamp(0, 255) as u8,
-            (luma + red).clamp(0, 255) as u8,
-            255,
-        ];
+    for i in 0..TILE_PIXELS {
+        tile[4 * i] = adjust(y[i], blue);
+        tile[4 * i + 1] = adjust(y[i], green);
+        tile[4 * i + 2] = adjust(y[i], red);
+        tile[4 * i + 3] = 255;
     }
     tile
 }
@@ -2254,13 +2257,15 @@ mod tests {
     }
 
     #[test]
-    fn constant_chroma_matches_scalar_at_rounding_and_saturation_boundaries() {
-        let y = std::array::from_fn(|i| (i as u8).wrapping_mul(37));
-        for cb in 0..=255 {
-            for cr in 0..=255 {
-                let tile = constant_chroma_tile(&y, cb, cr);
-                for (&luma, pixel) in y.iter().zip(tile.as_chunks::<4>().0) {
-                    assert_eq!(*pixel, ycbcr_to_bgra(luma, cb, cr));
+    fn constant_chroma_matches_scalar_for_every_y_cb_cr_triple() {
+        for start in [0, 64, 128, 192] {
+            let y = std::array::from_fn(|i| start + i as u8);
+            for cb in 0..=255 {
+                for cr in 0..=255 {
+                    let tile = constant_chroma_tile(&y, cb, cr);
+                    for (&luma, pixel) in y.iter().zip(tile.as_chunks::<4>().0) {
+                        assert_eq!(*pixel, ycbcr_to_bgra(luma, cb, cr));
+                    }
                 }
             }
         }
