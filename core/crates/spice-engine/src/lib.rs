@@ -41,6 +41,9 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 mod agent;
 mod control;
+mod playback;
+mod transfer;
+pub use playback::AudioPacket;
 mod main_channel;
 use main_channel::MouseNegotiation;
 async fn attach(
@@ -77,18 +80,26 @@ async fn attach(
     if !channels.contains(&(2, 0)) {
         return Err(Error::Protocol);
     }
-    let display = ep.link(session, 2, 0).await?;
-    // Prefer raw updates until compressed paths have passed end-to-end tests.
+    let display = attach_display(ep, session, 0).await?;
+    Ok((main, display, session, channels, mouse))
+}
+async fn attach_display(ep: &Endpoint, session: u32, channel: u8) -> Result<Channel> {
+    let display = ep.link(session, 2, channel).await?;
+    // AUTO_LZ lets the server choose between LZ and QUIC without a shared GLZ dictionary.
     if display.compression {
-        display.send(103, &[1]).await?;
+        display.send(103, &[3]).await?;
     }
     let mut init = [0u8; 14];
     init[10..].copy_from_slice(&(1024 * 1024i32).to_le_bytes());
+    // Independent channel caches must not alias.
+    init[0] = channel;
+    init[9] = channel;
     display.send(101, &init).await?;
-    Ok((main, display, session, channels, mouse))
+    Ok(display)
 }
 
 mod cursor;
+mod desktop;
 mod display;
 mod input;
 use input::Input;
@@ -110,6 +121,7 @@ pub enum Event {
     Agent {
         clipboard: bool,
         resize: bool,
+        upload: bool,
     },
     Clipboard(String),
     MouseMode {
@@ -120,16 +132,20 @@ pub enum Event {
     Disconnected(Error),
 }
 pub struct Session {
-    display: Arc<Mutex<display::Display>>,
+    display: Arc<Mutex<desktop::Desktop>>,
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
     input: Option<mpsc::Sender<Input>>,
     mode_requests: mpsc::Sender<bool>,
     agent_commands: mpsc::Sender<control::Request>,
     control: Arc<control::Control>,
+    audio: Option<playback::Audio>,
     worker: tokio::task::JoinHandle<()>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
         self.worker.abort();
     }
 }
@@ -157,7 +173,11 @@ impl Session {
     }
     async fn start(ep: Endpoint, view_only: bool) -> Result<Self> {
         let (mut main, mut video, id, list, mut mouse) = attach(&ep, view_only).await?;
-        if list.iter().any(|&(kind, n)| kind == 2 && n != 0) {
+        let ids: std::collections::BTreeSet<_> = list
+            .iter()
+            .filter_map(|&(k, n)| (k == 2).then_some(n))
+            .collect();
+        if ids.len() > 8 {
             return Err(Error::Unsupported(2));
         }
         let mut state = display::Display::default();
@@ -167,24 +187,32 @@ impl Session {
                 break (w, h);
             }
         };
-        let display = Arc::new(Mutex::new(state));
+        let display = Arc::new(Mutex::new(desktop::Desktop::new(state)));
         let (tx, rx) = mpsc::channel(32);
         emit(&tx, Event::Connected(w, h)).await?;
         let mut tasks = JoinSet::<Result<()>>::new();
         let input = if !view_only && list.contains(&(3, 0)) {
             let ch = ep.link(id, 3, 0).await?;
             let (itx, irx) = mpsc::channel(64);
-            tasks.spawn(input::run(ch, irx, mouse.motion.clone()));
+            tasks.spawn(input::run(ch, irx, mouse.motion.clone(), display.clone()));
             Some(itx)
         } else {
             None
         };
-        if list.contains(&(4, 0)) {
-            tasks.spawn(cursor::run(
-                ep.link(id, 4, 0).await?,
-                tx.clone(),
-                mouse.motion.clone(),
-            ));
+        let mut videos = vec![(0, video)];
+        for &n in &ids {
+            if n != 0 {
+                videos.push((n, attach_display(&ep, id, n).await?));
+            }
+            if list.contains(&(4, n)) {
+                tasks.spawn(cursor::run(
+                    ep.link(id, 4, n).await?,
+                    tx.clone(),
+                    mouse.motion.clone(),
+                    display.clone(),
+                    n,
+                ));
+            }
         }
         let (mode_requests, mut changes) = mpsc::channel(4);
         let (agent_commands, mut requests) = mpsc::channel(8);
@@ -201,6 +229,7 @@ impl Session {
                 Event::Agent {
                     clipboard: status.clipboard,
                     resize: status.resize,
+                    upload: status.upload,
                 },
             )
             .await?;
@@ -215,6 +244,10 @@ impl Session {
                     loop {
                         tokio::select! {
                             result = &mut packet => break result?,
+                            _ = mouse.agent.upload_timeout() => {
+                                mouse.agent.expire_upload();
+                                mouse.flush(&writer).await?;
+                            }
                             request = requests.recv() => {
                                 bridge.apply(&mut mouse.agent, request.ok_or(Error::Closed)?);
                                 mouse.flush(&writer).await?;
@@ -229,6 +262,7 @@ impl Session {
                     }
                 };
                 let old = mouse.agent.status();
+                bridge.prune_resize(&mut mouse.agent)?;
                 mouse.handle(&main, kind, &b).await?;
                 if interactive {
                     bridge.update(&mut mouse.agent)?;
@@ -239,6 +273,7 @@ impl Session {
                             Event::Agent {
                                 clipboard: status.clipboard,
                                 resize: status.resize,
+                                upload: status.upload,
                             },
                         )
                         .await?;
@@ -252,22 +287,35 @@ impl Session {
                 }
             }
         });
-        let outgoing = tx.clone();
-        let surface = display.clone();
-        let changes = control.clone();
-        tasks.spawn(async move {
-            loop {
-                let (kind, b) = video.next().await?;
-                let event = surface
-                    .lock()
-                    .map_err(|_| Error::Closed)?
-                    .message(kind, &b)?;
-                if let Some(e) = event {
-                    changes.display(&e)?;
-                    emit(&outgoing, e).await?;
+        // Serialize layout, damage and publication in the same order across channels.
+        let paint = Arc::new(tokio::sync::Mutex::new(()));
+        for (n, mut video) in videos {
+            let outgoing = tx.clone();
+            let surface = display.clone();
+            let changes = control.clone();
+            let paint = paint.clone();
+            tasks.spawn(async move {
+                loop {
+                    let (kind, b) = video.next().await?;
+                    let _order = paint.lock().await;
+                    let events = surface
+                        .lock()
+                        .map_err(|_| Error::Closed)?
+                        .message(n, kind, &b)?;
+                    for event in events {
+                        // Surface destruction precedes recreation. Zero is not
+                        // a valid desktop geometry for the native renderers.
+                        if matches!(event, Event::Resized(0, _) | Event::Layout(0, _, _)) {
+                            continue;
+                        }
+                        changes.display(&event)?;
+                        emit(&outgoing, event).await?;
+                    }
                 }
-            }
-        });
+            });
+        }
+        let audio = list.contains(&(5, 0)).then(|| playback::Audio::new(ep, id));
+        let audio_stop = audio.clone();
         let closer = control.clone();
         let worker = tokio::spawn(async move {
             let reason = match tasks.join_next().await {
@@ -275,6 +323,9 @@ impl Session {
                 _ => Error::Closed,
             };
             closer.close();
+            if let Some(audio) = audio_stop {
+                audio.stop();
+            }
             tasks.shutdown().await;
             let _ = emit(&tx, Event::Disconnected(reason)).await;
         });
@@ -285,23 +336,25 @@ impl Session {
             mode_requests,
             control,
             agent_commands,
+            audio,
             worker,
         })
     }
     pub fn disconnect(&self) {
         self.control.close();
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
         self.worker.abort();
     }
     pub async fn next_event(&self) -> Option<Event> {
         self.events.lock().await.recv().await
     }
     pub fn size(&self) -> Option<(u16, u16)> {
-        let display = self.display.lock().ok()?;
-        let f = display.frame.as_ref()?;
-        Some((f.width(), f.height()))
+        self.display.lock().ok()?.size()
     }
     pub fn copy_region(&self, rect: Rect, scale: u16) -> Option<Vec<u8>> {
-        rfb_codec::copy_region_scaled_from(self.display.lock().ok()?.frame.as_ref()?, rect, scale)
+        self.display.lock().ok()?.copy_region(rect, scale)
     }
     async fn send(&self, msg: Input) -> Result<()> {
         self.input
@@ -336,9 +389,9 @@ impl Session {
         self.send(Input::Pointer(mask, x, y)).await
     }
     pub async fn send_scroll(&self, x: u16, y: u16, dx: i32, dy: i32) -> Result<()> {
-        if (dx != 0 && dy == 0) || dy.unsigned_abs() > 128 {
+        if dx.unsigned_abs() > 128 || dy.unsigned_abs() > 128 {
             return Err(Error::Input);
         }
-        self.send(Input::Wheel(dy, x, y)).await
+        self.send(Input::Wheel(dx, dy, x, y)).await
     }
 }

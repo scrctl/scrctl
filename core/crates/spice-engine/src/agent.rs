@@ -1,11 +1,11 @@
 //! Main-channel vdagent protocol. All integers are little-endian. The SPICE
 //! server removes VDIChunkHeader, so a stream starts at VDAgentMessage.
 //! See spice-protocol/spice/vd_agent.h and spice-gtk/src/channel-main.c.
-use super::{Error, Result, u32_at};
+use super::{Error, Result, transfer, u32_at};
 use std::collections::VecDeque;
 
-const HEADER: usize = 20;
-const CHUNK: usize = 2048; // VD_AGENT_MAX_DATA_SIZE
+pub(super) const HEADER: usize = 20;
+pub(super) const CHUNK: usize = 2048; // VD_AGENT_MAX_DATA_SIZE
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_BODY: usize = MAX_TEXT + 8; // selection and type
 
@@ -26,6 +26,8 @@ const CAP_DEMAND: u32 = 1 << 5;
 const CAP_SELECTION: u32 = 1 << 6;
 const CAP_CRLF: u32 = 1 << 9;
 const CAP_MAX_CLIPBOARD: u32 = 1 << 10;
+const CAP_XFER_DISABLED: u32 = 1 << 13;
+const CAP_XFER_DETAILED_ERRORS: u32 = 1 << 14;
 const CAP_NO_RELEASE_ON_REGRAB: u32 = 1 << 16;
 const CAP_GRAB_SERIAL: u32 = 1 << 17;
 const OUR_CAPS: u32 = CAP_MOUSE
@@ -33,6 +35,7 @@ const OUR_CAPS: u32 = CAP_MOUSE
     | CAP_REPLY
     | CAP_DEMAND
     | CAP_SELECTION
+    | CAP_XFER_DETAILED_ERRORS
     | CAP_NO_RELEASE_ON_REGRAB
     | CAP_GRAB_SERIAL;
 
@@ -42,6 +45,18 @@ pub struct Status {
     pub connected: bool,
     pub clipboard: bool,
     pub resize: bool,
+    /// No positive upload capability exists. START still needs guest permission.
+    pub upload: bool,
+}
+
+pub(super) fn packet(kind: u32, data: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEADER + data.len());
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend(kind.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend((data.len() as u32).to_le_bytes());
+    bytes.extend(data);
+    bytes
 }
 
 struct Pending {
@@ -67,6 +82,7 @@ pub(super) struct Agent {
     last_received: Option<String>,
     resize_sent: bool,
     resize_reply: Option<bool>,
+    transfer: transfer::Transfer,
 }
 
 impl Agent {
@@ -75,6 +91,10 @@ impl Agent {
             connected: self.connected,
             clipboard: self.caps & CAP_DEMAND != 0,
             resize: self.caps & CAP_MONITORS != 0,
+            upload: self.connected
+                && self.caps != 0
+                && self.caps & CAP_XFER_DISABLED == 0
+                && !self.transfer.disabled,
         }
     }
 
@@ -129,12 +149,7 @@ impl Agent {
         {
             return Err(Error::Input);
         }
-        let mut bytes = Vec::with_capacity(HEADER + data.len());
-        bytes.extend(1u32.to_le_bytes());
-        bytes.extend(kind.to_le_bytes());
-        bytes.extend(0u64.to_le_bytes());
-        bytes.extend((data.len() as u32).to_le_bytes());
-        bytes.extend(data);
+        let bytes = packet(kind, data);
         self.outgoing.push_back(Pending {
             kind,
             bytes,
@@ -150,7 +165,11 @@ impl Agent {
         if self.tokens == 0 {
             return None;
         }
-        let msg = self.outgoing.front_mut()?;
+        let Some(msg) = self.outgoing.front_mut() else {
+            let data = self.transfer.next_packet()?;
+            self.tokens -= 1;
+            return Some((107, data));
+        };
         let end = (msg.offset + CHUNK).min(msg.bytes.len());
         let data = msg.bytes[msg.offset..end].to_vec();
         self.tokens -= 1;
@@ -210,6 +229,9 @@ impl Agent {
                     self.serial = 0;
                 }
                 self.caps = caps;
+                if !self.status().upload {
+                    self.transfer.abort(Error::Input);
+                }
                 if request {
                     self.announce(false)?;
                 }
@@ -217,6 +239,7 @@ impl Agent {
                     self.queue(MAX_CLIPBOARD, &(MAX_TEXT as u32).to_le_bytes())?;
                 }
             }
+            transfer::STATUS => self.transfer.status(data)?,
             REPLY if self.resize_sent && u32_at(data, 0)? == MONITORS => {
                 // vdagentd can acknowledge reception before the display changes.
                 self.resize_reply = Some(u32_at(data, 4)? == 1);
@@ -228,6 +251,32 @@ impl Agent {
             _ => (),
         }
         Ok(())
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        cmd: transfer::Command,
+        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+    ) {
+        if self.status().upload {
+            self.transfer.apply(cmd, reply);
+        } else {
+            let _ = reply.send(Err(Error::Input));
+        }
+    }
+
+    pub(super) async fn upload_timeout(&mut self) {
+        self.transfer.timeout().await;
+    }
+
+    pub(super) fn expire_upload(&mut self) {
+        self.transfer.abort(Error::Timeout);
+    }
+
+    pub(super) fn cancel_resize(&mut self) {
+        self.outgoing.retain(|p| p.kind != MONITORS);
+        self.resize_sent = false;
+        self.resize_reply = None;
     }
 
     pub(super) fn resize(&mut self, width: u16, height: u16) -> Result<()> {
@@ -463,7 +512,8 @@ mod tests {
             Status {
                 connected: true,
                 clipboard: true,
-                resize: true
+                resize: true,
+                upload: true,
             }
         );
         assert_eq!(data(&mut a), message(CAPS, &words(&[0, OUR_CAPS])));
@@ -569,6 +619,15 @@ mod tests {
         assert!(a.next_packet().is_none());
     }
 
+    #[test]
+    fn cancelled_request_is_not_sent_when_credit_returns() {
+        let mut a = connected(CAP_MONITORS, 1);
+        a.tokens = 0;
+        a.resize(800, 600).unwrap();
+        a.cancel_resize();
+        a.tokens = 1;
+        assert!(a.next_packet().is_none());
+    }
     #[test]
     fn resize_requires_support_and_only_a_monitor_reply_acknowledges_it() {
         assert!(connected(0, 1).resize(800, 600).is_err());

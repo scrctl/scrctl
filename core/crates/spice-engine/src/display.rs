@@ -8,6 +8,8 @@ mod jpeg;
 mod lz;
 #[path = "quic.rs"]
 mod quic;
+#[path = "stream.rs"]
+mod stream;
 use super::*;
 use rfb_codec::Framebuffer;
 
@@ -35,19 +37,88 @@ fn rect(b: &[u8], off: usize, w: u16, h: u16) -> Result<Rect> {
         height: bottom - y,
     })
 }
+// Keep the original clip for video. A sized frame may have a different
+// destination from STREAM_CREATE and must intersect the clip anew.
+enum Clip {
+    All,
+    Rects(Vec<Rect>),
+}
+
+impl Clip {
+    fn parse(b: &[u8], at: usize, w: u16, h: u16) -> Result<(Self, usize)> {
+        match b.get(at) {
+            Some(0) => Ok((Self::All, at + 1)),
+            Some(1) => {
+                let n = u32_at(b, at + 1)? as usize;
+                if n > 4096 {
+                    return Err(Error::Protocol);
+                }
+                let rects = (0..n)
+                    .map(|i| rect(b, at + 5 + 16 * i, w, h))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((Self::Rects(rects), at + 5 + 16 * n))
+            }
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    fn visible(&self, dst: Rect, w: u16, h: u16) -> Result<Vec<Rect>> {
+        let Self::Rects(rects) = self else {
+            return Ok(vec![dst]);
+        };
+        let mut clips = Vec::new();
+        let mut budget = 2 * usize::from(w) * usize::from(h);
+        for clip in rects {
+            let x = clip.x.max(dst.x);
+            let y = clip.y.max(dst.y);
+            let width = (clip.x + clip.width)
+                .min(dst.x + dst.width)
+                .saturating_sub(x);
+            let height = (clip.y + clip.height)
+                .min(dst.y + dst.height)
+                .saturating_sub(y);
+            if width > 0 && height > 0 {
+                budget = budget
+                    .checked_sub(usize::from(width) * usize::from(height))
+                    .ok_or(Error::Protocol)?;
+                clips.push(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+        Ok(clips)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Display {
     pub frame: Option<Framebuffer>,
     seq: u64,
     images: draw_image::Images,
+    streams: stream::Streams,
 }
 
 impl Display {
     pub fn message(&mut self, id: u16, b: &[u8]) -> Result<Option<Event>> {
         self.images.invalidate(id, b)?;
         match id {
-            102 | 105..=108 | 126 => return Ok(None),
+            102 | 105..=108 => return Ok(None),
+            125 => {
+                self.streams.destroy(b)?;
+                return Ok(None);
+            }
+            126 => {
+                if !b.is_empty() {
+                    return Err(Error::Protocol);
+                }
+                self.streams.clear();
+                return Ok(None);
+            }
             103 => {
+                self.streams.clear();
                 self.frame = None;
                 return Ok(None);
             }
@@ -61,11 +132,13 @@ impl Display {
                 let w = small(b, 4)?;
                 let h = small(b, 8)?;
                 bounds(w, h)?;
+                self.streams.clear();
                 self.frame = Some(Framebuffer::new(w, h));
                 return Ok(Some(Event::Resized(w, h)));
             }
             315 => {
                 if u32_at(b, 0)? == 0 {
+                    self.streams.clear();
                     self.frame = None;
                 }
                 return Ok(None);
@@ -74,6 +147,10 @@ impl Display {
         }
         let f = self.frame.as_mut().ok_or(Error::Protocol)?;
         let (w, h) = (f.width(), f.height());
+        if matches!(id, 122..=124 | 316) {
+            let clips = self.streams.handle(f, id, b)?;
+            return Ok(self.publish(clips));
+        }
         if id == 317 {
             let count = u16_at(b, 0)? as usize;
             if count > 64 || b.len() != 4 + 28 * count {
@@ -114,47 +191,17 @@ impl Display {
             return Err(Error::Unsupported(id));
         }
         let dst = rect(b, 4, w, h)?;
-        let (p, clips) = match b.get(20) {
-            Some(0) => (21, vec![dst]),
-            Some(1) => {
-                let n = u32_at(b, 21)? as usize;
-                if n > 4096 {
-                    return Err(Error::Protocol);
-                }
-                let mut clips = Vec::new();
-                let mut budget = 2 * w as usize * h as usize;
-                for i in 0..n {
-                    let clip = rect(b, 25 + 16 * i, w, h)?;
-                    let x = clip.x.max(dst.x);
-                    let y = clip.y.max(dst.y);
-                    let width = (clip.x + clip.width)
-                        .min(dst.x + dst.width)
-                        .saturating_sub(x);
-                    let height = (clip.y + clip.height)
-                        .min(dst.y + dst.height)
-                        .saturating_sub(y);
-                    if width > 0 && height > 0 {
-                        budget = budget
-                            .checked_sub(width as usize * height as usize)
-                            .ok_or(Error::Protocol)?;
-                        clips.push(Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        });
-                    }
-                }
-                (25 + 16 * n, clips)
-            }
-            _ => return Err(Error::Protocol),
-        };
+        let (clip, p) = Clip::parse(b, 20, w, h)?;
+        let clips = clip.visible(dst, w, h)?;
         draw::paint(f, &mut self.images, id, b, p, dst, &clips)?;
+        Ok(self.publish(clips))
+    }
+    fn publish(&mut self, clips: Vec<Rect>) -> Option<Event> {
         if clips.is_empty() {
-            return Ok(None);
+            return None;
         }
         self.seq += 1;
-        Ok(Some(Event::Frame(self.seq, clips)))
+        Some(Event::Frame(self.seq, clips))
     }
 }
 #[cfg(test)]

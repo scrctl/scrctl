@@ -5,6 +5,7 @@ use std::{sync::Mutex, time::Duration};
 use tokio::sync::oneshot;
 
 pub(super) enum Command {
+    Upload(super::transfer::Command),
     Sharing(bool),
     Send(String, bool),
     Request,
@@ -47,6 +48,14 @@ impl Control {
         Ok(())
     }
 
+    pub(super) fn prune_resize(&self, agent: &mut Agent) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Closed)?;
+        if !state.can_resize() || !state.pending.as_ref().is_some_and(|(_, r)| !r.is_closed()) {
+            state.finish(false);
+            agent.cancel_resize();
+        }
+        Ok(())
+    }
     pub(super) fn display(&self, event: &Event) -> Result<()> {
         if !matches!(event, Event::Resized(..) | Event::Layout(..)) {
             return Ok(());
@@ -84,6 +93,7 @@ impl Control {
             return;
         }
         let result = match command {
+            Command::Upload(cmd) => return agent.upload(cmd, reply),
             Command::Sharing(enabled) => agent.set_sharing(enabled).map(|_| true),
             Command::Send(text, automatic) => agent.send_clipboard(&text, automatic).map(|_| true),
             Command::Request => agent.request_clipboard(),

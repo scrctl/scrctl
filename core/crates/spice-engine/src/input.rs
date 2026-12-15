@@ -72,7 +72,7 @@ pub(crate) enum Input {
     Key(bool, u32, bool),
     Pointer(u8, u16, u16),
     Relative(u8, i32, i32, i32),
-    Wheel(i32, u16, u16),
+    Wheel(i32, i32, u16, u16),
 }
 // SPICE server mode expects deltas. Seed the first movement from the
 // visible guest cursor. Never feed delayed cursor echoes into a drag.
@@ -113,6 +113,7 @@ impl Motion {
     }
 }
 struct Pointer {
+    desktop: Arc<Mutex<desktop::Desktop>>,
     motion: Arc<Mutex<Motion>>,
     buttons: u8,
 }
@@ -132,14 +133,28 @@ impl Pointer {
         let Some((absolute, x, y)) = movement else {
             return Ok(());
         };
-        self.movement(io, absolute, x, y).await
+        if absolute {
+            let local = self
+                .desktop
+                .lock()
+                .map_err(|_| Error::Closed)?
+                .pointer(x as u16, y as u16);
+            if let Some((channel, lx, ly)) = local {
+                self.movement(io, Some(channel), lx.into(), ly.into())
+                    .await?;
+            }
+            Ok(())
+        } else {
+            self.movement(io, None, x, y).await
+        }
     }
-    async fn movement(&self, io: &Writer, absolute: bool, x: i32, y: i32) -> Result<()> {
+    async fn movement(&self, io: &Writer, absolute: Option<u8>, x: i32, y: i32) -> Result<()> {
         let mut packet = [0u8; 11];
         packet[8] = self.buttons;
         packet[..4].copy_from_slice(&x.to_le_bytes());
         packet[4..8].copy_from_slice(&y.to_le_bytes());
-        if absolute {
+        if let Some(id) = absolute {
+            packet[10] = id;
             io.send(112, &packet).await
         } else {
             io.send(111, &packet[..10]).await
@@ -167,9 +182,14 @@ pub(crate) async fn run(
     mut channel: Channel,
     mut rx: mpsc::Receiver<Input>,
     motion: Arc<Mutex<Motion>>,
+    desktop: Arc<Mutex<desktop::Desktop>>,
 ) -> Result<()> {
     let io = channel.writer.clone();
-    let mut ptr = Pointer { motion, buttons: 0 };
+    let mut ptr = Pointer {
+        motion,
+        desktop,
+        buttons: 0,
+    };
     let reader = async {
         loop {
             match channel.next().await?.0 {
@@ -220,14 +240,26 @@ pub(crate) async fn run(
                         continue;
                     }
                     if dx != 0 || dy != 0 {
-                        ptr.movement(&io, false, dx, dy).await?;
+                        ptr.movement(&io, None, dx, dy).await?;
                     }
                     ptr.buttons(&io, mask).await?;
                     ptr.wheel(&io, wheel).await?;
                 }
-                Input::Wheel(steps, x, y) => {
+                Input::Wheel(horizontal, vertical, x, y) => {
                     ptr.position(&io, x, y).await?;
-                    ptr.wheel(&io, steps).await?;
+                    ptr.wheel(&io, vertical).await?;
+                    // SPICE buttons 6/7 are back/forward. Applications that
+                    // support Shift+wheel can still scroll horizontally.
+                    if horizontal != 0 {
+                        let borrow_shift = physical_shift == 0 && synthetic_shift.is_none();
+                        if borrow_shift {
+                            io.send(101, &42u32.to_le_bytes()).await?;
+                        }
+                        ptr.wheel(&io, horizontal).await?;
+                        if borrow_shift {
+                            io.send(102, &170u32.to_le_bytes()).await?;
+                        }
+                    }
                 }
             }
         }

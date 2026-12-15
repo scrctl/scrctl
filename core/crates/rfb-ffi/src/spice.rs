@@ -47,7 +47,15 @@ impl From<Event> for SessionEvent {
                     })
                     .collect(),
             },
-            Event::Agent { clipboard, resize } => Self::SpiceAgent { clipboard, resize },
+            Event::Agent {
+                clipboard,
+                resize,
+                upload,
+            } => Self::SpiceAgent {
+                clipboard,
+                resize,
+                upload,
+            },
             Event::Clipboard(text) => Self::Clipboard { text },
             Event::MouseMode {
                 absolute,

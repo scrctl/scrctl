@@ -208,6 +208,7 @@ pub enum SessionEvent {
     SpiceAgent {
         clipboard: bool,
         resize: bool,
+        upload: bool,
     },
     SpiceMouseMode {
         absolute: bool,
@@ -697,11 +698,25 @@ pub struct RemoteSession {
     session: Backend,
 }
 mod spice;
+#[derive(uniffi::Record)]
+pub struct SpiceAudioPacket {
+    pub time_ms: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub pcm: Vec<u8>,
+}
 enum Backend {
     Rfb(Box<Session>),
     Spice(spice_engine::Session),
 }
 impl RemoteSession {
+    fn spice_session(&self) -> Result<&spice_engine::Session, SessionFailure> {
+        if let Backend::Spice(s) = &self.session {
+            Ok(s)
+        } else {
+            Err(spice::failure(spice_engine::Error::Input))
+        }
+    }
     fn rfb(&self) -> Result<&Session, SessionFailure> {
         match &self.session {
             Backend::Rfb(session) => Ok(session),
@@ -806,6 +821,54 @@ impl RemoteSession {
         }
     }
 
+    pub fn supports_spice_audio(&self) -> bool {
+        self.spice_session()
+            .is_ok_and(spice_engine::Session::supports_audio)
+    }
+    pub async fn enable_spice_audio(&self, enabled: bool) -> Result<(), SessionFailure> {
+        self.spice_session()?
+            .enable_audio(enabled)
+            .await
+            .map_err(spice::failure)
+    }
+    pub async fn next_spice_audio(&self) -> Option<SpiceAudioPacket> {
+        let p = self.spice_session().ok()?.next_audio().await?;
+        Some(SpiceAudioPacket {
+            time_ms: p.time_ms,
+            sample_rate: p.sample_rate,
+            channels: p.channels,
+            pcm: p.pcm,
+        })
+    }
+    pub async fn start_spice_upload(
+        &self,
+        id: u32,
+        name: String,
+        size: u64,
+    ) -> Result<(), SessionFailure> {
+        self.spice_session()?
+            .start_upload(id, name, size)
+            .await
+            .map_err(spice::failure)
+    }
+    pub async fn write_spice_upload(&self, id: u32, chunk: Vec<u8>) -> Result<(), SessionFailure> {
+        self.spice_session()?
+            .write_upload(id, chunk)
+            .await
+            .map_err(spice::failure)
+    }
+    pub async fn finish_spice_upload(&self, id: u32) -> Result<(), SessionFailure> {
+        self.spice_session()?
+            .finish_upload(id)
+            .await
+            .map_err(spice::failure)
+    }
+    pub async fn cancel_spice_upload(&self, id: u32) -> Result<(), SessionFailure> {
+        self.spice_session()?
+            .cancel_upload(id)
+            .await
+            .map_err(spice::failure)
+    }
     pub async fn request_spice_mouse_mode(&self, absolute: bool) -> Result<(), SessionFailure> {
         let Backend::Spice(s) = &self.session else {
             return Err(spice::failure(spice_engine::Error::Input));

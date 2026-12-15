@@ -267,6 +267,15 @@ pub(super) fn paint(
             (Source::Pixels(image, src, linear), op)
         }
     };
+    blit(f, source, op, dst, clips);
+    Ok(())
+}
+
+pub(super) fn video(f: &mut Framebuffer, image: Image<'_>, src: Rect, dst: Rect, clips: &[Rect]) {
+    blit(f, Source::Pixels(image, src, true), Op::Copy, dst, clips);
+}
+
+fn blit(f: &mut Framebuffer, source: Source<'_>, op: Op, dst: Rect, clips: &[Rect]) {
     // Clip rectangles represent a union. A pixel covered twice must not
     // receive XOR, inversion or alpha blending twice.
     let mut visited = if clips.len() > 1 && !matches!(op, Op::Copy) {
@@ -320,5 +329,4 @@ pub(super) fn paint(
             }
         }
     }
-    Ok(())
 }

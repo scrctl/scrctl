@@ -19,7 +19,7 @@ async fn agent_bridge() {
         loop {
             tokio::select! {
                 event=s.next_event()=>match event.expect("connection ended") {
-                    Event::Agent {clipboard:true,resize:true} => ready=true,
+                    Event::Agent {clipboard:true,resize:true,..} => ready=true,
                     Event::Clipboard(text) => {
                         assert!(sent);
                         assert_eq!(text,"guest-fixture-剪贴板");

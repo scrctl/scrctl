@@ -85,12 +85,15 @@ pub(crate) async fn run(
     mut ch: Channel,
     tx: mpsc::Sender<Event>,
     motion: Arc<Mutex<input::Motion>>,
+    desktop: Arc<Mutex<desktop::Desktop>>,
+    channel: u8,
 ) -> Result<()> {
     let mut cache = HashMap::new();
     let mut current = hidden();
     let mut visible = false;
     loop {
         let (id, b) = ch.next().await?;
+        let mut position = None;
         if matches!(id, 101..=105) {
             let shown = match id {
                 101 => b.get(8).is_some_and(|&v| v != 0),
@@ -101,10 +104,14 @@ pub(crate) async fn run(
             let pos = if shown {
                 let (x, y) = (u16_at(&b, 0)?, u16_at(&b, 2)?);
                 // Cursor positions are signed. Ignore off-screen sentinels.
-                (x <= i16::MAX as u16 && y <= i16::MAX as u16).then_some((x, y))
+                let offset = desktop.lock().map_err(|_| Error::Closed)?.offset(channel);
+                offset
+                    .filter(|_| x <= i16::MAX as u16 && y <= i16::MAX as u16)
+                    .and_then(|(dx, dy)| Some((dx.checked_add(x)?, dy.checked_add(y)?)))
             } else {
                 None
             };
+            position = pos;
             motion.lock().map_err(|_| Error::Closed)?.observe(pos);
         }
         let shape = match id {
@@ -134,7 +141,9 @@ pub(crate) async fn run(
                     emit(&tx, Event::Cursor(current.clone())).await?;
                     visible = true;
                 }
-                emit(&tx, Event::Position(u16_at(&b, 0)?, u16_at(&b, 2)?)).await?;
+                if let Some((x, y)) = position {
+                    emit(&tx, Event::Position(x, y)).await?;
+                }
                 continue;
             }
             106 => continue,
