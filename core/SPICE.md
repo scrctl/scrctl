@@ -1,7 +1,79 @@
 # Native SPICE transport evaluation
 
-Status as of 2026-12-15 — design only. The VNC client cannot speak SPICE.
-Do not auto-detect one by sending the other protocol on an existing connection.
+Status on 2026-12-15 — optional Linux CLI viewer. The VNC and mobile
+clients keep their existing transports. No protocol probing is performed.
+
+## Run the viewer
+
+Build on a Linux desktop with pkg-config and the development files for
+spice-gtk 0.42 or newer (Debian libspice-client-gtk-3.0-dev).
+
+```sh
+cargo build --locked --manifest-path core/Cargo.toml -p scrctl-cli --bin scrctl --features spice
+core/target/debug/scrctl --target-type spice --socket /absolute/path/to/guest.sock --view-only
+```
+
+Use an existing trusted local SPICE Unix socket. A private directory should
+restrict access to it. Network URLs and ticket authentication are outside
+this prototype. Leave off `--view-only` to send input. Select a single display with
+`--display-channel N` or choose a head on channel zero with `--monitor M`.
+Both default to zero.
+No monitor layout is saved. Closing the viewer ends this session.
+
+Clipboard sharing and automatic guest resizing are disabled by default.
+`--clipboard` enables bidirectional sharing and `--resize-guest` follows
+the window for a single primary display. Each waits for the corresponding guest agent capability.
+The title indicates when requested capabilities are missing. View-only
+mode rejects either flag. USB redirection, audio and file drops are off.
+
+The Linux CLI owns the GTK event loop on its main thread. Its small C
+adapter uses [SpiceDisplay](https://www.spice-space.org/api/spice-gtk/SpiceDisplay.html)
+for display lifecycle, key translation and cursor handling. No raw surface
+pointer crosses the Rust ABI. Other frontends will need a separate
+transport and pixel adapter to reuse the existing renderers.
+
+## Repeatable Linux smoke test
+
+Install QEMU with SPICE/QXL, SeaBIOS, NASM, Xvfb, xauth, xdotool and
+ImageMagick. Run from the repository root after the optional build.
+
+```sh
+bash core/tests/spice_viewer.sh core/target/debug/scrctl
+```
+
+The test boots a tiny VGA program in a new diskless QEMU guest with a
+read-only floppy, no network adapter and a private Unix socket. It uses
+a separate X display for each run. On Debian 13, QEMU 10.0.13 and
+spice-gtk 0.42, the control and missing-agent runs showed blue, red and
+green in the actual window and emitted guest bytes 01 04 02. QEMU also
+reported relative mouse motion and right button press and release.
+The read-only run stayed blue and emitted only 01, with no key or pointer
+events. A missing socket and a missing display channel both returned
+failure. The script does not require a desktop inside the guest.
+
+## Additional guest checks on 2026-12-15
+
+A separate, disposable Linux 6.12 guest used QXL, Xorg, spice-vdagent
+0.22.1 and a virtio-serial port named `com.redhat.spice.0`. It had no NIC
+or persistent disks. The CLI ran under Xvfb. These checks are separate from
+the automated VGA smoke test.
+
+* With `--clipboard`, write distinct synthetic text to each side using xclip
+  and verify the opposite CLIPBOARD selection after each change. Both
+  directions matched. Under `--view-only` each side retained its own text.
+* Change the root cursor between two bitmap shapes with xsetroot. XFixes
+  reported different cursor image hashes over the viewer. The same 32×32
+  window region underneath had zero differing pixels.
+* With `--resize-guest`, resize the window to 1280×720. The QXL guest
+  marked that mode preferred but its bare X server stayed at 1024×768.
+  After running `xrandr --output Virtual-1 --preferred` inside the guest,
+  the X server, SPICE monitor report and viewer title agreed on 1280×720.
+  The viewer title reports the applied geometry. Automatic application
+  depends on the guest display manager.
+* With QXL `max_outputs=2`, configure a 1024×768 red primary and an
+  800×600 green secondary at +1024+0. With `--monitor 1` the viewer
+  reported 800×600 and the center pixel was green. Automatic resizing
+  was inhibited. This tests one selected head, not simultaneous windows.
 
 ## Why the display transport matters
 
@@ -18,31 +90,13 @@ callback. [VirtIO GPU](https://github.com/qemu/qemu/blob/v10.0.13/hw/display/vir
 does implement the latter. Neither capability alone proves that a guest
 driver will apply a particular size. No live resize was attempted on QXL.
 
-## Proposed first slice
+## Remaining integration work
 
-1. Prototype a separate, opt-in client on Linux. Use an isolated test endpoint
-   and an explicit SPICE connection type. Keep VNC as the default. Do not
-   change existing VM channels or start another service on a user's VM.
-2. Evaluate [spice-client-glib 0.8.0](https://docs.rs/crate/spice-client-glib/0.8.0)
-   on a dedicated GLib main context. Its Rust wrapper declares MIT. The
-   [native spice-gtk 0.42 source package](https://metadata.ftp-master.debian.org/changelogs/main/s/spice-gtk/spice-gtk_0.42-3_copyright)
-   declares LGPL-2.1+ for the main code and lists component exceptions.
-   Inventory native dependencies and redistribution requirements for each
-   target before adding any library to a release. The SSH build machine
-   lacks the native development package. No dependency has been added.
-3. Connect the main and display channels first. Copy dirty regions from
-   [display-primary-create and display-invalidate](https://www.spice-space.org/api/spice-gtk/SpiceDisplayChannel.html)
-   into the existing renderer's pixel format. Respect stride and surface
-   lifetime. Destroy old surfaces on replacement and bound pending damage.
-   Verify first frame, subsequent changes, disconnect and reconnect.
-4. Map the inputs and cursor channels to the existing platform session
-   interfaces. Exercise keyboard, pointer and observe-only behavior. Retain
-   explicit clipboard opt-in. Keep credentials out of URLs, logs and profiles.
-5. Reuse the resolution controls only for a capable main channel. Check
-   agent state, send [monitor configuration](https://docs.rs/spice-client-glib/0.8.0/spice_client_glib/struct.MainChannel.html)
-   and independently verify the resulting display geometry and guest settings.
-   Require a real Windows QXL test and a missing-agent fallback before claiming
-   support. Test multiple monitors separately before allowing layout edits.
-
-Do not ship a selectable protocol until an end-to-end connection works.
-Evaluate audio, folder sharing and device redirection independently later.
+- Verify guest agent behavior on Windows QXL, including clipboard in both
+  directions and geometry independently confirmed inside the guest.
+- Exercise reconnects and simultaneous windows before exposing layout edits. Keep the existing guest layout by default.
+- Evaluate [spice-client-glib](https://docs.rs/crate/spice-client-glib/0.8.0)
+  on a dedicated GLib context for the cross-platform session interface.
+  Check stride and surface lifetime and bound pending display damage.
+- Review native dependencies and redistribution for every platform before
+  packaging. Evaluate playback and user-initiated transfers separately.

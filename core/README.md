@@ -24,6 +24,11 @@ This development CLI opens a device session and prints the first decoded BGRA
 frame's dimensions. The Rust session also exposes touch and keyboard methods.
 The iOS crate currently has no UniFFI exports.
 
+## Experimental Linux SPICE viewer
+
+See [SPICE.md](SPICE.md) for the optional Linux CLI, the local QEMU smoke
+test and the remaining guest and platform checks.
+
 ## Remote resolution over RFB
 
 A non-Apple session can offer remote resolution once the server reports
