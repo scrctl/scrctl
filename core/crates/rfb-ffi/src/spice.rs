@@ -47,6 +47,8 @@ impl From<Event> for SessionEvent {
                     })
                     .collect(),
             },
+            Event::Agent { clipboard, resize } => Self::SpiceAgent { clipboard, resize },
+            Event::Clipboard(text) => Self::Clipboard { text },
             Event::MouseMode {
                 absolute,
                 can_absolute,

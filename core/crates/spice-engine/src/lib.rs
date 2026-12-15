@@ -39,6 +39,8 @@ pub enum Error {
     Network(#[from] std::io::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+mod agent;
+mod control;
 mod main_channel;
 use main_channel::MouseNegotiation;
 async fn attach(
@@ -76,7 +78,7 @@ async fn attach(
         return Err(Error::Protocol);
     }
     let display = ep.link(session, 2, 0).await?;
-    // Prefer raw bitmap updates. Compressed images fail explicitly.
+    // Prefer raw updates until compressed paths have passed end-to-end tests.
     if display.compression {
         display.send(103, &[1]).await?;
     }
@@ -105,6 +107,11 @@ pub enum Event {
     Layout(u16, u16, Vec<Screen>),
     Cursor(CursorShape),
     Position(u16, u16),
+    Agent {
+        clipboard: bool,
+        resize: bool,
+    },
+    Clipboard(String),
     MouseMode {
         absolute: bool,
         can_absolute: bool,
@@ -117,6 +124,8 @@ pub struct Session {
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
     input: Option<mpsc::Sender<Input>>,
     mode_requests: mpsc::Sender<bool>,
+    agent_commands: mpsc::Sender<control::Request>,
+    control: Arc<control::Control>,
     worker: tokio::task::JoinHandle<()>,
 }
 impl Drop for Session {
@@ -178,10 +187,23 @@ impl Session {
             ));
         }
         let (mode_requests, mut changes) = mpsc::channel(4);
+        let (agent_commands, mut requests) = mpsc::channel(8);
+        let control = Arc::new(control::Control::default());
+        let bridge = control.clone();
         let notify = tx.clone();
         let interactive = input.is_some();
         if interactive {
             emit(&tx, mouse.event()).await?;
+            bridge.update(&mut mouse.agent)?;
+            let status = mouse.agent.status();
+            emit(
+                &tx,
+                Event::Agent {
+                    clipboard: status.clipboard,
+                    resize: status.resize,
+                },
+            )
+            .await?;
         }
         tasks.spawn(async move {
             let writer = main.writer.clone();
@@ -193,6 +215,10 @@ impl Session {
                     loop {
                         tokio::select! {
                             result = &mut packet => break result?,
+                            request = requests.recv() => {
+                                bridge.apply(&mut mouse.agent, request.ok_or(Error::Closed)?);
+                                mouse.flush(&writer).await?;
+                            }
                             request = changes.recv() => {
                                 let absolute = request.ok_or(Error::Closed)?;
                                 if let Some(mode) = mouse.select(absolute) {
@@ -202,7 +228,25 @@ impl Session {
                         }
                     }
                 };
+                let old = mouse.agent.status();
                 mouse.handle(&main, kind, &b).await?;
+                if interactive {
+                    bridge.update(&mut mouse.agent)?;
+                    let status = mouse.agent.status();
+                    if old != status {
+                        emit(
+                            &notify,
+                            Event::Agent {
+                                clipboard: status.clipboard,
+                                resize: status.resize,
+                            },
+                        )
+                        .await?;
+                    }
+                    if let Some(text) = mouse.agent.take_clipboard() {
+                        emit(&notify, Event::Clipboard(text)).await?;
+                    }
+                }
                 if interactive && kind == 105 {
                     emit(&notify, mouse.event()).await?;
                 }
@@ -210,6 +254,7 @@ impl Session {
         });
         let outgoing = tx.clone();
         let surface = display.clone();
+        let changes = control.clone();
         tasks.spawn(async move {
             loop {
                 let (kind, b) = video.next().await?;
@@ -218,15 +263,18 @@ impl Session {
                     .map_err(|_| Error::Closed)?
                     .message(kind, &b)?;
                 if let Some(e) = event {
+                    changes.display(&e)?;
                     emit(&outgoing, e).await?;
                 }
             }
         });
+        let closer = control.clone();
         let worker = tokio::spawn(async move {
             let reason = match tasks.join_next().await {
                 Some(Ok(Err(err))) => err,
                 _ => Error::Closed,
             };
+            closer.close();
             tasks.shutdown().await;
             let _ = emit(&tx, Event::Disconnected(reason)).await;
         });
@@ -235,10 +283,13 @@ impl Session {
             events: tokio::sync::Mutex::new(rx),
             input,
             mode_requests,
+            control,
+            agent_commands,
             worker,
         })
     }
     pub fn disconnect(&self) {
+        self.control.close();
         self.worker.abort();
     }
     pub async fn next_event(&self) -> Option<Event> {

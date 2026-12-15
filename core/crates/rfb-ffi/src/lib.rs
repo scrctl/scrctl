@@ -205,6 +205,10 @@ pub enum SessionEvent {
         height: u16,
         pixels: Vec<u8>,
     },
+    SpiceAgent {
+        clipboard: bool,
+        resize: bool,
+    },
     SpiceMouseMode {
         absolute: bool,
         can_absolute: bool,
@@ -858,15 +862,18 @@ impl RemoteSession {
     /// Returns false for push-only servers. A successful Apple request delivers
     /// the reply through the ordinary Clipboard event.
     pub async fn request_clipboard(&self) -> Result<bool, SessionFailure> {
-        if self.rfb().is_err() {
-            return Ok(false);
+        if let Backend::Spice(s) = &self.session {
+            return s.request_clipboard().await.map_err(spice::failure);
         }
         self.rfb()?.request_clipboard().await.map_err(to_failure)
     }
 
     pub async fn set_clipboard_sharing(&self, enabled: bool) -> Result<(), SessionFailure> {
-        if !enabled && self.rfb().is_err() {
-            return Ok(());
+        if let Backend::Spice(s) = &self.session {
+            return s
+                .set_clipboard_sharing(enabled)
+                .await
+                .map_err(spice::failure);
         }
         self.rfb()?
             .set_clipboard_sharing(enabled)
@@ -879,6 +886,12 @@ impl RemoteSession {
         text: String,
         automatic: bool,
     ) -> Result<(), SessionFailure> {
+        if let Backend::Spice(s) = &self.session {
+            return s
+                .send_clipboard(text, automatic)
+                .await
+                .map_err(spice::failure);
+        }
         self.rfb()?
             .send_clipboard(&text, automatic)
             .await
@@ -1042,10 +1055,19 @@ impl RemoteSession {
     }
 
     pub fn supports_desktop_resize(&self) -> bool {
-        self.rfb().is_ok_and(Session::supports_desktop_resize)
+        match &self.session {
+            Backend::Spice(s) => s.supports_desktop_resize(),
+            Backend::Rfb(s) => s.supports_desktop_resize(),
+        }
     }
 
     pub async fn set_desktop_size(&self, width: u16, height: u16) -> Result<bool, SessionFailure> {
+        if let Backend::Spice(s) = &self.session {
+            return s
+                .set_desktop_size(width, height)
+                .await
+                .map_err(spice::failure);
+        }
         self.rfb()?
             .set_desktop_size(width, height)
             .await
