@@ -76,7 +76,10 @@ A saved PVE card gets one automatic replacement ticket if CONNECT returns
 401 or the SPICE authentication reply is PERMISSION_DENIED. The GUI reuses
 the in-memory API login, never resubmits the password, and stops on a
 second rejection. An API 401 instead requires signing in again. File
-connections remain single use. See the [PVE proxy ticket check](https://github.com/proxmox/pve-http-server/blob/master/src/PVE/APIServer/AnyEvent.pm#L1541-L1550).
+connections remain single use. Opening a viewer consumes its endpoint
+before the network handshake. After a disconnect or failure, open a fresh
+file. The app retains the failure category and offers no automatic or
+manual retry of that viewer. See the [PVE proxy ticket check](https://github.com/proxmox/pve-http-server/blob/master/src/PVE/APIServer/AnyEvent.pm#L1541-L1550).
 
 ### Display channels
 
@@ -178,7 +181,7 @@ negotiates raw signed little-endian 16-bit mono or stereo, and queues at most
   on a Linux host with QEMU, SPICE, NASM and OpenSSL. Direct TLS, CONNECT,
   input and three color stages passed. A separate QXL fixture with two
   1024×768 heads on one canvas passed all three stages and cursor checks.
-  Independent display channels were tested with message fixtures only.
+  For separate QXL adapters, see [independent display validation](#independent-display-validation).
 * For the ignored `agent_bridge` test, use an isolated QXL TLS guest with
   a synthetic agent on com.redhat.spice.0, VDI client port 1. Supply the
   fixture directory as SCRCTL_SPICE_FIXTURE with ticket and tls/ca-cert.pem,
@@ -235,6 +238,29 @@ negotiates raw signed little-endian 16-bit mono or stereo, and queues at most
   the second. RMS returned to zero after both stops. This verifies the
   application output only. No microphone, physical speaker measurement,
   mobile audio or Windows sound device was involved.
+* On 2026-12-16, iPhone build 446 and ROCK5 VNC debug build 168
+  opened separate temporary TLS guests from the quick-connect file picker
+  and Android VIEW intent respectively. The guests generated a quiet
+  441 Hz signal through AC97. Playback was off on entry. QMP showed
+  channel 5 appearing, disappearing and returning with the playback
+  toggle on both clients. On iPhone, the first active channel sent
+  2,384,592 additional bytes in 12 seconds. On ROCK5, Android reported
+  two separate 48 kHz stereo AudioTrack instances for the test process.
+  Both went from started to paused and stopped. The display remained
+  connected when audio stopped. These observations cover channel traffic
+  and Android playback state. They do not measure physical speaker output.
+* In a separate Linux QXL test, a minimal agent advertised resize support
+  and Xorg applied the preferred mode from QXL using RandR. Core changed
+  1024 × 768 to 1280 × 720 and back. Both requests completed successfully
+  with matching guest and client geometry.
+* With an isolated, ad hoc signed copy of macOS CI build 450, open a
+  temporary viewer against that same guest. Fit Remote Desktop to Window
+  changed the guest to 1120 × 728. Three quick window changes to
+  1100 × 750, 1040 × 720 and 960 × 672 sent just one more QXL monitor
+  configuration. The Mac menu and Xorg both reported 960 × 640. Selecting
+  Keep Current Resolution and restoring the original window produced no
+  further QXL request. Stopping the guest showed the network error and
+  a prompt for a fresh .vv with only a Close button.
 * In an isolated copy of the a39ecd2 client change the preferred
   compression from AUTO_LZ (3) to LZ4 (7) and tally image descriptor
   types during `bash tests/spice_tls.sh`. QEMU sent 44 type-109 images.
@@ -469,10 +495,10 @@ selection and input on a physical client still need separate testing.
 
 ## Remaining integration work
 
-- Check window following in a live GUI, direct PVE login on mobile and
+- Check mobile window following, direct PVE login on mobile and
   reconnect after expiry on a live PVE server. The one-retry rule has GUI unit tests.
 - Track SSH, drag and clipboard file workflows in the [file transfer roadmap](../docs/ROADMAP.md).
 - Validate GUI monitor selection and input across independent channels,
-  mobile playback, cancellation and large file uploads on devices.
+  audible output on mobile, cancellation and large file uploads on devices.
 - Extend drawing compatibility, video codecs and accelerated decoding.
   Review native dependencies and redistribution before packaging.
