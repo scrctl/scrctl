@@ -49,9 +49,23 @@ images, video streams, additional display channels and unsupported drawing
 operations can end the session. This path can consume substantial bandwidth.
 
 Input covers US set-1 keyboard transitions, pointer motion, buttons and
-vertical wheel. Server mouse mode uses relative deltas and needs a first
-position sample. Absolute input depends on the server offering client
-mouse mode. Unicode text injection and horizontal scrolling are unavailable.
+vertical wheel. Server mode uses the visible guest cursor as the first
+relative origin if available. Without it the first sample sets the origin.
+Absolute input starts only after the server confirms client mode, including
+when a tablet or agent becomes available after the initial handshake.
+Set SCRCTL_SPICE_MOUSE_TRACE=1 to log supported and active mouse modes
+(1 server, 2 client, 3 both supported) without logging input or credentials.
+
+On 2026-12-15 the macOS test client opened a live PVE .vv file and sent
+digits and backspace to Windows Notepad. Drag selection and right click
+failed there before the fix. An isolated Linux QXL fixture then opened
+the guest agent serial port one second after display setup. Before the
+fix QEMU emitted relative input only. After the fix the guest port received
+six mouse states. Move to (300, 200), press left, drag to (400, 200),
+release, press right and release. This checks delivery to the agent port,
+not Windows processing or the specific PVE server's mouse mode.
+
+Unicode text injection and horizontal scrolling are unavailable.
 The portable backend does not yet implement agent integration, audio,
 clipboard, file transfer or guest resizing. The optional Linux viewer
 retains its independent spice-gtk implementation for those features.

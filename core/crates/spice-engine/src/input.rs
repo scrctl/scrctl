@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use wire::Writer;
 
 /// RFB keysyms represent logical keys. SPICE inputs carry AT set 1 key
@@ -74,9 +73,46 @@ pub(crate) enum Input {
     Pointer(u8, u16, u16),
     Wheel(i32, u16, u16),
 }
+// SPICE server mode expects deltas. Seed the first movement from the
+// visible guest cursor. Never feed delayed cursor echoes into a drag.
 #[derive(Default)]
-struct Pointer {
+pub(super) struct Motion {
+    pub absolute: bool,
+    origin: Option<(u16, u16)>,
     last: Option<(u16, u16)>,
+}
+impl Motion {
+    pub fn set_mode(&mut self, absolute: bool) {
+        if self.absolute != absolute {
+            self.absolute = absolute;
+            self.origin = None;
+            self.last = None;
+        }
+    }
+    pub fn observe(&mut self, position: Option<(u16, u16)>) {
+        if !self.absolute && self.last.is_none() {
+            self.origin = position;
+        }
+    }
+    fn target(&mut self, x: u16, y: u16) -> Option<(bool, i32, i32)> {
+        let prev = self.last.replace((x, y)).or(self.origin);
+        if prev == Some((x, y)) {
+            return None;
+        }
+        if self.absolute {
+            Some((true, x.into(), y.into()))
+        } else {
+            let (px, py) = prev?;
+            Some((
+                false,
+                i32::from(x) - i32::from(px),
+                i32::from(y) - i32::from(py),
+            ))
+        }
+    }
+}
+struct Pointer {
+    motion: Arc<Mutex<Motion>>,
     buttons: u8,
 }
 impl Pointer {
@@ -90,19 +126,13 @@ impl Pointer {
         io.send(if pressed { 113 } else { 114 }, &[index, self.buttons, 0])
             .await
     }
-    async fn position(&mut self, io: &Writer, absolute: bool, x: u16, y: u16) -> Result<()> {
-        let prev = self.last.replace((x, y));
-        if prev == Some((x, y)) {
+    async fn position(&mut self, io: &Writer, x: u16, y: u16) -> Result<()> {
+        let movement = self.motion.lock().map_err(|_| Error::Closed)?.target(x, y);
+        let Some((absolute, x, y)) = movement else {
             return Ok(());
-        }
+        };
         let mut packet = [0u8; 11];
         packet[8] = self.buttons;
-        let (x, y) = if absolute {
-            (i32::from(x), i32::from(y))
-        } else {
-            let Some((px, py)) = prev else { return Ok(()) };
-            (i32::from(x) - i32::from(px), i32::from(y) - i32::from(py))
-        };
         packet[..4].copy_from_slice(&x.to_le_bytes());
         packet[4..8].copy_from_slice(&y.to_le_bytes());
         if absolute {
@@ -115,11 +145,10 @@ impl Pointer {
 pub(crate) async fn run(
     mut channel: Channel,
     mut rx: mpsc::Receiver<Input>,
-    absolute: Arc<AtomicBool>,
+    motion: Arc<Mutex<Motion>>,
 ) -> Result<()> {
     let io = channel.writer.clone();
-    let mut ptr = Pointer::default();
-    let mut mode = absolute.load(Ordering::Relaxed);
+    let mut ptr = Pointer { motion, buttons: 0 };
     let reader = async {
         loop {
             match channel.next().await?.0 {
@@ -132,11 +161,6 @@ pub(crate) async fn run(
         let mut synthetic_shift = None;
         let mut physical_shift = 0u8;
         while let Some(input) = rx.recv().await {
-            let next = absolute.load(Ordering::Relaxed);
-            if mode != next {
-                mode = next;
-                ptr.last = None;
-            }
             match input {
                 Input::Key(down, code, shifted) => {
                     // Mobile text entry can give us a shifted US keysym
@@ -164,7 +188,7 @@ pub(crate) async fn run(
                     }
                 }
                 Input::Pointer(mask, x, y) => {
-                    ptr.position(&io, mode, x, y).await?;
+                    ptr.position(&io, x, y).await?;
                     for i in 0..5 {
                         let bit = 1 << i;
                         if (ptr.buttons ^ mask) & bit != 0 {
@@ -173,7 +197,7 @@ pub(crate) async fn run(
                     }
                 }
                 Input::Wheel(steps, x, y) => {
-                    ptr.position(&io, mode, x, y).await?;
+                    ptr.position(&io, x, y).await?;
                     let index = if steps > 0 { 5 } else { 4 };
                     for _ in 0..steps.unsigned_abs() {
                         ptr.button(&io, index, true).await?;
@@ -196,4 +220,19 @@ fn scan_codes() {
     assert!(needs_shift(65) && needs_shift(33) && !needs_shift(97));
     assert_eq!(keycode(98, false).unwrap(), 176);
     assert!(keycode(0x1001234, true).is_err());
+}
+
+#[test]
+fn relative_origin_and_mode_switch() {
+    let mut motion = Motion::default();
+    motion.observe(Some((300, 200)));
+    assert_eq!(motion.target(250, 220), Some((false, -50, 20)));
+    motion.observe(Some((290, 205)));
+    assert_eq!(motion.target(260, 220), Some((false, 10, 0)));
+    motion.set_mode(true);
+    assert_eq!(motion.target(260, 220), Some((true, 260, 220)));
+    assert_eq!(motion.target(260, 220), None);
+    motion.set_mode(false);
+    assert_eq!(motion.target(260, 220), None);
+    assert_eq!(motion.target(272, 232), Some((false, 12, 12)));
 }

@@ -81,12 +81,32 @@ fn decode(b: &[u8], cache: &mut HashMap<u64, CursorShape>) -> Result<CursorShape
     }
     Ok(shape)
 }
-pub(crate) async fn run(mut ch: Channel, tx: mpsc::Sender<Event>) -> Result<()> {
+pub(crate) async fn run(
+    mut ch: Channel,
+    tx: mpsc::Sender<Event>,
+    motion: Arc<Mutex<input::Motion>>,
+) -> Result<()> {
     let mut cache = HashMap::new();
     let mut current = hidden();
     let mut visible = false;
     loop {
         let (id, b) = ch.next().await?;
+        if matches!(id, 101..=105) {
+            let shown = match id {
+                101 => b.get(8).is_some_and(|&v| v != 0),
+                103 => b.get(4).is_some_and(|&v| v != 0),
+                104 => true,
+                _ => false,
+            };
+            let pos = if shown {
+                let (x, y) = (u16_at(&b, 0)?, u16_at(&b, 2)?);
+                // Cursor positions are signed. Ignore off-screen sentinels.
+                (x <= i16::MAX as u16 && y <= i16::MAX as u16).then_some((x, y))
+            } else {
+                None
+            };
+            motion.lock().map_err(|_| Error::Closed)?.observe(pos);
+        }
         let shape = match id {
             101 | 103 => {
                 let off = if id == 101 {

@@ -39,19 +39,21 @@ pub enum Error {
     Network(#[from] std::io::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
-async fn attach(ep: &Endpoint) -> Result<(Channel, Channel, u32, Vec<(u8, u8)>, u32)> {
+mod main_channel;
+use main_channel::MouseNegotiation;
+async fn attach(
+    ep: &Endpoint,
+    view_only: bool,
+) -> Result<(Channel, Channel, u32, Vec<(u8, u8)>, MouseNegotiation)> {
     let mut main = ep.link(0, 1, 0).await?;
     let (id, init) = main.next().await?;
     if id != 103 {
         return Err(Error::Protocol);
     }
     let session = u32_at(&init, 0)?;
-    let mouse = u32_at(&init, 12)?;
-    if u32_at(&init, 8)? & 2 != 0 && mouse != 2 {
-        main.send(105, &2u16.to_le_bytes()).await?;
-    }
+    let mut mouse = MouseNegotiation::new(view_only);
+    mouse.handle(&main, id, &init).await?;
     main.send(104, &[]).await?;
-    let mut mode = mouse;
     let channels = loop {
         let (id, list) = main.next().await?;
         match id {
@@ -67,9 +69,7 @@ async fn attach(ep: &Endpoint) -> Result<(Channel, Channel, u32, Vec<(u8, u8)>, 
                     .map(|c| (c[0], c[1]))
                     .collect::<Vec<_>>();
             }
-            105 => mode = u16_at(&list, 2)? as u32,
-            106..=110 => (),
-            _ => return Err(Error::Unsupported(id)),
+            _ => mouse.handle(&main, id, &list).await?,
         }
     };
     if !channels.contains(&(2, 0)) {
@@ -83,7 +83,7 @@ async fn attach(ep: &Endpoint) -> Result<(Channel, Channel, u32, Vec<(u8, u8)>, 
     let mut init = [0u8; 14];
     init[10..].copy_from_slice(&(1024 * 1024i32).to_le_bytes());
     display.send(101, &init).await?;
-    Ok((main, display, session, channels, mode))
+    Ok((main, display, session, channels, mouse))
 }
 
 mod cursor;
@@ -91,7 +91,6 @@ mod display;
 mod input;
 use input::Input;
 pub use rfb_codec::{CursorShape, Rect};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug)]
 pub struct Screen {
@@ -142,7 +141,7 @@ impl Session {
         .map_err(|_| Error::Timeout)?
     }
     async fn start(ep: Endpoint, view_only: bool) -> Result<Self> {
-        let (mut main, mut video, id, list, mode) = attach(&ep).await?;
+        let (mut main, mut video, id, list, mut mouse) = attach(&ep, view_only).await?;
         if list.iter().any(|&(kind, n)| kind == 2 && n != 0) {
             return Err(Error::Unsupported(2));
         }
@@ -157,26 +156,25 @@ impl Session {
         let (tx, rx) = mpsc::channel(32);
         emit(&tx, Event::Connected(w, h)).await?;
         let mut tasks = JoinSet::<Result<()>>::new();
-        let absolute = Arc::new(AtomicBool::new(mode == 2));
         let input = if !view_only && list.contains(&(3, 0)) {
             let ch = ep.link(id, 3, 0).await?;
             let (itx, irx) = mpsc::channel(64);
-            tasks.spawn(input::run(ch, irx, absolute.clone()));
+            tasks.spawn(input::run(ch, irx, mouse.motion.clone()));
             Some(itx)
         } else {
             None
         };
         if list.contains(&(4, 0)) {
-            tasks.spawn(cursor::run(ep.link(id, 4, 0).await?, tx.clone()));
+            tasks.spawn(cursor::run(
+                ep.link(id, 4, 0).await?,
+                tx.clone(),
+                mouse.motion.clone(),
+            ));
         }
         tasks.spawn(async move {
             loop {
                 let (kind, b) = main.next().await?;
-                match kind {
-                    105 => absolute.store(u16_at(&b, 2)? == 2, Ordering::Relaxed),
-                    104 | 106..=110 | 113 | 115..=118 => (),
-                    _ => return Err(Error::Unsupported(kind)),
-                }
+                mouse.handle(&main, kind, &b).await?;
             }
         });
         let outgoing = tx.clone();
