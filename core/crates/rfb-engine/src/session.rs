@@ -450,6 +450,7 @@ struct FrameRequests {
     apple_frame_updates: AppleFrameUpdateMode,
     adaptive_dct_available: bool,
     offer_dct: bool,
+    offer_media: bool,
     apple_auto_update: bool,
     offer_continuous: bool,
     continuous: ContinuousState,
@@ -458,6 +459,9 @@ struct FrameRequests {
 impl FrameRequests {
     fn advertised_encodings(&self, level: u8, offer_dct: bool) -> Vec<i32> {
         let mut encodings = encodings(self.local_cursor, level, self.apple_session, offer_dct);
+        if self.offer_media {
+            encodings.insert(0, Encoding::AppleMediaControl.to_id());
+        }
         if self.offer_continuous {
             encodings.extend([Encoding::Fence.to_id(), Encoding::ContinuousUpdates.to_id()]);
         }
@@ -620,10 +624,20 @@ impl crate::apple_media::AppleMediaStartup {
                 "server did not advertise both Apple display and media configuration",
             ));
         }
-        let packet = display.encode().ok_or(SessionError::InvalidInput(
+        let mut packet = display.encode().ok_or(SessionError::InvalidInput(
             "invalid Apple virtual display modes",
         ))?;
-        self.session.send(packet).await
+        // Keep the display command and media preference together on the wire.
+        // Hold the lock so concurrent quality changes cannot withdraw it.
+        let mut requests = self.session.frame_requests.lock().await;
+        let mut encodings = requests.advertised_encodings(requests.level, requests.offer_dct);
+        if !requests.offer_media {
+            encodings.insert(0, Encoding::AppleMediaControl.to_id());
+        }
+        packet.extend_from_slice(&set_encodings(&encodings));
+        self.session.send(packet).await?;
+        requests.offer_media = true;
+        Ok(())
     }
 }
 
@@ -786,6 +800,7 @@ impl Session {
             },
             adaptive_dct_available: config.adaptive_dct && apple_session,
             offer_dct: config.adaptive_dct && apple_session,
+            offer_media: false,
             apple_auto_update: false,
             offer_continuous: config.continuous_updates && !apple_session,
             continuous: ContinuousState::Unconfirmed,
@@ -1294,7 +1309,7 @@ impl Session {
                 .iter()
                 .position(|&id| id == Encoding::Tight.to_id())
                 .unwrap();
-            encodings[..=tight].rotate_right(1);
+            encodings[usize::from(requests.offer_media)..=tight].rotate_right(1);
         }
         let mut packet = set_encodings(&encodings);
         packet.extend_from_slice(&requests.request(false, size));

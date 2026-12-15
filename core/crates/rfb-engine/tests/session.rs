@@ -2094,7 +2094,7 @@ async fn media_fixture_with_bits(
         rfb_engine::apple_media::AppleMediaStartup::connect(config),
         async {
             apple_handshake_with_init(&mut server, apple_server_init(bits)).await;
-            read_setup(&mut server).await;
+            assert!(!read_setup(&mut server).await.contains(&1010));
         }
     );
     (startup.unwrap(), server)
@@ -2157,6 +2157,7 @@ async fn apple_startup_keeps_early_notice_and_binds_ports_before_offer() {
         let mut configuration = [0; 196];
         server.read_exact(&mut configuration).await.unwrap();
         assert_eq!(&configuration[..8], &[29, 0, 0, 192, 0, 1, 0, 1]);
+        assert_eq!(read_encodings(&mut server).await.first(), Some(&1010));
         assert_eq!(&configuration[168..176], &[0, 0, 7, 128, 0, 0, 4, 56]);
         let ports = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
         let [audio, video] = ports.each_ref().map(|socket| socket.local_addr().unwrap());
@@ -2202,6 +2203,61 @@ async fn apple_startup_keeps_early_notice_and_binds_ports_before_offer() {
         assert_eq!(connection.sockets.audio.local_addr().unwrap(), audio);
         assert_eq!(connection.sockets.video.peer_addr().unwrap(), video);
         assert_eq!(connection.answer.video, [42, 43]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn apple_startup_drains_busy_rfb_queue_during_both_waits() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (startup, mut server) = media_fixture().await;
+    let bells = Arc::new(AtomicUsize::new(0));
+    let seen = bells.clone();
+    let startup = startup.with_event_handler(move |event| {
+        if matches!(event, Event::Bell) {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let sockets = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let [audio, video] = sockets.each_ref().map(|s| s.local_addr().unwrap().port());
+    let mut notice = [0; 36];
+    notice[..4].copy_from_slice(&[0, 1, 0, 1]);
+    notice[8..10].copy_from_slice(&audio.to_be_bytes());
+    notice[14..16].copy_from_slice(&video.to_be_bytes());
+    drop(sockets);
+    let offer = video_fixture_offer();
+    timeout(Duration::from_secs(4), async {
+        let (result, ()) = tokio::join!(startup.start(&offer, Duration::from_secs(2)), async {
+            server.write_all(&[2; 80]).await.unwrap();
+            server
+                .write_all(&apple_media_update(&notice))
+                .await
+                .unwrap();
+            let mut request = [0; 222];
+            server.read_exact(&mut request).await.unwrap();
+            assert!((48..=80).contains(&bells.load(Ordering::Relaxed)));
+            server.write_all(&[2; 80]).await.unwrap();
+            let mut answer = [0; 19];
+            answer[..4].copy_from_slice(&[0, 2, 0, 2]);
+            answer[11] = 1;
+            server
+                .write_all(&apple_media_update(&answer))
+                .await
+                .unwrap();
+        });
+        let connection = result.unwrap();
+        // The media inbox has priority. The remaining events stay with the session.
+        while bells.load(Ordering::Relaxed) < 160 {
+            assert!(matches!(
+                connection.session.next_event().await,
+                Some(Event::Bell)
+            ));
+            bells.fetch_add(1, Ordering::Relaxed);
+        }
     })
     .await
     .unwrap();

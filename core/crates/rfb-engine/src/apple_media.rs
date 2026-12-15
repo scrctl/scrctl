@@ -8,7 +8,7 @@ use rfb_proto::apple_media::{MediaControl, SingleVideoConfiguration};
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 
-use crate::session::{Session, SessionConfig, SessionError};
+use crate::session::{Event, Session, SessionConfig, SessionError};
 
 mod srtp;
 mod video;
@@ -65,6 +65,13 @@ impl DirectEndpoints {
 pub struct AppleMediaStartup {
     pub session: Session,
     inbox: broadcast::Receiver<Vec<u8>>,
+    on_event: Option<Box<dyn FnMut(Event) + Send>>,
+}
+
+/// Media was requested by the server. Both UDP ports are reserved.
+pub struct AppleMediaReady {
+    startup: AppleMediaStartup,
+    sockets: AppleMediaSockets,
 }
 
 /// Answer parameters are opaque until the media backend validates them.
@@ -113,56 +120,103 @@ impl AppleMediaStartup {
         }
         let (sender, inbox) = broadcast::channel(8);
         let session = Session::connect_inner(config, Some(sender)).await?;
-        Ok(Self { session, inbox })
+        Ok(Self {
+            session,
+            inbox,
+            on_event: None,
+        })
+    }
+
+    /// Drain ordinary events during both notification and answer waits. Keep
+    /// the handler nonblocking. Without it, events remain queued for the GUI.
+    pub fn with_event_handler(mut self, handler: impl FnMut(Event) + Send + 'static) -> Self {
+        self.on_event = Some(Box::new(handler));
+        self
     }
 
     /// Reserve both ports before sending an offer. One budget covers the
     /// notification, configuration write and answer. Cancellation drops the session and sockets.
     pub async fn start(
-        mut self,
+        self,
         offer: &SingleVideoConfiguration<'_>,
         budget: Duration,
     ) -> Result<AppleMediaConnection, StartupError> {
         tokio::time::timeout(budget, async move {
-            let body = self.receive().await?;
-            let notification = match control(&body)? {
-                msg @ MediaControl::Notification { .. } => msg,
-                _ => return Err(StartupError::InvalidControl),
-            };
-            let sockets = self.session.bind_apple_media_sockets(notification).await?;
-            self.session.configure_apple_media(offer).await?;
-            let body = self.receive().await?;
-            let MediaControl::Answer {
-                flags,
-                audio,
-                video,
-                second_video: [],
-            } = control(&body)?
-            else {
-                return Err(StartupError::InvalidControl);
-            };
-            if video.is_empty() {
-                return Err(StartupError::InvalidControl);
-            }
-            Ok(AppleMediaConnection {
-                session: self.session,
-                sockets,
-                answer: SingleVideoAnswer {
-                    flags,
-                    audio: audio.to_vec(),
-                    video: video.to_vec(),
-                },
-                control: self.inbox,
-            })
+            self.prepare().await?.configure(offer).await
         })
         .await
         .map_err(|_| StartupError::Timeout)?
     }
 
+    /// Wait for the server notice and reserve ports without sending any offer.
+    /// Callers using this separately from start() must apply their own deadline.
+    pub async fn prepare(mut self) -> Result<AppleMediaReady, StartupError> {
+        let body = self.receive().await?;
+        let notification = match control(&body)? {
+            msg @ MediaControl::Notification { .. } => msg,
+            _ => return Err(StartupError::InvalidControl),
+        };
+        let sockets = self.session.bind_apple_media_sockets(notification).await?;
+        Ok(AppleMediaReady {
+            startup: self,
+            sockets,
+        })
+    }
+
     async fn receive(&mut self) -> Result<Vec<u8>, StartupError> {
-        self.inbox.recv().await.map_err(|error| match error {
-            broadcast::error::RecvError::Closed => StartupError::Session(SessionError::Closed),
-            broadcast::error::RecvError::Lagged(n) => StartupError::Lagged(n),
+        let Some(handler) = &mut self.on_event else {
+            return self.inbox.recv().await.map_err(control_error);
+        };
+        loop {
+            tokio::select! {
+                biased;
+                result = self.inbox.recv() => return result.map_err(control_error),
+                event = self.session.next_event() => handler(event.ok_or(SessionError::Closed)?),
+            }
+        }
+    }
+}
+
+fn control_error(error: broadcast::error::RecvError) -> StartupError {
+    match error {
+        broadcast::error::RecvError::Closed => StartupError::Session(SessionError::Closed),
+        broadcast::error::RecvError::Lagged(n) => StartupError::Lagged(n),
+    }
+}
+
+impl AppleMediaReady {
+    /// Send the offer and wait for the answer under the caller's deadline.
+    pub async fn configure(
+        self,
+        offer: &SingleVideoConfiguration<'_>,
+    ) -> Result<AppleMediaConnection, StartupError> {
+        let Self {
+            mut startup,
+            sockets,
+        } = self;
+        startup.session.configure_apple_media(offer).await?;
+        let body = startup.receive().await?;
+        let MediaControl::Answer {
+            flags,
+            audio,
+            video,
+            second_video: [],
+        } = control(&body)?
+        else {
+            return Err(StartupError::InvalidControl);
+        };
+        if video.is_empty() {
+            return Err(StartupError::InvalidControl);
+        }
+        Ok(AppleMediaConnection {
+            session: startup.session,
+            sockets,
+            answer: SingleVideoAnswer {
+                flags,
+                audio: audio.to_vec(),
+                video: video.to_vec(),
+            },
+            control: startup.inbox,
         })
     }
 }
