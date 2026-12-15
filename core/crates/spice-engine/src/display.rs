@@ -477,6 +477,87 @@ mod tests {
         d.message(302, &fill).unwrap();
         assert_eq!(pixels(&d), [255, 0, 255, 255].repeat(8));
     }
+    fn pattern() -> Vec<u8> {
+        let mut tile = descriptor(0, 2, 2);
+        tile.extend([8, 4]);
+        tile.extend(words(&[2, 2, 8, 0, 1, 2, 3, 4]));
+        tile
+    }
+
+    #[test]
+    fn pattern_fill_uses_surface_phase_and_preserves_pixels_on_truncation() {
+        let mut d = surface();
+        let mut msg = words(&[0, 0, 1, 2, 4]);
+        msg.push(1);
+        msg.extend(words(&[2, 0, 1, 2, 2, 0, 2, 2, 4]));
+        msg.push(2);
+        let ptr = msg.len() as u32 + 12 + 2 + 13;
+        msg.extend(words(&[ptr, u32::MAX, 1]));
+        msg.extend([8, 0]);
+        msg.extend([0; 13]);
+        msg.extend(pattern());
+        for len in 0..msg.len() {
+            assert!(d.message(302, &msg[..len]).is_err());
+        }
+        assert_eq!(pixels(&d), &[0; 32]);
+        d.message(302, &msg).unwrap();
+        assert_eq!(
+            pixels(&d).iter().step_by(4).copied().collect::<Vec<_>>(),
+            [0, 3, 4, 3, 0, 1, 2, 1]
+        );
+    }
+
+    #[test]
+    fn pattern_opaque_and_rop3_use_source_and_mask_after_variable_brush() {
+        for id in [303, 309] {
+            let mut d = surface();
+            let mut msg = base();
+            let src = if id == 303 { 70 } else { 69 };
+            msg.extend(words(&[src, 0, 0, 2, 2]));
+            msg.push(2);
+            let pat = src + pattern().len() as u32;
+            msg.extend(words(&[pat, 1, 0]));
+            if id == 303 {
+                msg.extend([64, 0]); // brush XOR source
+            } else {
+                msg.push(0x3c); // P XOR S
+            }
+            msg.push(1);
+            msg.extend([0; 9]);
+            msg.extend(words(&[pat + pattern().len() as u32]));
+            assert_eq!(msg.len(), src as usize);
+            msg.extend(pattern());
+            msg.extend(pattern());
+            msg.extend(descriptor(0, 4, 2));
+            msg.extend([1, 4]);
+            msg.extend(words(&[4, 2, 1, 0]));
+            msg.extend([0b0111, 0b1010]);
+            d.message(id, &msg).unwrap();
+            assert_eq!(
+                pixels(&d).iter().step_by(4).copied().collect::<Vec<_>>(),
+                [3, 0, 0, 0, 0, 0, 0, 7]
+            );
+        }
+    }
+
+    #[test]
+    fn surface_pattern_snapshots_before_self_fill_and_rejects_bad_pointer() {
+        let mut d = surface();
+        d.message(304, &bitmap()).unwrap();
+        let mut msg = base();
+        msg.push(2);
+        msg.extend(words(&[48, 0, 1]));
+        msg.extend([8, 0]);
+        msg.extend([0; 13]);
+        msg.extend(descriptor(104, 4, 2));
+        msg.extend(words(&[0]));
+        assert!(d.message(302, &msg).is_err());
+        msg[22] = 49;
+        d.message(302, &msg).unwrap();
+        assert_eq!(pixels(&d)[0], 11);
+        assert_eq!(pixels(&d)[16], 22);
+    }
+
     #[test]
     fn masks_respect_bit_order_stride_origin_clipping_and_inversion() {
         for (format, flags, data) in [(1, 4, [1, 0xff, 2, 0xff]), (2, 0, [0x40, 0xff, 0x80, 0xff])]

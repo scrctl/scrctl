@@ -49,16 +49,16 @@ impl Rop {
     }
 }
 
-enum Op {
+enum Op<'a> {
     Copy,
     Raster(Rop),
-    Opaque(u32, Rop),
-    Ternary(u32, u8),
+    Opaque(Brush<'a>, Rop),
+    Ternary(Brush<'a>, u8),
     Key(u32),
     Over(u8),
 }
 
-impl Op {
+impl Op<'_> {
     fn raster(desc: u16, input: u16) -> Result<Self> {
         if desc == PUT {
             Ok(Self::Copy)
@@ -66,13 +66,14 @@ impl Op {
             Ok(Self::Raster(Rop::new(desc, input, 4)?))
         }
     }
-    fn write(&self, dest: &mut [u8; 4], src: u32) {
+    fn write(&self, dest: &mut [u8; 4], src: u32, x: u16, y: u16) {
         let d = u32::from_le_bytes(*dest);
         let out = match *self {
             Self::Copy => src,
             Self::Raster(op) => op.apply(src, d),
-            Self::Opaque(brush, op) => op.apply(brush, src),
-            Self::Ternary(brush, code) => {
+            Self::Opaque(ref brush, op) => op.apply(brush.color(x, y), src),
+            Self::Ternary(ref brush, code) => {
+                let brush = brush.color(x, y);
                 // ROP3 truth-table index = (pattern << 2) | (source << 1) | destination.
                 let mut out = 0;
                 for bit in 0..8 {
@@ -105,7 +106,7 @@ impl Op {
 }
 
 enum Source<'a> {
-    Solid(u32),
+    Brush(Brush<'a>),
     Pixels(Image<'a>, Rect, bool),
 }
 
@@ -157,11 +158,67 @@ impl Image<'_> {
     }
 }
 
-fn solid(b: &[u8], at: usize, id: u16) -> Result<u32> {
-    if b.get(at) != Some(&1) {
-        return Err(Error::Unsupported(id));
+enum Brush<'a> {
+    Solid(u32),
+    Pattern(Image<'a>, i32, i32),
+}
+
+impl<'a> Brush<'a> {
+    // Unlike a solid brush, a pattern carries a message-relative image
+    // pointer and a signed origin. The ROP and mask follow the union.
+    fn end(b: &[u8], at: usize, id: u16) -> Result<usize> {
+        match b.get(at) {
+            Some(1) => Ok(at + 5),
+            Some(2) => Ok(at + 13),
+            Some(_) => Err(Error::Unsupported(id)),
+            None => Err(Error::Protocol),
+        }
     }
-    u32_at(b, at + 1)
+
+    fn decode(display: &mut super::Display, b: &'a [u8], at: usize, end: usize) -> Result<Self> {
+        let value = u32_at(b, at + 1)?;
+        if b[at] == 1 {
+            return Ok(Self::Solid(value));
+        }
+        let ptr = value as usize;
+        if ptr < end {
+            return Err(Error::Protocol);
+        }
+        let descriptor = b.get(ptr..).ok_or(Error::Protocol)?;
+        let tile = if descriptor.get(8) == Some(&104) {
+            // Snapshot a surface once, including when it is also the target.
+            let f = display.surface_mut(u32_at(descriptor, 18)?)?;
+            Image {
+                width: f.width(),
+                height: f.height(),
+                bytes: 4,
+                stride: usize::from(f.width()) * 4,
+                flip: false,
+                alpha: false,
+                data: f.pixels().to_vec().into(),
+            }
+        } else {
+            display.images.decode(b, ptr)?
+        };
+        Ok(Self::Pattern(
+            tile,
+            u32_at(b, at + 5)? as i32,
+            u32_at(b, at + 9)? as i32,
+        ))
+    }
+
+    fn color(&self, x: u16, y: u16) -> u32 {
+        match self {
+            Self::Solid(c) => *c,
+            Self::Pattern(image, ox, oy) => {
+                // Phase is in surface coordinates, even across disjoint clips.
+                let axis = |v: u16, origin: i32, size: u16| {
+                    (i64::from(v) - i64::from(origin)).rem_euclid(i64::from(size)) as u16
+                };
+                image.pixel(axis(x, *ox, image.width), axis(y, *oy, image.height))
+            }
+        }
+    }
 }
 
 // QMask refers to a one-bit image. Read it directly, without allocating an
@@ -251,15 +308,7 @@ pub(super) fn paint(
     dst: Rect,
     clips: &[Rect],
 ) -> Result<()> {
-    let mask = match id {
-        302 => Mask::parse(b, p + 7, id)?,
-        303 => Mask::parse(b, p + 28, id)?,
-        304 | 305 => Mask::parse(b, p + 23, id)?,
-        306..=308 => Mask::parse(b, p, id)?,
-        309 => Mask::parse(b, p + 27, id)?,
-        _ => None,
-    };
-    let (source, op) = match id {
+    let (source, op, mask) = match id {
         104 => {
             let x = small(b, p)?;
             let y = small(b, p + 4)?;
@@ -278,11 +327,14 @@ pub(super) fn paint(
             (
                 Source::Pixels(image, Rect { x: 0, y: 0, ..dst }, false),
                 Op::Copy,
+                None,
             )
         }
         302 => {
-            let brush = solid(b, p, id)?;
-            (Source::Solid(brush), Op::raster(u16_at(b, p + 5)?, 2)?)
+            let rop = Brush::end(b, p, id)?;
+            let mask = Mask::parse(b, rop + 2, id)?;
+            let brush = Brush::decode(display, b, p, rop + 15)?;
+            (Source::Brush(brush), Op::raster(u16_at(b, rop)?, 2)?, mask)
         }
         306..=308 => {
             let code = match id {
@@ -290,67 +342,86 @@ pub(super) fn paint(
                 307 => WHITE,
                 _ => INVERT,
             };
-            (Source::Solid(0), Op::raster(code, 2)?)
+            (
+                Source::Brush(Brush::Solid(0)),
+                Op::raster(code, 2)?,
+                Mask::parse(b, p, id)?,
+            )
         }
-        _ => {
-            let (start, end, linear, op) = match id {
-                303 => {
-                    let brush = solid(b, p + 20, id)?;
-                    let rop = Rop::new(u16_at(b, p + 25)?, 2, 1)?;
-                    (p, p + 41, scale(b, p + 27)?, Op::Opaque(brush, rop))
-                }
-                304 | 305 => (
-                    p,
-                    p + 36,
-                    scale(b, p + 22)?,
-                    Op::raster(u16_at(b, p + 20)?, 1)?,
-                ),
-                309 => {
-                    let brush = solid(b, p + 20, id)?;
-                    (p, p + 40, scale(b, p + 26)?, Op::Ternary(brush, b[p + 25]))
-                }
-                312 => (p, p + 28, false, Op::Key(u32_at(b, p + 24)?)),
-                313 => {
-                    let flags = u16_at(b, p)?;
-                    if flags & 0xfc != 0 {
-                        return Err(Error::Protocol);
-                    }
-                    (p + 2, p + 22, false, Op::Over(b[p + 1]))
-                }
-                _ => return Err(Error::Unsupported(id)),
+        303 | 309 => {
+            let rop = Brush::end(b, p + 20, id)?;
+            let mode = rop + if id == 303 { 2 } else { 1 };
+            let mask = Mask::parse(b, mode + 1, id)?;
+            let end = mode + 14;
+            // Decode in wire order so the pattern can use an earlier palette.
+            let source = pixels(display, b, p, end, scale(b, mode)?)?;
+            let brush = Brush::decode(display, b, p + 20, end)?;
+            let op = if id == 303 {
+                Op::Opaque(brush, Rop::new(u16_at(b, rop)?, 2, 1)?)
+            } else {
+                Op::Ternary(brush, b[rop])
             };
-            let ptr = u32_at(b, start)? as usize;
-            if ptr < end {
+            (source, op, mask)
+        }
+        304 | 305 => {
+            let mask = Mask::parse(b, p + 23, id)?;
+            let op = Op::raster(u16_at(b, p + 20)?, 1)?;
+            (pixels(display, b, p, p + 36, scale(b, p + 22)?)?, op, mask)
+        }
+        312 => (
+            pixels(display, b, p, p + 28, false)?,
+            Op::Key(u32_at(b, p + 24)?),
+            None,
+        ),
+        313 => {
+            let flags = u16_at(b, p)?;
+            if flags & 0xfc != 0 {
                 return Err(Error::Protocol);
             }
-            let descriptor = b.get(ptr..).ok_or(Error::Protocol)?;
-            if descriptor.get(8) == Some(&104) {
-                let src = display.surface_mut(u32_at(descriptor, 18)?)?;
-                let area = rect(b, start + 4, src.width(), src.height())?;
-                // Snapshot only the requested source. A self-copy can overlap.
-                let data = rfb_codec::copy_region_from(src, area).ok_or(Error::Protocol)?;
-                let image = Image {
-                    width: area.width,
-                    height: area.height,
-                    bytes: 4,
-                    stride: usize::from(area.width) * 4,
-                    flip: false,
-                    alpha: false,
-                    data: data.into(),
-                };
-                (
-                    Source::Pixels(image, Rect { x: 0, y: 0, ..area }, linear),
-                    op,
-                )
-            } else {
-                let image = display.images.decode(b, ptr)?;
-                let src = rect(b, start + 4, image.width, image.height)?;
-                (Source::Pixels(image, src, linear), op)
-            }
+            (
+                pixels(display, b, p + 2, p + 22, false)?,
+                Op::Over(b[p + 1]),
+                None,
+            )
         }
+        _ => return Err(Error::Unsupported(id)),
     };
     blit(display.surface_mut(surface)?, source, op, dst, clips, mask);
     Ok(())
+}
+
+fn pixels<'a>(
+    display: &mut super::Display,
+    b: &'a [u8],
+    start: usize,
+    end: usize,
+    linear: bool,
+) -> Result<Source<'a>> {
+    let ptr = u32_at(b, start)? as usize;
+    if ptr < end {
+        return Err(Error::Protocol);
+    }
+    let descriptor = b.get(ptr..).ok_or(Error::Protocol)?;
+    if descriptor.get(8) == Some(&104) {
+        let src = display.surface_mut(u32_at(descriptor, 18)?)?;
+        let area = rect(b, start + 4, src.width(), src.height())?;
+        // Snapshot only the requested source. A self-copy can overlap.
+        let data = rfb_codec::copy_region_from(src, area).ok_or(Error::Protocol)?;
+        let image = Image {
+            width: area.width,
+            height: area.height,
+            bytes: 4,
+            stride: usize::from(area.width) * 4,
+            flip: false,
+            alpha: false,
+            data: data.into(),
+        };
+        Ok(Source::Pixels(image, Rect { x: 0, y: 0, ..area }, linear))
+    } else {
+        let image = display.images.decode(b, ptr)?;
+        let src = rect(b, start + 4, image.width, image.height)?;
+        Ok(Source::Pixels(image, src, linear))
+    }
 }
 
 pub(super) fn video(f: &mut Framebuffer, image: Image<'_>, src: Rect, dst: Rect, clips: &[Rect]) {
@@ -367,7 +438,7 @@ pub(super) fn video(f: &mut Framebuffer, image: Image<'_>, src: Rect, dst: Rect,
 fn blit(
     f: &mut Framebuffer,
     source: Source<'_>,
-    op: Op,
+    op: Op<'_>,
     dst: Rect,
     clips: &[Rect],
     mask: Option<Mask<'_>>,
@@ -390,7 +461,7 @@ fn blit(
             // Plain bitmap copies dominate the uncompressed path.
             if mask.is_none() && matches!(op, Op::Copy) {
                 match &source {
-                    Source::Solid(c) => {
+                    Source::Brush(Brush::Solid(c)) => {
                         row.fill((*c | OPAQUE).to_le_bytes());
                         continue;
                     }
@@ -421,10 +492,10 @@ fn blit(
                     *word |= mask;
                 }
                 let color = match &source {
-                    Source::Solid(c) => *c,
+                    Source::Brush(brush) => brush.color(dst.x + x, y),
                     Source::Pixels(img, src, linear) => img.sample(*src, dst, x, dy, *linear),
                 };
-                op.write(pixel, color);
+                op.write(pixel, color, dst.x + x, y);
             }
         }
     }
