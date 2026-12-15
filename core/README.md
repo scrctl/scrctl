@@ -49,16 +49,24 @@ automatic sizes to 4096 per axis. They do not persist automatic resizing.
 Multiple heads are read-only for layout changes until we can preserve their
 topology.
 
-### Validation on 2026-12-15
+### RFB resize checks
 
-With a private, loopback-only TigerVNC desktop initially at 1024×768, call
+On 2026-12-15, with a private, loopback-only TigerVNC desktop initially at 1024×768, call
 `Session::set_desktop_size` for 1280×720, 1920×1080 and 1024×768, waiting
 for each result. The Core framebuffer and the X server's `xrandr --current`
 matched each request. The temporary desktop was then stopped. This exercise
 used the Rust client directly. See the session tests for unsupported, refused,
-forwarded, timed-out and multi-screen cases. QEMU/QXL and the GUI menus have
-not been verified end to end. See [SPICE transport notes](SPICE.md) for
-the separate native protocol.
+forwarded, timed-out and multi-screen cases.
+
+On 2026-12-16 the TigerVNC sequence passed again. A separate x11vnc
+desktop on Xvfb advertised the extension but prohibited resizing. On a
+real QEMU 10.0.13 Windows QXL guest with VNC clipboard support, open
+Display Settings → Remote Resolution in macOS build 440. Both 1280×720
+and 1920×1080 failed to obtain confirmation. The framebuffer stayed at
+1024×768. An isolated diskless QEMU QXL fixture returned ExtendedDesktopSize
+reason 1, result 3 and retained 720×400. Only the isolated run captured
+the numeric result. See [SPICE transport notes](SPICE.md#follow-up-verification-on-2026-12-16)
+for a successful resize on a different Windows guest over native SPICE.
 
 ## RFB text clipboard
 

@@ -1,6 +1,6 @@
 # Native SPICE transport evaluation
 
-Status on 2026-12-15 — an experimental portable Rust client and an optional
+Status on 2026-12-16 — an experimental portable Rust client and an optional
 Linux GTK viewer. No protocol probing is performed.
 
 ## Portable SPICE session
@@ -48,10 +48,12 @@ channel and its local position. This layout is local to the client.
 
 The portable client requests AUTO_LZ on servers with preferred compression.
 The CPU decodes raw and indexed bitmaps, QUIC, LZ, GLZ, zlib-wrapped GLZ,
-JPEG and JPEG with alpha. Drawing includes scaled copies, clipping, solid
-fills, copy-bits, transparency and common raster operations. Unsupported
-instructions, including external masks, offscreen surfaces, glyphs, strokes
-and LZ4, can still end a session. Only MJPEG is advertised for video. Its
+JPEG, JPEG with alpha and chained LZ4 blocks. Drawing includes scaled
+copies, clipping, solid fills, copy-bits, transparency, common raster
+operations and inline one-bit bitmap masks. Offscreen xRGB surfaces are
+scoped to a display channel. Their contents become visible when copied
+to the primary surface. Cached masks, glyphs, strokes and unsupported
+surface formats can still end a session. Only MJPEG is advertised for video. Its
 per-stream decoder handles size changes, clip lists and abbreviated JPEG
 tables. There is no audio/video clock synchronization or hardware video
 decode. GPU presentation is separate from image decoding.
@@ -144,6 +146,34 @@ negotiates raw signed little-endian 16-bit mono or stereo, and queues at most
   Enabling and reopening playback negotiated RAW only on the latter and
   closing removed channel 5. No audio samples or audible output were
   verified in this silent fixture.
+
+### Follow-up verification on 2026-12-16
+
+* Windows 11 IoT Enterprise LTSC 24H2 initially used Microsoft Basic
+  Display Adapter. The resolution control was disabled at 1280×800.
+  Install the matching Microsoft-signed Red Hat QXL controller driver
+  (10.0.0.21000). Device Manager reported no error. With a single
+  active display and a direct SPICE agent, use macOS Scrctl build 440
+  over PVE SPICE TLS. In Display Settings → Remote Resolution, request
+  1280×720 starting at 1920×1080, then restore 1920×1080. At each step
+  compare the framebuffer dimensions with CurrentHorizontalResolution
+  and CurrentVerticalResolution from Win32_VideoController. Both sides
+  agreed at all three sizes. The mobile clients have not repeated this
+  test since the driver change. See [RFB validation](README.md#rfb-resize-checks)
+  for the separate QEMU VNC guest.
+* On an isolated QEMU 10.0.13 guest with an AC97 device and SPICE audio,
+  generate a stereo 44.1 kHz square wave through ALSA. Over TLS the
+  portable client received 48 kHz stereo PCM. In about three seconds,
+  288,942 of 288,960 interleaved samples were nonzero (301 packets).
+  Disable playback and check that `next_audio()` returns `None`. After
+  re-enabling, 287,982 of 288,000 samples were nonzero (300 packets).
+  Peak magnitude was 12,000 in each run. This checks the receiver only.
+  The Windows guest above had no audio device. Speaker playback and the
+  location of the sample rate conversion remain unverified.
+* Run `cargo test --locked -p spice-engine --lib` in core. The 63 tests
+  include synthetic draws for offscreen lifetime and copy, mask clipping
+  and inversion, and LZ4 orientation, block history and truncated input.
+  These changes postdate the build 440 session.
 
 ### Isolating absolute pointer failures on QXL (2026-12-15)
 
@@ -352,8 +382,8 @@ driver will apply a particular size. The portable SPICE tests above cover a diff
 
 ## Remaining integration work
 
-- Investigate application of monitor changes in Windows QXL and verify
-  actual guest geometry independently. Exercise reconnection and expiry.
+- Repeat the Windows QXL resize check on mobile clients. Exercise
+  reconnection and ticket expiry.
 - Validate independent display channels with real secondary hardware,
   audible playback, cancellation and large file uploads on devices.
 - Extend drawing compatibility, video codecs and accelerated decoding.
