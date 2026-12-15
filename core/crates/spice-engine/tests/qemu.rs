@@ -75,7 +75,8 @@ async fn tls_guest() {
                 let expected=b"CONNECT pvespiceproxy:test::sample:26091 HTTP/1.1\r\nHost: pvespiceproxy:test::sample:26091\r\n\r\n";
                 let mut buf = vec![0; expected.len()];
                 client.read_exact(&mut buf).await.unwrap();
-                assert_eq!(buf, expected);
+                let expired = b"CONNECT pvespiceproxy:test::stale1:26091 HTTP/1.1\r\nHost: pvespiceproxy:test::stale1:26091\r\n\r\n";
+                assert!(buf == expected || buf == expired);
                 let mut guest = tokio::net::TcpStream::connect(("127.0.0.1", port))
                     .await
                     .unwrap();

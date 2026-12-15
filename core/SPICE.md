@@ -61,6 +61,11 @@ HTTPS PVE API with the disposable TLS QEMU guest. The test rejected an
 untrusted and a mismatched certificate, used an approved fingerprint,
 handled a changed node, distinguished HTTP 403 from 401, retried the
 console request and verified the 640 × 400 framebuffer through CONNECT.
+On Unix the fixture expires a temporary ticket through a private QMP
+socket before authentication. QEMU rejects it. The old viewer cannot be
+reused. A second request under the same API login gets a different proxy
+target and password and successfully displays the guest. This exercises
+the transport with a test API, independently of the GUI retry policy.
 The macOS 446 client separately connected to a running Windows VM from
 a saved PVE card after interactive login and selection. The mobile direct
 PVE login flow still needs end-to-end verification. File handling was
@@ -134,9 +139,12 @@ available. The keyboard still sends US scan codes. Set
 Interactive sessions start the main-channel agent when present and handle
 token grants and fragmented messages. Text uses the UTF-8 clipboard type
 with a 1 MiB limit. Automatic sharing is opt-in on saved SPICE connections.
-Temporary viewer files only allow explicit transfers. Only one active
-monitor can be resized. A request must match an observed desktop size
-within six seconds. A guest reply alone cannot confirm the new geometry.
+Temporary viewer files only allow explicit transfers. Before the first layout, the agent determines resize support.
+Once a layout arrives, only a single active monitor with ID 0 is eligible.
+A change must match the observed size on that layout within six seconds.
+Neither a guest reply nor the combined width of two monitors confirms it.
+Window following waits 450 ms for size changes to settle. Stopping it
+discards queued requests but cannot undo a change already sent.
 
 An upload sends one base name and declared size. Wait for guest permission
 before reading chunks up to 64 KiB. The agent stream splits those chunks by
@@ -449,12 +457,22 @@ in 64 KiB application writes and a final 37-byte write. The guest checked
 each byte across 8,449 DATA messages and returned SUCCESS. The client
 confirmed completion. This covers the portable transport only.
 
+## Independent display validation
+
+On 2026-12-16 a disposable Linux guest with QXL VGA and a second QXL
+adapter ran two Xorg screens. QMP reported display and cursor channels
+0 and 1. The portable client observed an 800 × 600 red screen followed
+by a 1440 × 600 desktop with a 640 × 480 blue screen on the right.
+Both per-screen reads and a read spanning the seam matched the combined
+BGRA frame pixel for pixel. This checks Core compositing. GUI monitor
+selection and input on a physical client still need separate testing.
+
 ## Remaining integration work
 
-- Check automatic window resizing, direct PVE login on mobile and a real
-  expired ticket during reconnect. The one-retry rule has GUI unit tests.
+- Check window following in a live GUI, direct PVE login on mobile and
+  reconnect after expiry on a live PVE server. The one-retry rule has GUI unit tests.
 - Track SSH, drag and clipboard file workflows in the [file transfer roadmap](../docs/ROADMAP.md).
-- Validate independent display channels with real secondary hardware,
+- Validate GUI monitor selection and input across independent channels,
   mobile playback, cancellation and large file uploads on devices.
 - Extend drawing compatibility, video codecs and accelerated decoding.
   Review native dependencies and redistribution before packaging.

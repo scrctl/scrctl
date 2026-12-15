@@ -28,7 +28,7 @@ truncate -s 1440K "$SCRCTL_SPICE_FIXTURE/boot.img"
 (
     cd "$SCRCTL_SPICE_FIXTURE"
     exec qemu-system-x86_64 "$@" -accel tcg -m 64 -nodefaults -display none -nic none \
-      -device qxl-vga,max_outputs=2 -drive file=boot.img,format=raw,if=floppy,readonly=on -boot a \
+      -qmp unix:control.sock,server=on,wait=off -device qxl-vga,max_outputs=2 -drive file=boot.img,format=raw,if=floppy,readonly=on -boot a \
       -object secret,id=testpass,file=ticket \
       -spice "addr=127.0.0.1,tls-port=26091,tls-channel=default,x509-dir=$PWD/tls,password-secret=testpass,image-compression=${COMPRESSION:-auto_glz}" \
       -debugcon file:boot.log -trace 'enable=input_event_*,file=input.log'
