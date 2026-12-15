@@ -13,16 +13,74 @@ const WINDOW: u16 = 64;
 /// in sequence order; RTCP is delivered immediately without consuming a number.
 /// A lost packet is visible to the depacketizer as a gap, never renumbered.
 pub struct AppleVideoStream {
-    socket: UdpSocket,
+    socket: Input,
+    tiled: bool,
     receiver: AppleVideoReceiver,
     order: Reorder,
     buffer: Vec<u8>,
 }
 
+enum Input {
+    Udp(UdpSocket),
+    Framed {
+        reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        bytes: bytes::BytesMut,
+    },
+}
+
+impl Input {
+    // Keep partial length/payload across cancellation by the RFB event loop.
+    async fn recv(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use bytes::Buf;
+        use tokio::io::AsyncReadExt;
+        match self {
+            Self::Udp(socket) => socket.recv(out).await,
+            Self::Framed { reader, bytes } => loop {
+                if bytes.len() >= 2 {
+                    let n = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+                    if n == 0 || n > out.len() {
+                        return Err(io::Error::other("invalid media length"));
+                    }
+                    if bytes.len() >= n + 2 {
+                        out[..n].copy_from_slice(&bytes[2..2 + n]);
+                        bytes.advance(2 + n);
+                        return Ok(n);
+                    }
+                }
+                bytes.reserve(4096);
+                if reader.read_buf(bytes).await? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            },
+        }
+    }
+}
+
 impl AppleVideoStream {
     pub fn new(socket: UdpSocket, receiver: AppleVideoReceiver, max_wait: Duration) -> Self {
+        Self::with_input(Input::Udp(socket), receiver, max_wait)
+    }
+
+    /// A stream of SRTP datagrams, each preceded by a big-endian u16 length.
+    pub fn framed(
+        reader: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+        receiver: AppleVideoReceiver,
+        max_wait: Duration,
+    ) -> Self {
+        Self::with_input(
+            Input::Framed {
+                reader: Box::new(reader),
+                bytes: bytes::BytesMut::new(),
+            },
+            receiver,
+            max_wait,
+        )
+    }
+
+    fn with_input(socket: Input, receiver: AppleVideoReceiver, max_wait: Duration) -> Self {
         Self {
             socket,
+            tiled: false,
             receiver,
             order: Reorder {
                 next: None,
@@ -31,6 +89,22 @@ impl AppleVideoStream {
             },
             buffer: vec![0; 65_535],
         }
+    }
+
+    /// An ordered pipe multiplexing up to four separately sequenced tiles.
+    /// Do not reorder independent sources against a shared sequence number.
+    pub fn framed_tiles(
+        reader: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+        mut receiver: AppleVideoReceiver,
+        count: usize,
+    ) -> io::Result<Self> {
+        if !(2..=4).contains(&count) {
+            return Err(io::Error::other("unsupported tile count"));
+        }
+        receiver.set_tile_count(count);
+        let mut stream = Self::framed(reader, receiver, Duration::ZERO);
+        stream.tiled = true;
+        Ok(stream)
     }
 
     /// Invalid packets never enter the queue. The normal in-order path borrows
@@ -56,7 +130,7 @@ impl AppleVideoStream {
                     return Ok(AuthenticatedVideoPacket::Rtcp(&self.buffer[..len]));
                 }
                 Some(AuthenticatedVideoPacket::Rtp(packet)) => {
-                    if self.order.accept_now(packet, Instant::now()) {
+                    if self.tiled || self.order.accept_now(packet, Instant::now()) {
                         let len = packet.len();
                         return Ok(AuthenticatedVideoPacket::Rtp(&self.buffer[..len]));
                     }
@@ -128,6 +202,29 @@ impl Reorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_split_read_preserves_framing() {
+        use tokio::io::AsyncWriteExt;
+        let (reader, mut writer) = tokio::io::duplex(64);
+        let mut input = Input::Framed {
+            reader: Box::new(reader),
+            bytes: bytes::BytesMut::new(),
+        };
+        let mut out = [0; 8];
+        writer.write_all(&[0, 3, 11]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), input.recv(&mut out))
+                .await
+                .is_err()
+        );
+        writer.write_all(&[12, 13, 0, 1, 14, 0, 0]).await.unwrap();
+        assert_eq!(input.recv(&mut out).await.unwrap(), 3);
+        assert_eq!(&out[..3], &[11, 12, 13]);
+        assert_eq!(input.recv(&mut out).await.unwrap(), 1);
+        assert_eq!(out[0], 14);
+        assert!(input.recv(&mut out).await.is_err());
+    }
 
     fn order() -> Reorder {
         Reorder {

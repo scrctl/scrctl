@@ -69,10 +69,10 @@ pub struct AppleMediaStartup {
 }
 
 /// Media was requested by the server. Both UDP ports are reserved.
-pub struct AppleMediaReady {
+pub struct AppleMediaReady<S = AppleMediaSockets> {
     startup: AppleMediaStartup,
     notification: Vec<u8>,
-    sockets: AppleMediaSockets,
+    sockets: S,
 }
 
 /// Answer parameters are opaque until the media backend validates them.
@@ -82,9 +82,9 @@ pub struct SingleVideoAnswer {
     pub video: Vec<u8>,
 }
 
-pub struct AppleMediaConnection {
+pub struct AppleMediaConnection<S = AppleMediaSockets> {
     pub session: Session,
-    pub sockets: AppleMediaSockets,
+    pub sockets: S,
     pub answer: SingleVideoAnswer,
     pub control: broadcast::Receiver<Vec<u8>>,
 }
@@ -128,6 +128,30 @@ impl AppleMediaStartup {
         })
     }
 
+    /// Caller owns the protected transport (e.g. a host-verified SSH channel).
+    /// Use prepare_with for its distinct media path. Never fall back to direct TCP.
+    pub async fn over_stream<T>(stream: T, config: SessionConfig) -> Result<Self, SessionError>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        if !config.apple_session
+            || config.ssh.is_some()
+            || config.wireguard.is_some()
+            || config.openvpn.is_some()
+        {
+            return Err(SessionError::InvalidInput(
+                "expected standalone Apple stream",
+            ));
+        }
+        let (sender, inbox) = broadcast::channel(8);
+        let session = Session::connect_media_stream(stream, config, sender).await?;
+        Ok(Self {
+            session,
+            inbox,
+            on_event: None,
+        })
+    }
+
     /// Drain ordinary events during both notification and answer waits. Keep
     /// the handler nonblocking. Without it, events remain queued for the GUI.
     pub fn with_event_handler(mut self, handler: impl FnMut(Event) + Send + 'static) -> Self {
@@ -151,13 +175,36 @@ impl AppleMediaStartup {
 
     /// Wait for the server notice and reserve ports without sending any offer.
     /// Callers using this separately from start() must apply their own deadline.
-    pub async fn prepare(mut self) -> Result<AppleMediaReady, StartupError> {
+    pub async fn prepare(self) -> Result<AppleMediaReady, StartupError> {
+        self.prepare_with(async |session, audio_port, video_port| {
+            session
+                .bind_apple_media_sockets(MediaControl::Notification {
+                    audio_port,
+                    video_port,
+                })
+                .await
+        })
+        .await
+    }
+
+    /// Bind the two channels under the caller's startup deadline, before sending
+    /// any offer. Relays must not inspect or change the encrypted payload.
+    pub async fn prepare_with<S>(
+        mut self,
+        bind: impl AsyncFnOnce(&Session, u16, u16) -> Result<S, SessionError>,
+    ) -> Result<AppleMediaReady<S>, StartupError> {
         let body = self.receive().await?;
-        let notification = match control(&body)? {
-            msg @ MediaControl::Notification { .. } => msg,
-            _ => return Err(StartupError::InvalidControl),
+        let MediaControl::Notification {
+            audio_port,
+            video_port,
+        } = control(&body)?
+        else {
+            return Err(StartupError::InvalidControl);
         };
-        let sockets = self.session.bind_apple_media_sockets(notification).await?;
+        if audio_port == 0 || video_port == 0 || audio_port == video_port {
+            return Err(StartupError::InvalidControl);
+        }
+        let sockets = bind(&self.session, audio_port, video_port).await?;
         Ok(AppleMediaReady {
             startup: self,
             notification: body,
@@ -186,12 +233,12 @@ fn control_error(error: broadcast::error::RecvError) -> StartupError {
     }
 }
 
-impl AppleMediaReady {
+impl<S> AppleMediaReady<S> {
     /// Send the offer and wait for the answer under the caller's deadline.
     pub async fn configure(
         self,
         offer: &SingleVideoConfiguration<'_>,
-    ) -> Result<AppleMediaConnection, StartupError> {
+    ) -> Result<AppleMediaConnection<S>, StartupError> {
         let Self {
             mut startup,
             notification,

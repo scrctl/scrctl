@@ -27,6 +27,8 @@ pub struct AppleVideoReceiver {
     rtp: TrafficKeys,
     rtcp: TrafficKeys,
     rtp_replay: ReplayWindow,
+    tile_limit: usize,
+    tiles: Vec<(u32, ReplayWindow)>,
     rtcp_replay: ReplayWindow,
 }
 
@@ -48,8 +50,14 @@ impl AppleVideoReceiver {
             rtp: TrafficKeys::derive(master_key, master_salt, 0),
             rtcp: TrafficKeys::derive(master_key, master_salt, 3),
             rtp_replay: ReplayWindow::default(),
+            tile_limit: 1,
+            tiles: Vec::new(),
             rtcp_replay: ReplayWindow::default(),
         })
+    }
+
+    pub(super) fn set_tile_count(&mut self, count: usize) {
+        self.tile_limit = count;
     }
 
     /// Authenticates a datagram before modifying its buffer or replay state.
@@ -69,7 +77,7 @@ impl AppleVideoReceiver {
     }
 
     fn open_rtp<'a>(&mut self, packet: &'a mut [u8], tag: &[u8]) -> Option<&'a [u8]> {
-        if packet[1] & 0x7f != self.payload_type || read_u32(packet, 8) != self.ssrc {
+        if packet[1] & 0x7f != self.payload_type {
             return None;
         }
         let mut header_len = RTP_HEADER_LEN + usize::from(packet[0] & 0xf) * 4;
@@ -80,17 +88,37 @@ impl AppleVideoReceiver {
         if header_len > packet.len() {
             return None;
         }
-        let index = self.rtp_replay.estimate_rtp_index(read_u16(packet, 2))?;
-        if !self.rtp_replay.accepts(index) {
+        // A secondary tile can share the negotiated keys but never replay state.
+        // Do not reserve a slot until authentication succeeds.
+        let source = read_u32(packet, 8);
+        if source.wrapping_sub(self.ssrc) >= self.tile_limit as u32 {
+            return None;
+        }
+        let mut initial = ReplayWindow::default();
+        let mut new_source = false;
+        let replay = if source == self.ssrc {
+            &mut self.rtp_replay
+        } else if let Some(i) = self.tiles.iter().position(|(id, _)| *id == source) {
+            &mut self.tiles[i].1
+        } else if self.tiles.len() + 1 < self.tile_limit && source != 0 {
+            new_source = true;
+            &mut initial
+        } else {
+            return None;
+        };
+        let index = replay.estimate_rtp_index(read_u16(packet, 2))?;
+        if !replay.accepts(index) {
             return None;
         }
         let roc = (index >> 16) as u32;
         let mut mac = self.rtp.mac(packet);
         mac.update(&roc.to_be_bytes());
         mac.verify_truncated_left(tag).ok()?;
-        self.rtp
-            .decrypt(self.ssrc, index, &mut packet[header_len..]);
-        self.rtp_replay.record(index);
+        self.rtp.decrypt(source, index, &mut packet[header_len..]);
+        replay.record(index);
+        if new_source {
+            self.tiles.push((source, initial));
+        }
         Some(packet)
     }
 
@@ -230,6 +258,34 @@ mod tests {
     use std::time::Duration;
     use tokio::net::UdpSocket;
     use tokio::time::timeout;
+
+    #[test]
+    fn tile_slots_require_authentication_and_have_independent_replay_windows() {
+        let mut receiver = AppleVideoReceiver::new(7, 100, &[3; 32], &[4; 14]).unwrap();
+        let keys = TrafficKeys::derive(&[3; 32], &[4; 14], 0);
+        let packet = |src: u8| {
+            let mut bytes = vec![0x80, 100, 0, 1, 0, 0, 0, 1, 0, 0, 0, src, 40];
+            keys.decrypt(src.into(), 1, &mut bytes[12..]);
+            let mut mac = keys.mac(&bytes);
+            mac.update(&[0; 4]);
+            bytes.extend_from_slice(&mac.finalize().into_bytes()[..TAG_LEN]);
+            bytes
+        };
+        assert!(receiver.open(&mut packet(8)).is_none());
+        receiver.set_tile_count(2);
+        let mut bad = packet(8);
+        bad[12] ^= 1;
+        assert!(receiver.open(&mut bad).is_none());
+        for id in [8, 7] {
+            let mut raw = packet(id);
+            let Some(AuthenticatedVideoPacket::Rtp(data)) = receiver.open(&mut raw) else {
+                panic!()
+            };
+            assert_eq!(data[12], 40);
+            assert!(receiver.open(&mut packet(id)).is_none());
+        }
+        assert!(receiver.open(&mut packet(9)).is_none());
+    }
 
     #[tokio::test]
     async fn udp_stream_reorders_authenticated_packets_and_flushes_on_silence() {

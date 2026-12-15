@@ -1,7 +1,10 @@
 //! Guest or account-authorized macOS development probe. No framebuffer or key logging.
 //! By default it stops at the port notification. The media
-//! configuration contains fresh SRTP secrets, so only permit a literal
-//! loopback transport for the full development exchange.
+//! configuration contains fresh SRTP secrets, so require loopback or a host-verified
+//! SSH control pipe for the full development exchange.
+#[cfg(unix)]
+#[path = "apple_media_probe/lan.rs"]
+mod lan;
 use rfb_engine::apple_media::{
     AppleMediaReady, AppleMediaStartup, AppleVideoReceiver, AppleVideoStream,
     AuthenticatedVideoPacket,
@@ -54,15 +57,27 @@ impl Drop for Helper {
     }
 }
 
+enum PathMedia {
+    Datagram(rfb_engine::apple_media::AppleMediaSockets),
+    #[cfg(unix)]
+    Reliable(tokio::net::UnixStream),
+}
+
 async fn exchange(
-    ready: AppleMediaReady,
+    ready: AppleMediaReady<PathMedia>,
     mut helper: Helper,
     audio: &[u8],
     video: &[u8],
     playback: bool,
+    canvas: bool,
+    size: &str,
 ) -> Result<()> {
-    let args: &[&str] = if playback { &["--playback"] } else { &[] };
-    let mut decoder = Helper::start("first-frame", args)?;
+    let args: &[&str] = if playback { &["--playback", size] } else { &[] };
+    let mut decoder = if canvas {
+        None
+    } else {
+        Some(Helper::start("first-frame", args)?)
+    };
     let mut random = std::fs::File::open("/dev/urandom")?;
     let mut keys = Zeroizing::new([[[0u8; KEY_RECORD_LEN]; 2]; 2]);
     random.read_exact(keys.as_flattened_mut().as_flattened_mut())?;
@@ -107,10 +122,18 @@ async fn exchange(
         return Err("negotiator failed".into());
     }
     let ssrc = u32::from_be_bytes(meta[..4].try_into()?);
-    let pt = meta[4];
+    // The high bit is reserved in this private pipe for four-strip HEVC.
+    #[cfg(unix)]
+    let tiled = meta[4] & 128 != 0;
+    let pt = meta[4] & 127;
 
-    let mut output = decoder.0.stdin.take().ok_or("decoder input")?;
+    let mut output: Box<dyn Write> = if let Some(decoder) = &mut decoder {
+        Box::new(decoder.0.stdin.take().ok_or("decoder input")?)
+    } else {
+        Box::new(std::io::stdout().lock())
+    };
     output.write_all(&meta)?;
+    output.flush()?;
     // The second record is server-to-viewer on the tested 27.0 host.
     // Only forward authenticated media from the negotiated video source.
     let record = &keys[1][1];
@@ -118,21 +141,39 @@ async fn exchange(
         AppleVideoReceiver::new(ssrc, pt, record[..32].try_into()?, record[32..].try_into()?)
             .ok_or("unsupported RTP configuration")?;
     drop(keys);
-    let mut stream = AppleVideoStream::new(conn.sockets.video, receiver, Duration::from_millis(12));
-    let deadline = start + Duration::from_secs(if playback { 30 } else { 10 });
+    let wait = Duration::from_millis(12);
+    let mut stream = match conn.sockets {
+        PathMedia::Datagram(sockets) => AppleVideoStream::new(sockets.video, receiver, wait),
+        #[cfg(unix)]
+        PathMedia::Reliable(pipe) if tiled => AppleVideoStream::framed_tiles(pipe, receiver, 4)?,
+        #[cfg(unix)]
+        PathMedia::Reliable(pipe) => AppleVideoStream::framed(pipe, receiver, wait),
+    };
+    let deadline = start
+        + Duration::from_secs(if canvas {
+            3590
+        } else if playback {
+            30
+        } else {
+            10
+        });
     let mut rtp = 0;
     let mut rtcp = 0;
     let mut control = conn.control;
     let mut control_open = true;
     loop {
-        if decoder.0.try_wait()?.is_some() || Instant::now() >= deadline {
+        if Instant::now() >= deadline
+            || decoder
+                .as_mut()
+                .is_some_and(|d| matches!(d.0.try_wait(), Ok(Some(_))))
+        {
             break;
         }
         tokio::select! {
             result = timeout_at(deadline, stream.recv()) => match result {
                 Ok(Ok(AuthenticatedVideoPacket::Rtp(payload))) => {
                     rtp += 1;
-                    if let Err(error) = write_blob(&mut output, payload) {
+                    if let Err(error) = write_blob(&mut output, payload).and_then(|()| Ok(output.flush()?)) {
                         if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) { break; }
                         return Err(error);
                     }
@@ -160,6 +201,9 @@ async fn exchange(
     let stopped_early = Instant::now() < deadline;
     drop(output);
     conn.session.disconnect().await;
+    let Some(mut decoder) = decoder else {
+        return Ok(());
+    };
     let status = decoder.0.wait()?;
     eprintln!("authenticated video RTP={rtp} RTCP={rtcp} decoder={status}");
     if !status.success() {
@@ -213,7 +257,11 @@ fn read_account(reader: &mut impl Read) -> Result<(String, String)> {
     Ok((field(reader)?, field(reader)?))
 }
 
-async fn check_login(username: String, password: String) -> Result<()> {
+async fn check_login<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: T,
+    username: String,
+    password: String,
+) -> Result<()> {
     use rfb_engine::handshake::{self, ClientConfig};
     use zeroize::Zeroize;
     let mut config = ClientConfig {
@@ -225,8 +273,6 @@ async fn check_login(username: String, password: String) -> Result<()> {
     };
     // End at ServerInit. No pixel request, media configuration or input.
     let outcome = timeout(Duration::from_secs(15), async {
-        let mut stream =
-            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 5900)).await?;
         let result = handshake::perform(&mut stream, &config).await?;
         if result.input_key.is_none() {
             return Err("account authentication unavailable".into());
@@ -245,10 +291,56 @@ async fn main() -> Result<()> {
     let host = std::env::args()
         .nth(1)
         .ok_or("usage: apple_media_probe <host> [--local-media]")?;
-    let mode = mode(&host, std::env::args().nth(2).as_deref())?;
-    if std::env::args().nth(3).is_some() {
+    let option = std::env::args().nth(2);
+    let canvas = matches!(
+        option.as_deref(),
+        Some("--ssh-canvas" | "--ssh-account-canvas")
+    );
+    let personal = matches!(
+        option.as_deref(),
+        Some("--ssh-account-check" | "--ssh-account-playback" | "--ssh-account-canvas")
+    );
+    let remote = personal || canvas || option.as_deref() == Some("--ssh-playback");
+    let size = std::env::args().nth(3).unwrap_or_else(|| "720p".into());
+    #[cfg(unix)]
+    let direct_udp = size.ends_with("-udp");
+    let size = size.strip_suffix("-udp").unwrap_or(&size).to_owned();
+    let (width, height) = match size.as_str() {
+        "720p" => (1280, 720),
+        "1080p" => (1920, 1080),
+        "4k" => (3840, 2160),
+        _ => return Err("unknown display size".into()),
+    };
+    if remote && size == "4k" && std::env::args().nth(3).is_some_and(|x| x.ends_with("-udp")) {
+        return Err("tiled playback requires the ordered transport".into());
+    }
+    if std::env::args().nth(if remote { 5 } else { 3 }).is_some() {
         return Err("unexpected argument".into());
     }
+    #[cfg(unix)]
+    let mut tunnel = if remote {
+        Some(lan::Lan::new(&host, std::env::args().nth(4).as_deref())?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if remote {
+        return Err("OpenSSH viewer requires macOS".into());
+    }
+    if canvas && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        return Err("canvas requires an output pipe".into());
+    }
+    let mode = if personal {
+        if option.as_deref() == Some("--ssh-account-check") {
+            Mode::AccountCheck
+        } else {
+            Mode::AccountPlayback
+        }
+    } else if remote {
+        Mode::GuestMedia
+    } else {
+        mode(&host, option.as_deref())?
+    };
     let mut config = SessionConfig::new(host, 5900);
     config.apple_session = true;
     if matches!(
@@ -261,7 +353,16 @@ async fn main() -> Result<()> {
         }
         let (username, password) = read_account(&mut std::io::stdin().lock())?;
         if mode == Mode::AccountCheck {
-            return check_login(username, password).await;
+            #[cfg(unix)]
+            if let Some(tunnel) = &mut tunnel {
+                return check_login(tunnel.control()?, username, password).await;
+            }
+            let socket = timeout(
+                Duration::from_secs(8),
+                tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 5900)),
+            )
+            .await??;
+            return check_login(socket, username, password).await;
         }
         config.username = Some(username);
         config.password = Some(password);
@@ -270,7 +371,14 @@ async fn main() -> Result<()> {
         config.mac_session_choice = Some(MacSessionChoice::Guest);
         eprintln!("requesting Apple screen sharing permission");
     }
-    let startup = timeout(Duration::from_secs(90), AppleMediaStartup::connect(config)).await??;
+    let startup = timeout(Duration::from_secs(90), async {
+        #[cfg(unix)]
+        if let Some(tunnel) = &mut tunnel {
+            return AppleMediaStartup::over_stream(tunnel.control()?, config).await;
+        }
+        AppleMediaStartup::connect(config).await
+    })
+    .await??;
     eprintln!(
         "connected: size={:?}, display+media={}",
         startup.session.size(),
@@ -282,8 +390,8 @@ async fn main() -> Result<()> {
     }
     let display = SingleSdrDisplay {
         modes: &[DisplayMode {
-            width: 1280,
-            height: 720,
+            width,
+            height,
             hidpi: false,
         }],
         dynamic_resolution: false,
@@ -295,13 +403,32 @@ async fn main() -> Result<()> {
         Event::Disconnected { kind, .. } => eprintln!("disconnect {kind:?}"),
         _ => {}
     });
-    let result = timeout(Duration::from_secs(15), startup.prepare()).await;
+    let result = timeout(Duration::from_secs(15), async {
+        startup
+            .prepare_with(async |session, a, v| {
+                #[cfg(unix)]
+                if let Some(tunnel) = &mut tunnel {
+                    return Ok(tunnel.media(a, v, direct_udp).await?);
+                }
+                Ok(PathMedia::Datagram(
+                    session
+                        .bind_apple_media_sockets(MediaControl::Notification {
+                            audio_port: a,
+                            video_port: v,
+                        })
+                        .await?,
+                ))
+            })
+            .await
+    })
+    .await;
     let ready = result?.map_err(|e| format!("media startup: {e:?}"))?;
     eprintln!("server media notification received; both sockets bound");
     if mode == Mode::GuestNotification {
         return Ok(());
     }
-    let mut helper = Helper::start("negotiate", &["--pipe"])?;
+    let tiled = remote && size == "4k";
+    let mut helper = Helper::start("negotiate", &[if tiled { "--tiles" } else { "--pipe" }])?;
     let source = helper.0.stdout.as_mut().ok_or("negotiator output")?;
     let audio = read_blob(source)?;
     let video = read_blob(source)?;
@@ -310,7 +437,16 @@ async fn main() -> Result<()> {
         audio.len(),
         video.len()
     );
-    exchange(ready, helper, &audio, &video, mode == Mode::AccountPlayback).await
+    exchange(
+        ready,
+        helper,
+        &audio,
+        &video,
+        remote || mode == Mode::AccountPlayback,
+        canvas,
+        if remote { &size } else { "local" },
+    )
+    .await
 }
 
 #[cfg(test)]

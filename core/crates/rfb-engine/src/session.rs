@@ -741,6 +741,17 @@ impl Session {
         Self::connect_with_diagnostics(stream, config, diagnostics, direct_endpoints, media).await
     }
 
+    pub(crate) async fn connect_media_stream<T>(
+        stream: T,
+        config: SessionConfig,
+        media: broadcast::Sender<Vec<u8>>,
+    ) -> Result<Self, SessionError>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::connect_with_diagnostics(stream, config, Arc::default(), None, Some(media)).await
+    }
+
     pub async fn connect_stream<T>(stream: T, config: SessionConfig) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
