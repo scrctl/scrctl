@@ -1,4 +1,7 @@
-//! Verify command support and the initial media notification without saving frames.
+//! Guest or account-authorized macOS development probe. No framebuffer or key logging.
+//! By default it stops at the port notification. The media
+//! configuration contains fresh SRTP secrets, so only permit a literal
+//! loopback transport for the full development exchange.
 use rfb_engine::apple_media::{
     AppleMediaReady, AppleMediaStartup, AppleVideoReceiver, AppleVideoStream,
     AuthenticatedVideoPacket,
@@ -162,23 +165,100 @@ async fn exchange(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    GuestNotification,
+    GuestMedia,
+    AccountCheck,
+    AccountMedia,
+}
+
+fn mode(host: &str, option: Option<&str>) -> Result<Mode> {
+    match (host, option) {
+        (_, None) => Ok(Mode::GuestNotification),
+        ("127.0.0.1", Some("--local-media")) => Ok(Mode::GuestMedia),
+        ("127.0.0.1", Some("--account-check")) => Ok(Mode::AccountCheck),
+        ("127.0.0.1", Some("--account-media")) => Ok(Mode::AccountMedia),
+        _ => Err("account and media checks require literal IPv4 loopback".into()),
+    }
+}
+
+// Only the bundled Mac launcher writes this private pipe. Never accept
+// secrets from flags, environment variables, files or terminal prompts.
+fn read_account(reader: &mut impl Read) -> Result<(String, String)> {
+    fn field(reader: &mut impl Read) -> Result<String> {
+        let mut size = [0; 1];
+        reader.read_exact(&mut size)?;
+        let size = usize::from(size[0]);
+        if !(1..=rfb_proto::apple_auth::MAX_CREDENTIAL_LEN).contains(&size) {
+            return Err("invalid field size".into());
+        }
+        let mut bytes = Zeroizing::new(vec![0; size]);
+        reader.read_exact(&mut bytes)?;
+        if bytes.contains(&0) {
+            return Err("invalid field".into());
+        }
+        Ok(std::str::from_utf8(&bytes)
+            .map_err(|_| "invalid field")?
+            .to_owned())
+    }
+    Ok((field(reader)?, field(reader)?))
+}
+
+async fn check_login(username: String, password: String) -> Result<()> {
+    use rfb_engine::handshake::{self, ClientConfig};
+    use zeroize::Zeroize;
+    let mut config = ClientConfig {
+        username: Some(username),
+        password: Some(password),
+        apple_session: true,
+        mac_session_choice: Some(MacSessionChoice::Personal),
+        ..Default::default()
+    };
+    // End at ServerInit. No pixel request, media configuration or input.
+    let outcome = timeout(Duration::from_secs(15), async {
+        let mut stream =
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 5900)).await?;
+        let result = handshake::perform(&mut stream, &config).await?;
+        if result.input_key.is_none() {
+            return Err("account authentication unavailable".into());
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await;
+    config.password.zeroize();
+    outcome??;
+    eprintln!("Apple account login verified; connection closed");
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let host = std::env::args()
         .nth(1)
         .ok_or("usage: apple_media_probe <host> [--local-media]")?;
-    let local = match std::env::args().nth(2).as_deref() {
-        Some("--local-media") if host == "127.0.0.1" => true,
-        None => false,
-        _ => return Err("media configuration requires literal IPv4 loopback".into()),
-    };
+    let mode = mode(&host, std::env::args().nth(2).as_deref())?;
     if std::env::args().nth(3).is_some() {
         return Err("unexpected argument".into());
     }
     let mut config = SessionConfig::new(host, 5900);
     config.apple_session = true;
-    config.mac_session_choice = Some(MacSessionChoice::Guest);
-    eprintln!("requesting Apple screen sharing permission");
+    if matches!(mode, Mode::AccountCheck | Mode::AccountMedia) {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return Err("use the macOS account launcher".into());
+        }
+        let (username, password) = read_account(&mut std::io::stdin().lock())?;
+        if mode == Mode::AccountCheck {
+            return check_login(username, password).await;
+        }
+        config.username = Some(username);
+        config.password = Some(password);
+        config.mac_session_choice = Some(MacSessionChoice::Personal);
+    } else {
+        config.mac_session_choice = Some(MacSessionChoice::Guest);
+        eprintln!("requesting Apple screen sharing permission");
+    }
     let startup = timeout(Duration::from_secs(90), AppleMediaStartup::connect(config)).await??;
     eprintln!(
         "connected: size={:?}, display+media={}",
@@ -207,7 +287,7 @@ async fn main() -> Result<()> {
     let result = timeout(Duration::from_secs(15), startup.prepare()).await;
     let ready = result?.map_err(|e| format!("media startup: {e:?}"))?;
     eprintln!("server media notification received; both sockets bound");
-    if !local {
+    if mode == Mode::GuestNotification {
         return Ok(());
     }
     let mut helper = Helper::start("negotiate", &["--pipe"])?;
@@ -220,4 +300,47 @@ async fn main() -> Result<()> {
         video.len()
     );
     exchange(ready, helper, &audio, &video).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn account_paths_are_explicit_and_loopback_only() {
+        for host in ["localhost", "192.0.2.1", "::1"] {
+            for option in ["--account-check", "--account-media", "--local-media"] {
+                assert!(mode(host, Some(option)).is_err());
+            }
+        }
+        assert_eq!(mode("127.0.0.1", None).unwrap(), Mode::GuestNotification);
+        assert_eq!(
+            mode("127.0.0.1", Some("--local-media")).unwrap(),
+            Mode::GuestMedia
+        );
+        assert_eq!(
+            mode("127.0.0.1", Some("--account-check")).unwrap(),
+            Mode::AccountCheck
+        );
+        assert_eq!(
+            mode("127.0.0.1", Some("--account-media")).unwrap(),
+            Mode::AccountMedia
+        );
+    }
+
+    #[test]
+    fn account_fields_are_bounded_and_never_trimmed() {
+        for mut invalid in [
+            &[0][..],
+            &[1, b'x', 0],
+            &[1, b'x', 2, 0],
+            &[1, b'x', 1, 0],
+            &[64],
+            &[1, b'x', 1, 255],
+        ] {
+            assert!(read_account(&mut invalid).is_err());
+        }
+        let (name, value) = read_account(&mut &[1, b'x', 3, b' ', b'y', b' '][..]).unwrap();
+        assert_eq!(name, "x");
+        assert_eq!(value, " y ");
+    }
 }
