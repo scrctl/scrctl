@@ -444,9 +444,16 @@ callback. [VirtIO GPU](https://github.com/qemu/qemu/blob/v10.0.13/hw/display/vir
 does implement the latter. Neither capability alone proves that a guest
 driver will apply a particular size. The portable SPICE tests above cover a different path.
 
+A separate isolated TLS guest verified an upload of 16,777,253 bytes
+in 64 KiB application writes and a final 37-byte write. The guest checked
+each byte across 8,449 DATA messages and returned SUCCESS. The client
+confirmed completion. This covers the portable transport only.
+
 ## Remaining integration work
 
-- Exercise automatic window resizing, reconnection and ticket expiry.
+- Check automatic window resizing, direct PVE login on mobile and a real
+  expired ticket during reconnect. The one-retry rule has GUI unit tests.
+- Track SSH, drag and clipboard file workflows in the [file transfer roadmap](../docs/ROADMAP.md).
 - Validate independent display channels with real secondary hardware,
   mobile playback, cancellation and large file uploads on devices.
 - Extend drawing compatibility, video codecs and accelerated decoding.
