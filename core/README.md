@@ -342,8 +342,7 @@ Core's standalone video receiver implements the AES-256 counter-mode
 profile with an 80-bit HMAC-SHA1 tag, key derivation rate zero and no
 master key identifier. It opens only the configured source and payload
 type and checks the tag before decrypting or advancing the respective
-SRTP or SRTCP replay window. It still needs a native datagram check with
-parameters from a successful authorized session.
+SRTP or SRTCP replay window. See the December loopback test below for real datagrams.
 [RFC 3711](https://www.rfc-editor.org/rfc/rfc3711)
 [RFC 6188](https://www.rfc-editor.org/rfc/rfc6188)
 
@@ -411,13 +410,46 @@ command bitmap most-significant bit first. Scrctl conservatively requires
 both commands before requesting a virtual display (mask 0x0c in byte 3).
 That check alone cannot establish server admission or SafeView support.
 The TCP fixture exercises a 196-byte 1080p request, then a simulated
-notification and media exchange. This order is a test hypothesis.
+notification and media exchange. This is an opt-in path.
+Standard remains the default.
 
-Still pending are live confirmation of virtual-display creation and
-message ordering, creating and validating the AVConference binary-plist
-parameters, and feeding the negotiated stream through the GUI session
-bridge. Standard remains the default. No new capability is advertised
-by the ordinary RFB client.
+#### Real single-display media negotiation, December 15–16, 2026
+
+On the same M2 test server (macOS 27.0), sending display configuration
+alone created a 1920×1080 virtual display but yielded no media notification
+within 12 seconds. Sending SetEncodings with 1010 first immediately after
+the display command reached the notification and bound both UDP sockets
+from the other Mac. The server logged primary codec 1010. Ordinary
+sessions still do not offer it. The startup event handler lets the caller
+drain ordinary RFB events while waiting for either control message.
+An integration test sends 80 bell events before each response.
+
+The subsequent media tests used a guest-approved loopback connection on
+the M2. The native Standard viewer remained available for confirming the
+prompts. No native high-performance viewer was used. The test program
+generated its own ephemeral key records. The second record in the video
+pair authenticated server-to-viewer traffic with Core's existing
+AES-256-CM / HMAC-SHA1-80 receiver. The AVConference configuration alone
+reported suite fields 0/0, so those fields are not evidence of transport
+protection. Neither media key records nor captured frames are fixtures.
+
+* Mode 8 audio with mode 7 video produced a version 2 answer with 316 and
+  462 bytes in one 720p run. The negotiators accepted both blobs. With
+  four tiles, filtering to the primary SSRC gave a 1280×192 hardware
+  decoded image on the first random-access picture. The aggregation
+  packet had one extra 16-bit field before the first NAL length. Each
+  fragmentation unit had an extra 16-bit field after the FU header,
+  including continuations. These are format observations, not a claim
+  about what the extra bits mean. Traffic for other SSRCs must not be
+  counted as authentication failures of the primary stream.
+* Mode 5 video negotiated a single tile, PT 100 at 60 fps. A 720p trial
+  accepted 1,982 RTP and one RTCP datagram. The tiled payload parser
+  did not produce a picture. The advertised rate is not measured fps.
+
+The Core example uses the development-only helpers from the Apple
+repository under `scripts/mac-media`. The remaining work includes
+protected cross-host control transport, full GUI integration and
+sustained live playback. No mode is enabled in the shipping application.
 
 For acceptance, run native High Performance, Scrctl High Performance and
 Scrctl Standard sequentially with the same target, resolution, source
