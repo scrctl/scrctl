@@ -2,6 +2,8 @@
 //! By default it stops at the port notification. The media
 //! configuration contains fresh SRTP secrets, so require loopback or a host-verified
 //! SSH control pipe for the full development exchange.
+#[path = "apple_media_probe/input.rs"]
+mod input;
 #[cfg(unix)]
 #[path = "apple_media_probe/lan.rs"]
 mod lan;
@@ -63,15 +65,26 @@ enum PathMedia {
     Reliable(tokio::net::UnixStream),
 }
 
+struct Viewer<'a> {
+    playback: bool,
+    canvas: bool,
+    size: &'a str,
+    interactive: Option<(u16, u16)>,
+}
+
 async fn exchange(
     ready: AppleMediaReady<PathMedia>,
     mut helper: Helper,
     audio: &[u8],
     video: &[u8],
-    playback: bool,
-    canvas: bool,
-    size: &str,
+    viewer: Viewer<'_>,
 ) -> Result<()> {
+    let Viewer {
+        playback,
+        canvas,
+        size,
+        interactive,
+    } = viewer;
     let args: &[&str] = if playback { &["--playback", size] } else { &[] };
     let mut decoder = if canvas {
         None
@@ -161,6 +174,8 @@ async fn exchange(
     let mut rtcp = 0;
     let mut control = conn.control;
     let mut control_open = true;
+    let mut held = input::Held::default();
+    let mut commands = interactive.map(|(width, height)| input::listen(width, height));
     loop {
         if Instant::now() >= deadline
             || decoder
@@ -182,6 +197,15 @@ async fn exchange(
                 Ok(Err(error)) => return Err(error.into()),
                 Err(_) => break,
             },
+            command = async {
+                match &mut commands {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(command) = command else { break };
+                if held.send(&conn.session, command).await.is_err() { break; }
+            },
             message = control.recv(), if control_open => {
                 match message {
                     Ok(body) => {
@@ -200,6 +224,7 @@ async fn exchange(
     }
     let stopped_early = Instant::now() < deadline;
     drop(output);
+    let _ = held.release(&conn.session).await;
     conn.session.disconnect().await;
     let Some(mut decoder) = decoder else {
         return Ok(());
@@ -292,14 +317,17 @@ async fn main() -> Result<()> {
         .nth(1)
         .ok_or("usage: apple_media_probe <host> [--local-media]")?;
     let option = std::env::args().nth(2);
-    let canvas = matches!(
-        option.as_deref(),
-        Some("--ssh-canvas" | "--ssh-account-canvas")
-    );
-    let personal = matches!(
-        option.as_deref(),
-        Some("--ssh-account-check" | "--ssh-account-playback" | "--ssh-account-canvas")
-    );
+    let interactive = option.as_deref() == Some("--ssh-account-interactive");
+    let canvas = interactive
+        || matches!(
+            option.as_deref(),
+            Some("--ssh-canvas" | "--ssh-account-canvas")
+        );
+    let personal = interactive
+        || matches!(
+            option.as_deref(),
+            Some("--ssh-account-check" | "--ssh-account-playback" | "--ssh-account-canvas")
+        );
     let remote = personal || canvas || option.as_deref() == Some("--ssh-playback");
     let size = std::env::args().nth(3).unwrap_or_else(|| "720p".into());
     #[cfg(unix)]
@@ -388,6 +416,10 @@ async fn main() -> Result<()> {
         startup.session.disconnect().await;
         return Err("server did not advertise the two required commands".into());
     }
+    if interactive && !startup.session.has_input_encryption() {
+        startup.session.disconnect().await;
+        return Err("Apple input encryption unavailable".into());
+    }
     let display = SingleSdrDisplay {
         modes: &[DisplayMode {
             width,
@@ -442,9 +474,12 @@ async fn main() -> Result<()> {
         helper,
         &audio,
         &video,
-        remote || mode == Mode::AccountPlayback,
-        canvas,
-        if remote { &size } else { "local" },
+        Viewer {
+            playback: remote || mode == Mode::AccountPlayback,
+            canvas,
+            size: if remote { &size } else { "local" },
+            interactive: interactive.then_some((width, height)),
+        },
     )
     .await
 }
