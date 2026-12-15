@@ -8,6 +8,8 @@ mod jpeg;
 mod lz;
 #[path = "quic.rs"]
 mod quic;
+#[path = "raster.rs"]
+mod raster;
 #[path = "stream.rs"]
 mod stream;
 use super::*;
@@ -222,7 +224,7 @@ impl Display {
             }
             return Ok(Some(Event::Layout(w, h, screens)));
         }
-        if !matches!(id, 104 | 302..=309 | 312 | 313) {
+        if !matches!(id, 104 | 302..=313) {
             return Err(Error::Unsupported(id));
         }
         let surface = u32_at(b, 0)?;
@@ -231,7 +233,11 @@ impl Display {
         let dst = rect(b, 4, w, h)?;
         let (clip, p) = Clip::parse(b, 20, w, h)?;
         let clips = clip.visible(dst, w, h)?;
-        draw::paint(self, surface, id, b, p, dst, &clips)?;
+        if matches!(id, 310 | 311) {
+            raster::paint(f, id, b, p, dst, &clips)?;
+        } else {
+            draw::paint(self, surface, id, b, p, dst, &clips)?;
+        }
         if surface != 0 {
             return Ok(None);
         }
@@ -575,5 +581,114 @@ mod tests {
         data[18] = 0;
         data.pop();
         assert!(images.decode(&data, 0).is_err());
+    }
+    fn glyphs(flags: u8, count: u16, background: bool) -> Vec<u8> {
+        let mut msg = base();
+        msg.extend(words(&[
+            if background { 55 } else { 51 },
+            0,
+            0,
+            if background { 2 } else { 0 },
+            4,
+        ]));
+        msg.push(1);
+        msg.extend(words(&[255]));
+        if background {
+            msg.push(1);
+            msg.extend(words(&[0xff00]));
+        } else {
+            msg.push(0);
+        }
+        msg.extend([8, 0, 8, 0]);
+        msg.extend(count.to_le_bytes());
+        msg.push(flags);
+        msg
+    }
+
+    fn glyph(msg: &mut Vec<u8>, w: u16, h: u16, data: &[u8]) {
+        msg.extend(words(&[2, 0, u32::MAX, 0]));
+        msg.extend(w.to_le_bytes());
+        msg.extend(h.to_le_bytes());
+        msg.extend(data);
+    }
+
+    fn blue(d: &Display) -> Vec<u8> {
+        pixels(d).as_chunks::<4>().0.iter().map(|v| v[0]).collect()
+    }
+
+    #[test]
+    fn text_is_atomic_and_respects_origin_background_and_row_order() {
+        let mut d = surface();
+        let mut msg = glyphs(1, 1, true);
+        glyph(&mut msg, 3, 2, &[0x40, 0xa0]);
+        for len in 0..msg.len() {
+            assert!(d.message(311, &msg[..len]).is_err());
+        }
+        assert_eq!(pixels(&d), &[0; 32]);
+        d.message(311, &msg).unwrap();
+        assert_eq!(blue(&d), [0, 255, 0, 255, 0, 0, 255, 0]);
+        assert_eq!(&pixels(&d)[..4], &[0, 255, 0, 255]);
+        let mut a4 = glyphs(2 | 8, 1, false);
+        glyph(&mut a4, 3, 2, &[0x18, 0xf0, 0x24, 0x60]);
+        let mut d = surface();
+        d.message(311, &a4).unwrap();
+        assert_eq!(blue(&d), [0, 16, 128, 240, 0, 32, 64, 96]);
+    }
+
+    #[test]
+    fn text_uses_maximum_coverage_even_for_overlapping_clips() {
+        let mut msg = glyphs(4 | 8, 2, false);
+        glyph(&mut msg, 4, 1, &[100, 200, 100, 255]);
+        glyph(&mut msg, 4, 1, &[120, 40, 230, 255]);
+        msg[20] = 1;
+        msg.splice(21..21, words(&[2, 0, 1, 1, 3, 0, 1, 1, 3]));
+        msg[57..61].copy_from_slice(&87u32.to_le_bytes());
+        let mut d = surface();
+        d.message(311, &msg).unwrap();
+        assert_eq!(blue(&d), [0, 120, 200, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn solid_strokes_continue_across_segments_and_exclude_last_pixel() {
+        let mut msg = base();
+        msg.extend(words(&[35]));
+        msg.extend([0, 1]);
+        msg.extend(words(&[255]));
+        msg.extend([8, 0, 8, 0]);
+        msg.extend(words(&[2]));
+        msg.push(1);
+        msg.extend(words(&[2, (-16i32) as u32, 0, 56, 0]));
+        msg.push(2);
+        msg.extend(words(&[1, 48, 16]));
+        let mut d = surface();
+        for len in 0..msg.len() {
+            assert!(d.message(310, &msg[..len]).is_err());
+        }
+        msg[39] |= 16;
+        assert!(d.message(310, &msg).is_err());
+        assert_eq!(pixels(&d), &[0; 32]);
+        msg[39] = 1;
+        d.message(310, &msg).unwrap();
+        assert_eq!(blue(&d), [255, 255, 255, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn stroke_closes_to_start_and_bounds_work_for_extreme_points() {
+        let mut msg = base();
+        msg.extend(words(&[35]));
+        msg.extend([0, 1]);
+        msg.extend(words(&[255]));
+        msg.extend([8, 0, 8, 0]);
+        msg.extend(words(&[1]));
+        msg.push(11);
+        msg.extend(words(&[3, 0, 0, 32, 0, 32, 16]));
+        let mut d = surface();
+        let end = msg.len();
+        msg[end - 4..].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(d.message(310, &msg).is_err());
+        assert_eq!(pixels(&d), &[0; 32]);
+        msg[end - 4..].copy_from_slice(&16u32.to_le_bytes());
+        d.message(310, &msg).unwrap();
+        assert_eq!(blue(&d), [255, 255, 255, 0, 0, 255, 255, 0]);
     }
 }
