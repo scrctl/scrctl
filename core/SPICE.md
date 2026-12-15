@@ -61,8 +61,17 @@ HTTPS PVE API with the disposable TLS QEMU guest. The test rejected an
 untrusted and a mismatched certificate, used an approved fingerprint,
 handled a changed node, distinguished HTTP 403 from 401, retried the
 console request and verified the 640 × 400 framebuffer through CONNECT.
-The API fixture uses synthetic accounts. Real PVE login and OS-level file
-associations require separate GUI acceptance.
+The macOS 446 client separately connected to a running Windows VM from
+a saved PVE card after interactive login and selection. The mobile direct
+PVE login flow still needs end-to-end verification. File handling was
+checked separately with a synthetic file on macOS, via Files on iPhone
+and via an Android VIEW intent with a MediaStore URI on ROCK5.
+
+A saved PVE card gets one automatic replacement ticket if CONNECT returns
+401 or the SPICE authentication reply is PERMISSION_DENIED. The GUI reuses
+the in-memory API login, never resubmits the password, and stops on a
+second rejection. An API 401 instead requires signing in again. File
+connections remain single use. See the [PVE proxy ticket check](https://github.com/proxmox/pve-http-server/blob/master/src/PVE/APIServer/AnyEvent.pm#L1541-L1550).
 
 ### Display channels
 
@@ -77,13 +86,15 @@ channel and its local position. This layout is local to the client.
 The portable client requests AUTO_LZ on servers with preferred compression.
 The CPU decodes raw and indexed bitmaps, QUIC, LZ, GLZ, zlib-wrapped GLZ,
 JPEG, JPEG with alpha and chained LZ4 blocks. Drawing includes scaled
-copies, clipping, solid fills, copy-bits, transparency, common raster
-operations and inline one-bit bitmap masks. Offscreen xRGB surfaces are
+copies, clipping, copy-bits, transparency, common raster operations and
+inline one-bit bitmap masks. FILL, OPAQUE and ROP3 support solid colors
+and tiled images anchored to the surface, including snapshotting a source
+surface before writing to it. Offscreen xRGB surfaces are
 scoped to a display channel. Their contents become visible when copied
 to the primary surface. Solid PUT brushes support A1/A4/A8 text and
 one-pixel polylines, including closed paths. Cached masks, dashed lines,
-Bezier segments, pattern brushes and unsupported surface formats can
-still end a session. Only MJPEG is advertised for video. Its
+Bezier segments, patterned text or strokes and unsupported surface formats
+can still end a session. Only MJPEG is advertised for video. Its
 per-stream decoder handles size changes, clip lists and abbreviated JPEG
 tables. There is no audio/video clock synchronization or hardware video
 decode. GPU presentation is separate from image decoding.
