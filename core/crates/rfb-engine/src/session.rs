@@ -29,6 +29,7 @@ use crate::apple_displays;
 use crate::apple_download::{DownloadEvent as AppleDownloadEvent, DownloadTransfer};
 use crate::apple_file_transfer::{self, MAX_TRANSFER_PAYLOAD, RemoteFile};
 use crate::apple_input;
+use crate::extended_clipboard as ext;
 use crate::frame_policy::{AppleBacklog, AutomaticFrames, BACKLOG_INTERVAL};
 use crate::handshake::{self, ClientConfig, HandshakeError};
 use crate::quality::AdaptiveQuality;
@@ -99,6 +100,8 @@ fn encodings(local_cursor: bool, quality: u8, apple: bool, adaptive_dct: bool) -
         // display records only when they are advertised.
         ids.push(Encoding::AppleDesktopInfo.to_id());
         ids.push(Encoding::AppleDesktopInfo2.to_id());
+    } else {
+        ids.push(Encoding::ExtendedClipboard.to_id());
     }
     if adaptive_dct {
         // Put DCT first so the server actually selects it; otherwise Tight is
@@ -437,6 +440,77 @@ struct ClipboardState {
     sharing: bool,
     last_received: Option<String>,
     last_sent: Option<Vec<u8>>,
+    extended: ExtendedPeer,
+}
+
+// A server REQUEST can only obtain the exact text explicitly offered by the
+// client. It must never trigger a fresh read of the OS pasteboard.
+#[derive(Default)]
+struct ExtendedPeer {
+    flags: u32,
+    max_text: u32,
+    offer: Option<Vec<u8>>,
+    remote_text: bool,
+    waiting_for_notify: bool,
+}
+
+impl ExtendedPeer {
+    fn supports(&self, bits: u32) -> bool {
+        self.flags & bits == bits
+    }
+
+    fn request(&mut self) -> Option<Vec<u8>> {
+        if !self.supports(ext::TEXT | ext::PROVIDE) {
+            return None;
+        }
+        if self.remote_text {
+            return Some(ext::request());
+        }
+        if self.supports(ext::PEEK | ext::NOTIFY) {
+            self.waiting_for_notify = true;
+            return Some(ext::peek());
+        }
+        None
+    }
+}
+
+impl ClipboardState {
+    fn remote_changed(&mut self, text: bool) {
+        self.extended.offer = None;
+        self.extended.remote_text = text;
+        self.last_sent = None;
+    }
+
+    fn handle_extended(&mut self, msg: ext::Message) -> Option<Vec<u8>> {
+        use ext::Message;
+        match msg {
+            Message::Caps { flags, max_text } => {
+                // The server repeats CAPS after SetEncodings (e.g. quality
+                // changes). Preserve any pending transfer on renegotiation.
+                if self.extended.flags != flags {
+                    self.extended = ExtendedPeer {
+                        flags,
+                        ..Default::default()
+                    };
+                    self.last_sent = None;
+                }
+                self.extended.max_text = max_text;
+                Some(ext::caps())
+            }
+            _ if !self.extended.supports(ext::TEXT) => None,
+            Message::Notify { text } => {
+                self.remote_changed(text);
+                let manual = std::mem::take(&mut self.extended.waiting_for_notify);
+                (text && (self.sharing || manual) && self.extended.supports(ext::PROVIDE))
+                    .then(ext::request)
+            }
+            Message::Request { text: true } => self.extended.offer.clone(),
+            Message::Peek if self.extended.supports(ext::NOTIFY) => {
+                Some(ext::notify(self.extended.offer.is_some()))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum WriteCommand {
@@ -1362,14 +1436,23 @@ impl Session {
         self.send(message.to_vec()).await
     }
 
-    /// Turning off automatic sharing also revokes the Apple host's ability to
-    /// replay previously sent text (0x14 subtype 3).
+    /// Turning off automatic sharing also revokes any pending text offers.
     pub async fn set_clipboard_sharing(&self, enabled: bool) -> Result<(), SessionError> {
-        {
+        let request = {
             let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+            let request = enabled
+                && !clipboard.sharing
+                && clipboard.extended.remote_text
+                && clipboard.extended.supports(ext::PROVIDE);
             clipboard.sharing = enabled;
             clipboard.last_received = None;
             clipboard.last_sent = None;
+            clipboard.extended.offer = None;
+            clipboard.extended.waiting_for_notify = false;
+            request
+        };
+        if request {
+            self.send(ext::request()).await?;
         }
         if self.apple_clipboard_integration {
             // VNCKit configureAutomaticPasteboardEnabled: (1 = on, 2 = off).
@@ -1384,6 +1467,16 @@ impl Session {
     /// whole seconds since Apple's 2001 reference date in native little endian.
     pub async fn request_clipboard(&self) -> Result<bool, SessionError> {
         if !self.apple_session {
+            let packet = self
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .extended
+                .request();
+            if let Some(packet) = packet {
+                self.send(packet).await?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let seconds = std::time::SystemTime::now()
@@ -1399,7 +1492,7 @@ impl Session {
 
     /// Sends clipboard text. Apple servers that advertise
     /// `serverCanReceivePasteboard` receive message `0x1F` with a pasteboard
-    /// archive (matching VNCKit); other servers get a standard ClientCutText.
+    /// archive. Standard RFB uses Latin-1 until Extended Clipboard CAPS arrive.
     ///
     /// Explicit sends always reach the host, including when sharing is off.
     pub async fn send_clipboard(&self, text: &str, automatic: bool) -> Result<(), SessionError> {
@@ -1412,8 +1505,16 @@ impl Session {
         } else {
             text
         };
-        let message = if self.apple_pasteboard {
+        let extended = self
+            .clipboard
+            .lock()
+            .expect("clipboard lock")
+            .extended
+            .supports(ext::TEXT);
+        let mut message = if self.apple_pasteboard {
             apple_input::client_pasteboard_message(text)
+        } else if extended {
+            ext::provide(text).map_err(SessionError::InvalidInput)?
         } else {
             let bytes: Result<Vec<_>, _> =
                 text.chars().map(|c| u8::try_from(u32::from(c))).collect();
@@ -1426,13 +1527,34 @@ impl Session {
             if automatic
                 && (!clipboard.sharing
                     || clipboard.last_received.as_deref() == Some(text)
+                    || clipboard.extended.offer.as_ref() == Some(&message)
                     || clipboard.last_sent.as_ref() == Some(&message))
             {
                 return Ok(());
             }
+            if extended {
+                let peer = &mut clipboard.extended;
+                if peer.supports(ext::NOTIFY | ext::REQUEST) {
+                    // QEMU and TigerVNC advertise zero unsolicited bytes:
+                    // notify now and provide UTF-8 only on a later request.
+                    peer.offer = Some(message.clone());
+                    if !peer.supports(ext::PROVIDE) || ext::text_size(text) > peer.max_text as usize
+                    {
+                        message = ext::notify(true);
+                    }
+                } else if !(peer.supports(ext::PROVIDE)
+                    && ext::text_size(text) <= peer.max_text as usize)
+                {
+                    return Err(SessionError::InvalidInput(
+                        "Remote clipboard cannot receive this text.",
+                    ));
+                }
+                peer.remote_text = false;
+                peer.waiting_for_notify = false;
+            }
             if clipboard.sharing {
                 clipboard.last_received = None;
-                clipboard.last_sent = Some(message.clone());
+                clipboard.last_sent = clipboard.extended.offer.is_none().then(|| message.clone());
             }
         }
         self.send(message).await
@@ -1804,6 +1926,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
 }
 
 struct ReaderState {
+    apple_session: bool,
     dct_selection: DctSelection,
     apple_cursors: AppleCursorCache,
     buffer: BytesMut,
@@ -1901,6 +2024,7 @@ async fn reader_task<R>(
     let dct_payload_progress = DctPayloadProgress::default();
     let transport = diagnostics.clone();
     let mut state = ReaderState {
+        apple_session,
         dct_selection,
         apple_cursors: AppleCursorCache::default(),
         buffer: BytesMut::with_capacity(READ_CHUNK),
@@ -2538,8 +2662,9 @@ async fn reader_task<R>(
 impl ReaderState {
     fn received_clipboard(&self, text: &str) {
         let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+        clipboard.remote_changed(false);
+        clipboard.extended.waiting_for_notify = false;
         if clipboard.sharing {
-            clipboard.last_sent = None;
             clipboard.last_received = Some(text.to_owned());
         }
     }
@@ -3511,23 +3636,58 @@ where
     R: AsyncRead + Unpin,
 {
     fill_buffer(read, &mut state.buffer, 7).await?;
-    let length = u32::from_be_bytes([
-        state.buffer[3],
-        state.buffer[4],
-        state.buffer[5],
-        state.buffer[6],
-    ]) as usize;
+    let signed = i32::from_be_bytes(state.buffer[3..7].try_into().unwrap());
     state.buffer.advance(7);
-    if length > MAX_CUT_TEXT_LEN {
-        return Err(SessionError::Protocol("cut text too long"));
-    }
-    fill_buffer(read, &mut state.buffer, length).await?;
-    let text: String = state.buffer[..length]
-        .iter()
-        .copied()
-        .map(char::from)
-        .collect();
-    state.buffer.advance(length);
+    let length = signed.unsigned_abs() as usize;
+    let text = if signed < 0 {
+        if state.apple_session || length > ext::MAX_PAYLOAD {
+            return Err(SessionError::Protocol("invalid extended clipboard length"));
+        }
+        fill_buffer(read, &mut state.buffer, length).await?;
+        let decoded = ext::decode(&state.buffer.split_to(length));
+        let Ok(msg) = decoded else {
+            // A malformed but fully framed clipboard must not end a desktop session.
+            return Ok(());
+        };
+        if let ext::Message::Provide(Some(text)) = msg {
+            if !state
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .extended
+                .supports(ext::TEXT | ext::PROVIDE)
+            {
+                return Ok(());
+            }
+            text
+        } else {
+            let reply = state
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .handle_extended(msg);
+            if let Some(packet) = reply {
+                state
+                    .commands
+                    .send(WriteCommand::Bytes(packet))
+                    .await
+                    .map_err(|_| SessionError::Closed)?;
+            }
+            return Ok(());
+        }
+    } else {
+        if length > MAX_CUT_TEXT_LEN {
+            return Err(SessionError::Protocol("cut text too long"));
+        }
+        fill_buffer(read, &mut state.buffer, length).await?;
+        state
+            .buffer
+            .split_to(length)
+            .iter()
+            .copied()
+            .map(char::from)
+            .collect()
+    };
     state.received_clipboard(&text);
     events
         .send(Event::Clipboard { text })
@@ -3915,18 +4075,20 @@ mod tests {
     #[test]
     fn advertises_quality_and_cursor_encodings() {
         let ids = encodings(false, 6, false, false);
-        assert_eq!(ids.len(), 10);
-        assert_eq!(*ids.last().unwrap(), -26);
+        assert_eq!(ids.len(), 11);
+        assert!(ids.contains(&-26));
+        assert!(ids.contains(&Encoding::ExtendedClipboard.to_id()));
         assert!(ids.contains(&Encoding::ExtendedDesktopSize.to_id()));
 
         let ids = encodings(true, 3, false, false);
-        assert_eq!(ids.len(), 12);
-        assert_eq!(ids[ids.len() - 3], -29);
+        assert_eq!(ids.len(), 13);
+        assert!(ids.contains(&-29));
         assert!(ids.contains(&Encoding::Cursor.to_id()));
         assert!(ids.contains(&Encoding::PointerPos.to_id()));
 
         let ids = encodings(false, 6, true, false);
         assert_eq!(ids.len(), 12);
+        assert!(!ids.contains(&Encoding::ExtendedClipboard.to_id()));
         assert!(ids.contains(&Encoding::AppleDesktopInfo.to_id()));
         assert!(ids.contains(&Encoding::AppleDesktopInfo2.to_id()));
     }

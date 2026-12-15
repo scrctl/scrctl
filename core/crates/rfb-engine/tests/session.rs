@@ -2492,3 +2492,125 @@ async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
         assert_eq!(request,[3,0,0,8,0,0,0,8,0,8]);
     }).await.unwrap();
 }
+
+async fn write_extended(server: &mut DuplexStream, flags: u32, data: &[u8]) {
+    server.write_all(&[3, 0, 0, 0]).await.unwrap();
+    server.write_i32(-((4 + data.len()) as i32)).await.unwrap();
+    server.write_u32(flags).await.unwrap();
+    server.write_all(data).await.unwrap();
+}
+
+async fn read_extended(server: &mut DuplexStream, expected_flags: u32) -> Vec<u8> {
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(server.read_u32().await.unwrap(), 6 << 24);
+        let len = server.read_i32().await.unwrap();
+        assert!((-1048576..=-4).contains(&len));
+        assert_eq!(server.read_u32().await.unwrap(), expected_flags);
+        let mut data = vec![0; (-len - 4) as usize];
+        server.read_exact(&mut data).await.unwrap();
+        data
+    })
+    .await
+    .expect("clipboard response")
+}
+
+#[tokio::test]
+async fn extended_clipboard_qemu_notify_request_and_privacy() {
+    let (client, mut server) = duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    assert!(
+        read_setup(&mut server)
+            .await
+            .contains(&(0xc0a1_e5ceu32 as i32))
+    );
+    let session = task.await.unwrap();
+    assert!(matches!(
+        session.next_event().await.unwrap(),
+        Event::Connected { .. }
+    ));
+    const CAPS: u32 = 0x1b00_0001; // QEMU: zero unsolicited bytes, no PEEK.
+    const REQUEST: u32 = 0x0200_0001;
+    const NOTIFY: u32 = 0x0800_0001;
+    const PROVIDE: u32 = 0x1000_0001;
+    write_extended(&mut server, CAPS, &[0; 4]).await;
+    assert_eq!(read_extended(&mut server, 0x1f00_0001).await, [0; 4]);
+    assert!(!session.request_clipboard().await.unwrap());
+    session.set_clipboard_sharing(true).await.unwrap();
+    session
+        .send_clipboard("汉字🙂\r\nCafé", true)
+        .await
+        .unwrap();
+    assert!(read_extended(&mut server, NOTIFY).await.is_empty());
+    // A repeated capability handshake must not lose an in-flight offer.
+    write_extended(&mut server, CAPS, &[0; 4]).await;
+    read_extended(&mut server, 0x1f00_0001).await;
+    write_extended(&mut server, REQUEST, &[]).await;
+    let compressed = read_extended(&mut server, PROVIDE).await;
+    write_extended(&mut server, NOTIFY, &[]).await;
+    read_extended(&mut server, REQUEST).await;
+    write_extended(&mut server, PROVIDE, &compressed).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Clipboard {
+            text: "汉字🙂\nCafé".into()
+        }
+    );
+    session.send_clipboard("汉字🙂\nCafé", true).await.unwrap();
+    // Disable before the peer asks. No reflected update, stale offer or
+    // spontaneous OS pasteboard read may be sent in response to REQUEST.
+    session.send_clipboard("revoked", true).await.unwrap();
+    read_extended(&mut server, NOTIFY).await;
+    session.set_clipboard_sharing(false).await.unwrap();
+    write_extended(&mut server, REQUEST, &[]).await;
+    write_extended(&mut server, NOTIFY, &[]).await;
+    write_extended(&mut server, CAPS, &[0; 4]).await;
+    read_extended(&mut server, 0x1f00_0001).await;
+    assert!(session.request_clipboard().await.unwrap());
+    read_extended(&mut server, REQUEST).await;
+    session.send_clipboard("manual", false).await.unwrap();
+    read_extended(&mut server, NOTIFY).await;
+    write_extended(&mut server, REQUEST, &[]).await;
+    assert_ne!(read_extended(&mut server, PROVIDE).await, compressed);
+}
+
+#[tokio::test]
+async fn extended_clipboard_peek_and_direct_provide() {
+    let (client, mut server) = duplex(65536);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    read_setup(&mut server).await;
+    let session = task.await.unwrap();
+    session.next_event().await.unwrap();
+    write_extended(&mut server, 0x1f00_0001, &64u32.to_be_bytes()).await;
+    read_extended(&mut server, 0x1f00_0001).await;
+    assert!(session.request_clipboard().await.unwrap());
+    read_extended(&mut server, 0x0400_0000).await;
+    write_extended(&mut server, 0x0800_0001, &[]).await;
+    read_extended(&mut server, 0x0200_0001).await;
+    session.send_clipboard("直接发送", false).await.unwrap();
+    assert!(!read_extended(&mut server, 0x1000_0001).await.is_empty());
+    write_extended(&mut server, 0x0400_0000, &[]).await;
+    read_extended(&mut server, 0x0800_0001).await;
+    // Malformed compressed data cannot poison the next standard message.
+    write_extended(&mut server, 0x1000_0001, &[1, 2, 3]).await;
+    server.write_all(&[2]).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Bell
+    );
+}
