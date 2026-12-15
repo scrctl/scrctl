@@ -2574,6 +2574,7 @@ dependencies = [
 name = "spice-engine"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rand",
  "rfb-codec",
  "rsa",
@@ -2586,6 +2587,7 @@ dependencies = [
  "webpki-roots",
  "x509-cert",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]

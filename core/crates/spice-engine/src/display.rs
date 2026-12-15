@@ -1,3 +1,13 @@
+#[path = "draw.rs"]
+mod draw;
+#[path = "draw_image.rs"]
+mod draw_image;
+#[path = "jpeg.rs"]
+mod jpeg;
+#[path = "lz.rs"]
+mod lz;
+#[path = "quic.rs"]
+mod quic;
 use super::*;
 use rfb_codec::Framebuffer;
 
@@ -29,10 +39,12 @@ fn rect(b: &[u8], off: usize, w: u16, h: u16) -> Result<Rect> {
 pub(crate) struct Display {
     pub frame: Option<Framebuffer>,
     seq: u64,
+    images: draw_image::Images,
 }
 
 impl Display {
     pub fn message(&mut self, id: u16, b: &[u8]) -> Result<Option<Event>> {
+        self.images.invalidate(id, b)?;
         match id {
             102 | 105..=108 | 126 => return Ok(None),
             103 => {
@@ -95,7 +107,7 @@ impl Display {
             }
             return Ok(Some(Event::Layout(w, h, screens)));
         }
-        if !matches!(id, 104 | 302 | 304 | 306 | 307) {
+        if !matches!(id, 104 | 302..=309 | 312 | 313) {
             return Err(Error::Unsupported(id));
         }
         if u32_at(b, 0)? != 0 {
@@ -137,123 +149,13 @@ impl Display {
             }
             _ => return Err(Error::Protocol),
         };
-        let snapshot;
-        let source = match id {
-            304 => {
-                if u16_at(b, p + 20)? != 8 || u32_at(b, p + 32)? != 0 {
-                    return Err(Error::Unsupported(id));
-                }
-                let image = b.get(u32_at(b, p)? as usize..).ok_or(Error::Protocol)?;
-                let kind = *image.get(8).ok_or(Error::Protocol)?;
-                if kind != 0 {
-                    return Err(Error::Encoding(kind));
-                }
-                let iw = small(image, 10)?;
-                let ih = small(image, 14)?;
-                bounds(iw, ih)?;
-                if small(image, 20)? != iw || small(image, 24)? != ih || image[19] & 2 != 0 {
-                    return Err(Error::Protocol);
-                }
-                let bytes = match image[18] {
-                    8 | 9 => 4,
-                    7 => 3,
-                    _ => return Err(Error::Unsupported(id)),
-                };
-                let stride = u32_at(image, 28)? as usize;
-                if stride < iw as usize * bytes
-                    || stride > image.len().saturating_sub(36) / ih as usize
-                {
-                    return Err(Error::Protocol);
-                }
-                let src = rect(b, p + 4, iw, ih)?;
-                if (src.width, src.height) != (dst.width, dst.height) {
-                    return Err(Error::Unsupported(id));
-                }
-                Source::Pixels {
-                    data: &image[36..],
-                    src,
-                    stride,
-                    bytes,
-                    flip: if image[19] & 4 == 0 { Some(ih) } else { None },
-                }
-            }
-            104 => {
-                let x = small(b, p)?;
-                let y = small(b, p + 4)?;
-                snapshot =
-                    rfb_codec::copy_region_from(f, Rect { x, y, ..dst }).ok_or(Error::Protocol)?;
-                Source::Pixels {
-                    data: &snapshot,
-                    src: Rect { x: 0, y: 0, ..dst },
-                    stride: dst.width as usize * 4,
-                    bytes: 4,
-                    flip: None,
-                }
-            }
-            302 => {
-                if b.get(p) != Some(&1) || u16_at(b, p + 5)? != 8 || u32_at(b, p + 16)? != 0 {
-                    return Err(Error::Unsupported(id));
-                }
-                Source::Color(u32_at(b, p + 1)?.to_le_bytes())
-            }
-            _ => {
-                if u32_at(b, p + 9)? != 0 {
-                    return Err(Error::Unsupported(id));
-                }
-                Source::Color([if id == 306 { 0 } else { 255 }; 4])
-            }
-        };
-        for area in &clips {
-            for y in area.y..area.y + area.height {
-                let start = (y as usize * w as usize + area.x as usize) * 4;
-                let row = &mut f.pixels_mut()[start..start + area.width as usize * 4];
-                match &source {
-                    Source::Color(color) => {
-                        for px in row.as_chunks_mut::<4>().0.iter_mut() {
-                            px.copy_from_slice(color);
-                            px[3] = 255;
-                        }
-                    }
-                    Source::Pixels {
-                        data,
-                        src,
-                        stride,
-                        bytes,
-                        flip,
-                    } => {
-                        let sy = src.y + (y - dst.y);
-                        let sy = flip.map_or(sy, |h| h - 1 - sy);
-                        let offset =
-                            sy as usize * stride + (src.x + (area.x - dst.x)) as usize * bytes;
-                        for (px, rgb) in row
-                            .as_chunks_mut::<4>()
-                            .0
-                            .iter_mut()
-                            .zip(data[offset..].chunks_exact(*bytes))
-                        {
-                            px[..3].copy_from_slice(&rgb[..3]);
-                            px[3] = 255;
-                        }
-                    }
-                }
-            }
-        }
+        draw::paint(f, &mut self.images, id, b, p, dst, &clips)?;
         if clips.is_empty() {
             return Ok(None);
         }
         self.seq += 1;
         Ok(Some(Event::Frame(self.seq, clips)))
     }
-}
-enum Source<'a> {
-    Color([u8; 4]),
-    Pixels {
-        data: &'a [u8],
-        src: Rect,
-        stride: usize,
-        bytes: usize,
-        flip: Option<u16>,
-    },
 }
 #[cfg(test)]
 mod tests {
@@ -329,5 +231,165 @@ mod tests {
         };
         assert_eq!(heads.len(), 2);
         assert_eq!(heads[1].rect.x, 2);
+    }
+
+    fn base() -> Vec<u8> {
+        let mut msg = words(&[0, 0, 0, 2, 4]);
+        msg.push(0);
+        msg
+    }
+    fn descriptor(kind: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut data = vec![0; 8];
+        data.extend([kind, 0]);
+        data.extend(words(&[w, h]));
+        data
+    }
+    fn copy(w: u32, h: u32, scale: u8) -> Vec<u8> {
+        let mut msg = base();
+        msg.extend(words(&[57, 0, 0, h, w]));
+        msg.extend([8, 0, scale]);
+        msg.extend([0; 13]);
+        msg
+    }
+    fn pixels(d: &Display) -> &[u8] {
+        d.frame.as_ref().unwrap().pixels()
+    }
+    #[test]
+    fn indexed_rows_use_cached_palette_until_invalidation() {
+        let mut d = surface();
+        let mut msg = copy(4, 2, 0);
+        msg.extend(descriptor(0, 4, 2));
+        msg.extend([2, 5]);
+        msg.extend(words(&[4, 2, 1, 95]));
+        msg.extend([0b1010_0000, 0b0101_0000]);
+        msg.extend(89u64.to_le_bytes());
+        msg.extend(2u16.to_le_bytes());
+        msg.extend(words(&[0, 0x804020]));
+        d.message(304, &msg).unwrap();
+        assert_eq!(&pixels(&d)[..8], &[32, 64, 128, 255, 0, 0, 0, 255]);
+        msg.truncate(89);
+        msg[75] = 1;
+        msg[76] = 6;
+        msg.extend(89u64.to_le_bytes());
+        msg.extend([0b1010, 0b0101]);
+        d.message(304, &msg).unwrap();
+        assert_eq!(&pixels(&d)[..8], &[0, 0, 0, 255, 32, 64, 128, 255]);
+        d.message(107, &89u64.to_le_bytes()).unwrap();
+        assert!(d.message(304, &msg).is_err());
+    }
+    #[test]
+    fn scaling_uses_pixel_centers_and_rejects_short_rows() {
+        let mut d = surface();
+        let mut msg = copy(2, 1, 1);
+        msg.extend(descriptor(0, 2, 1));
+        msg.extend([6, 4]);
+        msg.extend(words(&[2, 1, 4, 0]));
+        msg.extend([0, 0, 31, 0]);
+        d.message(304, &msg).unwrap();
+        assert_eq!(
+            pixels(&d).iter().step_by(4).copied().collect::<Vec<_>>(),
+            [0, 0, 255, 255, 0, 0, 255, 255]
+        );
+        msg[43] = 0;
+        d.message(304, &msg).unwrap();
+        assert_eq!(
+            pixels(&d).iter().step_by(4).copied().collect::<Vec<_>>(),
+            [0, 64, 191, 255, 0, 64, 191, 255]
+        );
+        let before = pixels(&d).to_vec();
+        msg[85] = 3;
+        assert!(d.message(304, &msg).is_err());
+        assert_eq!(pixels(&d), before);
+    }
+    #[test]
+    fn overlapping_clips_invert_once_and_nonempty_masks_are_not_ignored() {
+        let mut d = surface();
+        let mut msg = base();
+        msg[20] = 1;
+        msg.extend(words(&[2, 0, 0, 2, 3, 0, 1, 2, 4]));
+        msg.extend([0; 13]);
+        d.message(308, &msg).unwrap();
+        assert_eq!(pixels(&d), &[255; 32]);
+        msg.pop();
+        msg.push(1);
+        assert!(d.message(308, &msg).is_err());
+        assert_eq!(pixels(&d), &[255; 32]);
+        let mut fill = base();
+        fill.push(1);
+        fill.extend(words(&[0xff00]));
+        fill.extend([64, 0]);
+        fill.extend([0; 13]);
+        d.message(302, &fill).unwrap();
+        assert_eq!(pixels(&d), [255, 0, 255, 255].repeat(8));
+    }
+    #[test]
+    fn color_key_and_premultiplied_alpha() {
+        let mut d = surface();
+        let mut white = base();
+        white.extend([0; 13]);
+        d.message(307, &white).unwrap();
+        let mut img = descriptor(0, 1, 1);
+        img.extend([9, 4]);
+        img.extend(words(&[1, 1, 4, 0]));
+        img.extend([128, 0, 0, 128]);
+        let mut key = base();
+        key.extend(words(&[49, 0, 0, 1, 1, 0, 128]));
+        key.extend(&img);
+        d.message(312, &key).unwrap();
+        assert_eq!(pixels(&d), &[255; 32]);
+        let mut alpha = base();
+        alpha.extend([0, 255]);
+        alpha.extend(words(&[43, 0, 0, 1, 1]));
+        alpha.extend(img);
+        d.message(313, &alpha).unwrap();
+        assert_eq!(pixels(&d), [255, 127, 127, 255].repeat(8));
+    }
+    #[test]
+    fn compressed_payloads_have_exact_boundaries() {
+        let mut d = surface();
+        let mut msg = copy(4, 1, 1);
+        msg.extend(descriptor(101, 4, 1));
+        msg.extend(34u32.to_le_bytes());
+        for v in [0x20205a4cu32, 0x10001, 8, 4, 1, 16, 1] {
+            msg.extend(v.to_be_bytes());
+        }
+        msg.extend([0, 1, 2, 3, 0x60, 0]);
+        for n in 57..msg.len() {
+            assert!(d.message(304, &msg[..n]).is_err());
+        }
+        d.message(304, &msg).unwrap();
+        assert_eq!(pixels(&d), [1, 2, 3, 255].repeat(8));
+        msg[65] = 109;
+        assert!(matches!(d.message(304, &msg), Err(Error::Encoding(109))));
+    }
+    #[test]
+    fn jpeg_alpha_uses_separate_orientation_and_lengths() {
+        let jpeg = include_bytes!("../../rfb-codec/src/testdata/tiny.jpg");
+        let mut mask = Vec::new();
+        for v in [0x20205a4cu32, 0x10001, 10, 8, 8, 32, 0] {
+            mask.extend(v.to_be_bytes());
+        }
+        for a in [32u8, 64] {
+            mask.push(31);
+            mask.extend([a; 32]);
+        }
+        let mut data = descriptor(108, 8, 8);
+        data.push(0);
+        data.extend(words(&[
+            jpeg.len() as u32,
+            (jpeg.len() + mask.len()) as u32,
+        ]));
+        data.extend(jpeg);
+        data.extend(mask);
+        let mut images = draw_image::Images::default();
+        let im = images.decode(&data, 0).unwrap();
+        assert!(im.alpha);
+        assert_eq!((im.data[3], im.data[255]), (64, 32));
+        assert_eq!(&im.data[..3], &jpeg::decode(jpeg, 8, 8).unwrap()[..3]);
+        data[18] = 1;
+        assert!(images.decode(&data, 0).is_err());
+        data[18] = 0;
+        data.pop();
+        assert!(images.decode(&data, 0).is_err());
     }
 }

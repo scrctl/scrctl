@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+flate2 = "1"
+zune-jpeg = "0.5"
 rfb-codec = { path = "../rfb-codec" }
 rsa = "0.10.0-rc.18"
 rand = "0.10"
