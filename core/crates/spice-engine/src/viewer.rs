@@ -162,19 +162,37 @@ impl Proxy {
         let mut buf = [0; 512];
         while !header.ends_with(b"\r\n\r\n") {
             let n = tcp.read(&mut buf).await?;
-            if n == 0 || header.len() + n > 16384 {
-                return Err(Error::Proxy);
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            if header.len() + n > 16384 {
+                return Err(Error::Protocol);
             }
             header.extend_from_slice(&buf[..n]);
         }
-        let line = header.split(|b| *b == b'\r').next().ok_or(Error::Proxy)?;
-        let mut fields = line.split(|b| *b == b' ');
-        if !matches!(fields.next(), Some(b"HTTP/1.1" | b"HTTP/1.0"))
-            || fields.next() != Some(b"200")
-        {
-            return Err(Error::Proxy);
-        }
+        check_connect_response(&header)?;
         Ok(tcp)
+    }
+}
+
+fn check_connect_response(header: &[u8]) -> Result<()> {
+    let line = header
+        .split(|b| *b == b'\r')
+        .next()
+        .ok_or(Error::Protocol)?;
+    let mut fields = line.split(|b| *b == b' ');
+    if !matches!(fields.next(), Some(b"HTTP/1.1" | b"HTTP/1.0")) {
+        return Err(Error::Protocol);
+    }
+    // PVE spiceproxy reports invalid routing tickets as HTTP 401. Only
+    // explicit ticket rejection should cause a new console to be issued.
+    match fields.next() {
+        Some(b"200") => Ok(()),
+        Some(b"401") => Err(Error::Proxy),
+        Some(b"502" | b"503" | b"504") => {
+            Err(std::io::Error::other("SPICE proxy unavailable").into())
+        }
+        _ => Err(Error::Protocol),
     }
 }
 
@@ -294,6 +312,21 @@ mod tests {
         assert!(Viewer::parse(vec![b' '; 256 * 1024 + 1]).is_err());
     }
 
+    #[test]
+    fn only_invalid_proxy_tickets_request_renewal() {
+        assert!(check_connect_response(b"HTTP/1.0 200 OK\r\n\r\n").is_ok());
+        for line in ["HTTP/1.1 403 Forbidden", "bad 401", "HTTP/1.1 4010", ""] {
+            assert!(matches!(
+                check_connect_response(line.as_bytes()),
+                Err(Error::Protocol)
+            ));
+        }
+        assert!(matches!(
+            check_connect_response(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"),
+            Err(Error::Network(_))
+        ));
+    }
+
     #[tokio::test]
     async fn refuses_proxy_denial_before_tls() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -307,7 +340,7 @@ mod tests {
             let mut req = [0; 512];
             assert!(stream.read(&mut req).await.unwrap() > 0);
             stream
-                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
                 .await
                 .unwrap();
         });

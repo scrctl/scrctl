@@ -133,8 +133,10 @@ impl Endpoint {
         }
         io.write_u32_le(1).await?;
         io.write_all(&encrypted).await?;
-        if io.read_u32_le().await? != 0 {
-            return Err(Error::Authentication);
+        match io.read_u32_le().await? {
+            0 => (),
+            7 => return Err(Error::Authentication), // SPICE_LINK_ERR_PERMISSION_DENIED
+            _ => return Err(Error::Protocol),
         }
         let (io, writer) = tokio::io::split(io);
         Ok(Channel {
