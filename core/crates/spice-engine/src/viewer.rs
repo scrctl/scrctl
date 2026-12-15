@@ -41,7 +41,7 @@ fn port(s: &str) -> Result<u16> {
         .ok_or(Error::Configuration)
 }
 
-fn host(s: &str) -> Result<String> {
+pub(crate) fn host(s: &str) -> Result<String> {
     let s = s
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -76,6 +76,10 @@ impl Viewer {
                 return Err(Error::Configuration);
             }
         }
+        Self::from_entries(entries)
+    }
+
+    pub(crate) fn from_entries(entries: HashMap<&str, &str>) -> Result<Self> {
         let get = |k: &str| {
             entries
                 .get(k)

@@ -697,6 +697,8 @@ mod dct_backend;
 pub struct RemoteSession {
     session: Backend,
 }
+mod proxmox;
+pub use proxmox::{ProxmoxClient, ProxmoxMachine, proxmox_certificate, proxmox_login};
 mod spice;
 #[derive(uniffi::Record)]
 pub struct SpiceAudioPacket {

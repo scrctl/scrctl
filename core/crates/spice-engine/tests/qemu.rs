@@ -1,4 +1,6 @@
 //! Only run against the disposable VGA colour fixture described in SPICE.md.
+#[path = "fixtures/proxmox.rs"]
+mod proxmox;
 use spice_engine::{Error, Event, Rect, Session};
 use std::time::Duration;
 
@@ -98,6 +100,12 @@ async fn tls_guest() {
     assert!(matches!(viewer.connect(false).await, Err(Error::Closed)));
     proxied.disconnect();
     drop(proxied);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let direct = proxmox::viewer(&dir, proxy, &ca, &ticket).await;
+    let session = direct.connect(true).await.unwrap();
+    color(&session, 0).await;
+    session.disconnect();
+    drop(session);
     service.abort();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let s = Session::connect(host.clone(), port, ticket.clone(), Some(&ca), true)

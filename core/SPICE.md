@@ -38,6 +38,34 @@ See the Proxmox remote_viewer_config and status implementation at
 https://github.com/proxmox/pve-access-control/blob/master/src/PVE/AccessControl.pm
 and https://github.com/proxmox/qemu-server/blob/master/src/PVE/API2/Qemu.pm.
 
+### Proxmox VE connections
+
+A saved PVE card identifies an HTTPS server (default 8006), a realm-qualified
+user, an optional approved SHA-256 leaf fingerprint and a QEMU VM ID.
+Verify a private certificate against a trusted copy before accepting it.
+The certificate check sends no HTTP data. Login uses the public root set
+or an exact approved leaf, without redirects. The PVE session and CSRF token
+stay in memory. The password, routing token and SPICE ticket are not part
+of the profile. This flow supports password login without second factors.
+
+The client posts to `access/ticket` under `/api2/json/`, then gets
+`cluster/resources?type=vm`. It excludes templates and containers and
+resolves the current node again before each connection. For a running VM it
+posts to `nodes/{node}/qemu/{vmid}/spiceproxy` with the API host as proxy.
+The returned proxy must use that host. The viewer shares the TLS and
+single-use checks of the file flow. Opening a .vv remains independent of
+PVE login and does not create a card.
+
+On 2026-12-16, `bash tests/spice_tls.sh` on Linux exercised a synthetic
+HTTPS PVE API with the disposable TLS QEMU guest. The test rejected an
+untrusted and a mismatched certificate, used an approved fingerprint,
+handled a changed node, distinguished HTTP 403 from 401, retried the
+console request and verified the 640 × 400 framebuffer through CONNECT.
+The API fixture uses synthetic accounts. Real PVE login and OS-level file
+associations require separate GUI acceptance.
+
+### Display channels
+
 The main channel opens up to eight independent display channels and their
 associated cursor channels. Each primary surface stays in its own BGRA
 buffer. The desktop combines active channels left to right in channel ID

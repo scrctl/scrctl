@@ -1,6 +1,7 @@
 //! Portable SPICE 2.2 client. Each channel owns a verified TLS transport.
 //! Only the primary display surface is shared with the renderer. A bounded
 //! event stream carries damage and cursor changes without copying full frames.
+pub mod proxmox;
 mod viewer;
 mod wire;
 use std::sync::{Arc, Mutex};
