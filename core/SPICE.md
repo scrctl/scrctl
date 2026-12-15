@@ -52,8 +52,10 @@ JPEG, JPEG with alpha and chained LZ4 blocks. Drawing includes scaled
 copies, clipping, solid fills, copy-bits, transparency, common raster
 operations and inline one-bit bitmap masks. Offscreen xRGB surfaces are
 scoped to a display channel. Their contents become visible when copied
-to the primary surface. Cached masks, glyphs, strokes and unsupported
-surface formats can still end a session. Only MJPEG is advertised for video. Its
+to the primary surface. Solid PUT brushes support A1/A4/A8 text and
+one-pixel polylines, including closed paths. Cached masks, dashed lines,
+Bezier segments, pattern brushes and unsupported surface formats can
+still end a session. Only MJPEG is advertised for video. Its
 per-stream decoder handles size changes, clip lists and abbreviated JPEG
 tables. There is no audio/video clock synchronization or hardware video
 decode. GPU presentation is separate from image decoding.
@@ -158,8 +160,16 @@ negotiates raw signed little-endian 16-bit mono or stereo, and queues at most
   1280×720 starting at 1920×1080, then restore 1920×1080. At each step
   compare the framebuffer dimensions with CurrentHorizontalResolution
   and CurrentVerticalResolution from Win32_VideoController. Both sides
-  agreed at all three sizes. The mobile clients have not repeated this
-  test since the driver change. See [RFB validation](README.md#rfb-resize-checks)
+  agreed at all three sizes.
+* Repeat the same sequence with one new PVE file per client. The
+  iPhone 13 mini running iOS 27.0.1 and Scrctl 440 was operated through
+  Device Hub. The Xiaomi 13 Ultra ran the XDB debug variant of build
+  160. Both received the Windows desktop and reported 1920×1080,
+  1280×720, then 1920×1080 in the remote resolution menu. The guest
+  reported matching values. Disconnect each client before testing the
+  next. This covers fixed sizes on one head. It predates the iOS Quick
+  Connect file button and does not exercise automatic window resizing.
+  See [RFB validation](README.md#rfb-resize-checks)
   for the separate QEMU VNC guest.
 * On an isolated QEMU 10.0.13 guest with an AC97 device and SPICE audio,
   generate a stereo 44.1 kHz square wave through ALSA. Over TLS the
@@ -170,10 +180,25 @@ negotiates raw signed little-endian 16-bit mono or stereo, and queues at most
   Peak magnitude was 12,000 in each run. This checks the receiver only.
   The Windows guest above had no audio device. Speaker playback and the
   location of the sample rate conversion remain unverified.
-* Run `cargo test --locked -p spice-engine --lib` in core. The 63 tests
-  include synthetic draws for offscreen lifetime and copy, mask clipping
-  and inversion, and LZ4 orientation, block history and truncated input.
-  These changes postdate the build 440 session.
+* On macOS build 440 open a separate loopback TLS guest with AC97
+  and a continuous 441 Hz square wave. Toggle Play Guest Audio on,
+  off, on and off. Sample Scrctl's application output with ScreenCaptureKit
+  at 48 kHz using half-second windows and count rising crossings.
+  Stable windows measured 440–444 Hz on the first run and 440–446 Hz on
+  the second. RMS returned to zero after both stops. This verifies the
+  application output only. No microphone, physical speaker measurement,
+  mobile audio or Windows sound device was involved.
+* In an isolated copy of the a39ecd2 client change the preferred
+  compression from AUTO_LZ (3) to LZ4 (7) and tally image descriptor
+  types during `bash tests/spice_tls.sh`. QEMU sent 44 type-109 images.
+  All three color checks and input traces passed. The unmodified
+  AUTO_LZ run passed separately. This does not establish which encoding
+  a production server will choose.
+* Run `cargo test --locked -p spice-engine --lib` in core. Synthetic
+  draws cover offscreen lifetime and copy, mask clipping and inversion,
+  LZ4 orientation, block history, truncated input, clipped and overlapping
+  glyphs and solid path segments. These changes postdate build 440.
+  Real QXL text and line command coverage remains unconfirmed.
 
 ### Isolating absolute pointer failures on QXL (2026-12-15)
 
@@ -382,9 +407,8 @@ driver will apply a particular size. The portable SPICE tests above cover a diff
 
 ## Remaining integration work
 
-- Repeat the Windows QXL resize check on mobile clients. Exercise
-  reconnection and ticket expiry.
+- Exercise automatic window resizing, reconnection and ticket expiry.
 - Validate independent display channels with real secondary hardware,
-  audible playback, cancellation and large file uploads on devices.
+  mobile playback, cancellation and large file uploads on devices.
 - Extend drawing compatibility, video codecs and accelerated decoding.
   Review native dependencies and redistribution before packaging.
