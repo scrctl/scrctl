@@ -59,8 +59,10 @@ async fn exchange(
     mut helper: Helper,
     audio: &[u8],
     video: &[u8],
+    playback: bool,
 ) -> Result<()> {
-    let mut decoder = Helper::start("first-frame", &[])?;
+    let args: &[&str] = if playback { &["--playback"] } else { &[] };
+    let mut decoder = Helper::start("first-frame", args)?;
     let mut random = std::fs::File::open("/dev/urandom")?;
     let mut keys = Zeroizing::new([[[0u8; KEY_RECORD_LEN]; 2]; 2]);
     random.read_exact(keys.as_flattened_mut().as_flattened_mut())?;
@@ -117,7 +119,7 @@ async fn exchange(
             .ok_or("unsupported RTP configuration")?;
     drop(keys);
     let mut stream = AppleVideoStream::new(conn.sockets.video, receiver, Duration::from_millis(12));
-    let deadline = start + Duration::from_secs(10);
+    let deadline = start + Duration::from_secs(if playback { 30 } else { 10 });
     let mut rtp = 0;
     let mut rtcp = 0;
     let mut control = conn.control;
@@ -155,12 +157,16 @@ async fn exchange(
             }
         }
     }
+    let stopped_early = Instant::now() < deadline;
     drop(output);
     conn.session.disconnect().await;
     let status = decoder.0.wait()?;
     eprintln!("authenticated video RTP={rtp} RTCP={rtcp} decoder={status}");
     if !status.success() {
         return Err("no verified full frame".into());
+    }
+    if playback && stopped_early {
+        return Err("media stopped before playback deadline".into());
     }
     Ok(())
 }
@@ -171,6 +177,7 @@ enum Mode {
     GuestMedia,
     AccountCheck,
     AccountMedia,
+    AccountPlayback,
 }
 
 fn mode(host: &str, option: Option<&str>) -> Result<Mode> {
@@ -179,6 +186,7 @@ fn mode(host: &str, option: Option<&str>) -> Result<Mode> {
         ("127.0.0.1", Some("--local-media")) => Ok(Mode::GuestMedia),
         ("127.0.0.1", Some("--account-check")) => Ok(Mode::AccountCheck),
         ("127.0.0.1", Some("--account-media")) => Ok(Mode::AccountMedia),
+        ("127.0.0.1", Some("--account-playback")) => Ok(Mode::AccountPlayback),
         _ => Err("account and media checks require literal IPv4 loopback".into()),
     }
 }
@@ -243,7 +251,10 @@ async fn main() -> Result<()> {
     }
     let mut config = SessionConfig::new(host, 5900);
     config.apple_session = true;
-    if matches!(mode, Mode::AccountCheck | Mode::AccountMedia) {
+    if matches!(
+        mode,
+        Mode::AccountCheck | Mode::AccountMedia | Mode::AccountPlayback
+    ) {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() {
             return Err("use the macOS account launcher".into());
@@ -299,7 +310,7 @@ async fn main() -> Result<()> {
         audio.len(),
         video.len()
     );
-    exchange(ready, helper, &audio, &video).await
+    exchange(ready, helper, &audio, &video, mode == Mode::AccountPlayback).await
 }
 
 #[cfg(test)]
@@ -308,10 +319,19 @@ mod tests {
     #[test]
     fn account_paths_are_explicit_and_loopback_only() {
         for host in ["localhost", "192.0.2.1", "::1"] {
-            for option in ["--account-check", "--account-media", "--local-media"] {
+            for option in [
+                "--account-check",
+                "--account-media",
+                "--account-playback",
+                "--local-media",
+            ] {
                 assert!(mode(host, Some(option)).is_err());
             }
         }
+        assert_eq!(
+            mode("127.0.0.1", Some("--account-playback")).unwrap(),
+            Mode::AccountPlayback
+        );
         assert_eq!(mode("127.0.0.1", None).unwrap(), Mode::GuestNotification);
         assert_eq!(
             mode("127.0.0.1", Some("--local-media")).unwrap(),

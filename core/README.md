@@ -476,6 +476,29 @@ from desktop launch via `open`. The check stops after one frame and
 validates dimensions only. It does not measure on-screen presentation,
 image fidelity, sustained frame rate or network latency between Macs.
 
+#### Continuous single-display receive, December 16, 2026
+
+The development-only `--account-playback` path extends the literal-loopback
+test to 30 seconds from the media answer. It reuses the existing account
+launcher, single-tile HEVC configuration and authenticated receiver. The
+native Standard connection remained open. A synthetic bar with a frame
+number and monotonic draw time changed on the virtual desktop. An initial
+run without a visible pattern was excluded from the animation comparison.
+
+| M2 720p SDR run | Source draws | Video RTP / RTCP | RTP markers | BGRA uploads | Number changes | Draw to upload median / P95 / max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed development signature | 1789 | 3091 / 5 | 1701 | 1701 | 1686 | 40 / 46 / 65 |
+| Rebuilt with same identity | 1797 | 3122 / 5 | 1695 | 1695 | 1687 | 40 / 46 / 225 |
+
+Both runs used hardware decoding and completed the final texture readback.
+No RTP sequence gaps at decoder input or decoder errors were observed.
+The rebuilt helper measured 17.315 / 22.163 / 28.060 ms median / P95 / max
+between changes of the recognized serial. The maximum interval across
+all uploads was 90.157 ms. These maxima include startup. The source and
+receiver do not start simultaneously. The source draw count cannot be
+used to infer packet or frame loss. These short loopback runs do not
+exercise packet loss recovery or establish visible presentation cadence.
+
 The Core example uses the development-only helpers from the Apple
 repository under `scripts/mac-media`. The remaining work includes
 protected cross-host control transport, full GUI integration and
