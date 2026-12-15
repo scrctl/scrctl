@@ -575,7 +575,7 @@ pub struct Session {
     frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
-    apple_media_control: broadcast::Sender<Vec<u8>>,
+    apple_media_control: broadcast::WeakSender<Vec<u8>>,
     direct_endpoints: Option<DirectEndpoints>,
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
@@ -604,6 +604,13 @@ pub struct Session {
 
 impl Session {
     pub async fn connect(config: SessionConfig) -> Result<Self, SessionError> {
+        Self::connect_inner(config, None).await
+    }
+
+    pub(crate) async fn connect_inner(
+        config: SessionConfig,
+        media: Option<broadcast::Sender<Vec<u8>>>,
+    ) -> Result<Self, SessionError> {
         let tunnel_count = [
             config.wireguard.is_some(),
             config.openvpn.is_some(),
@@ -692,14 +699,14 @@ impl Session {
             }
             Box::new(stream)
         };
-        Self::connect_with_diagnostics(stream, config, diagnostics, direct_endpoints).await
+        Self::connect_with_diagnostics(stream, config, diagnostics, direct_endpoints, media).await
     }
 
     pub async fn connect_stream<T>(stream: T, config: SessionConfig) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        Self::connect_with_diagnostics(stream, config, Arc::default(), None).await
+        Self::connect_with_diagnostics(stream, config, Arc::default(), None, None).await
     }
 
     async fn connect_with_diagnostics<T>(
@@ -707,6 +714,7 @@ impl Session {
         config: SessionConfig,
         diagnostics: Arc<DiagnosticCounters>,
         direct_endpoints: Option<DirectEndpoints>,
+        media: Option<broadcast::Sender<Vec<u8>>>,
     ) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -724,6 +732,9 @@ impl Session {
         .await?;
         let input_key = handshake.input_key;
         let apple_session = handshake.version.major == 3 && handshake.version.minor == 889;
+        if media.is_some() && !apple_session {
+            return Err(SessionError::Protocol("expected Apple RFB for media"));
+        }
         let apple_pasteboard = handshake
             .server_init
             .apple_features
@@ -764,7 +775,7 @@ impl Session {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (frame_update_changes, mode_changes) = mpsc::channel(1);
-        let (apple_media_control, _) = broadcast::channel(8);
+        let apple_media_control = media.unwrap_or_else(|| broadcast::channel(8).0);
 
         let writer = tokio::spawn(writer_task(write_half, command_rx));
 
@@ -818,7 +829,7 @@ impl Session {
             frame_update_changes,
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
-            apple_media_control,
+            apple_media_control: apple_media_control.downgrade(),
             direct_endpoints,
             diagnostics,
             framebuffer,
@@ -870,7 +881,9 @@ impl Session {
     /// [`rfb_proto::apple_media::MediaControl::parse`]. Subscribe before
     /// sending an offer so that a fast server answer cannot be missed.
     pub fn subscribe_apple_media(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.apple_media_control.subscribe()
+        self.apple_media_control
+            .upgrade()
+            .map_or_else(|| broadcast::channel(1).1, |sender| sender.subscribe())
     }
 
     /// Binds the fixed UDP ports from a media notification on the same local

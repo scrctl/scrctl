@@ -2078,3 +2078,137 @@ async fn standard_continuous_updates_negotiates_fence_and_waits_for_stop() {
     .await
     .unwrap();
 }
+
+async fn media_fixture() -> (rfb_engine::apple_media::AppleMediaStartup, DuplexStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = SessionConfig::new("127.0.0.1", listener.local_addr().unwrap().port());
+    config.apple_session = true;
+    let (mut bridge, mut server) = duplex(4096);
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut socket, &mut bridge).await;
+    });
+    let (startup, ()) = tokio::join!(
+        rfb_engine::apple_media::AppleMediaStartup::connect(config),
+        async {
+            perform_apple_handshake(&mut server).await;
+            read_setup(&mut server).await;
+        }
+    );
+    (startup.unwrap(), server)
+}
+
+fn video_fixture_offer() -> SingleVideoConfiguration<'static> {
+    let offer = || MediaOffer {
+        key_records: &[[0; 46]; 2],
+        parameters: &[1],
+    };
+    SingleVideoConfiguration {
+        flags: 4,
+        session_id: [1; 16],
+        audio: offer(),
+        video: offer(),
+    }
+}
+
+#[tokio::test]
+async fn apple_startup_keeps_early_notice_and_binds_ports_before_offer() {
+    timeout(Duration::from_secs(4), async {
+        let (startup, mut server) = media_fixture().await;
+        let ports = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [audio, video] = ports.each_ref().map(|socket| socket.local_addr().unwrap());
+        let mut notice = [0; 36];
+        notice[..4].copy_from_slice(&[0, 1, 0, 1]);
+        notice[8..10].copy_from_slice(&audio.port().to_be_bytes());
+        notice[14..16].copy_from_slice(&video.port().to_be_bytes());
+        server
+            .write_all(&apple_media_update(&notice))
+            .await
+            .unwrap();
+        server.write_all(&raw_update()).await.unwrap();
+        // Prove the reader has already processed the notice before starting media.
+        assert!(matches!(
+            startup.session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+        assert!(matches!(
+            startup.session.next_event().await,
+            Some(Event::Frame { .. })
+        ));
+        let mut request = [0; 10];
+        server.read_exact(&mut request).await.unwrap();
+        drop(ports);
+        let offer = video_fixture_offer();
+        let (result, ()) = tokio::join!(startup.start(&offer, Duration::from_secs(2)), async {
+            let mut packet = [0; 222];
+            server.read_exact(&mut packet).await.unwrap();
+            assert_eq!(packet.as_slice(), offer.encode().unwrap());
+            for address in [audio, video] {
+                assert!(std::net::UdpSocket::bind(address).is_err());
+            }
+            let mut answer = vec![0; 18];
+            answer[..4].copy_from_slice(&[0, 2, 0, 2]);
+            answer[11] = 2;
+            answer.extend_from_slice(&[42, 43]);
+            server
+                .write_all(&apple_media_update(&answer))
+                .await
+                .unwrap();
+        });
+        let connection = result.unwrap();
+        assert_eq!(connection.sockets.audio.local_addr().unwrap(), audio);
+        assert_eq!(connection.sockets.video.peer_addr().unwrap(), video);
+        assert_eq!(connection.answer.video, [42, 43]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn apple_startup_reports_timeout_rejection_bad_order_and_eof() {
+    use rfb_engine::apple_media::StartupError;
+    use rfb_engine::session::SessionError;
+    timeout(Duration::from_secs(5), async {
+        let offer = video_fixture_offer();
+        let budget = Duration::from_secs(2);
+        let (startup, _idle) = media_fixture().await;
+        assert!(matches!(
+            startup.start(&offer, Duration::from_millis(15)).await,
+            Err(StartupError::Timeout)
+        ));
+        let (startup, mut server) = media_fixture().await;
+        let mut refusal = [0; 16];
+        refusal[..4].copy_from_slice(&[0, 3, 0, 1]);
+        refusal[11] = 7;
+        refusal[12..].copy_from_slice(&(-42_i32).to_be_bytes());
+        server
+            .write_all(&apple_media_update(&refusal))
+            .await
+            .unwrap();
+        assert!(matches!(
+            startup.start(&offer, budget).await,
+            Err(StartupError::Rejected {
+                error_type: 7,
+                subcode: -42,
+                ..
+            })
+        ));
+        let (startup, mut server) = media_fixture().await;
+        server
+            .write_all(&apple_media_update(&[0, 2, 0, 2, 0, 0]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            startup.start(&offer, budget).await,
+            Err(StartupError::InvalidControl)
+        ));
+        let (startup, server) = media_fixture().await;
+        drop(server);
+        assert!(matches!(
+            startup.start(&offer, budget).await,
+            Err(StartupError::Session(SessionError::Closed))
+        ));
+    })
+    .await
+    .unwrap();
+}

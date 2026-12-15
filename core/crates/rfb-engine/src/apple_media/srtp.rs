@@ -100,7 +100,7 @@ impl AppleVideoReceiver {
         if first_len < RTCP_HEADER_LEN
             || first_len > body_len
             || read_u32(packet, 4) != self.ssrc
-            || body_len % 4 != 0
+            || !body_len.is_multiple_of(4)
         {
             return None;
         }
@@ -221,4 +221,56 @@ fn read_u16(bytes: &[u8], offset: usize) -> u16 {
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apple_media::AppleVideoStream;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn udp_stream_reorders_authenticated_packets_and_flushes_on_silence() {
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect(rx.local_addr().unwrap()).await.unwrap();
+        rx.connect(tx.local_addr().unwrap()).await.unwrap();
+        // Synthetic loopback stream. No session material or external peer.
+        let receiver = AppleVideoReceiver::new(7, 100, &[3; 32], &[4; 14]).unwrap();
+        let keys = TrafficKeys::derive(&[3; 32], &[4; 14], 0);
+        let mut stream = AppleVideoStream::new(rx, receiver, Duration::from_millis(20));
+        for (sequence, damaged) in [
+            (1, false),
+            (3, false),
+            (2, true),
+            (2, false),
+            (3, false),
+            (5, false),
+        ] {
+            let mut data = vec![
+                0x80, 100, 0, sequence, 0, 0, 0, 1, 0, 0, 0, 7, 40, 1, sequence,
+            ];
+            keys.decrypt(7, sequence.into(), &mut data[12..]);
+            let mut mac = keys.mac(&data);
+            mac.update(&[0; 4]);
+            data.extend_from_slice(&mac.finalize().into_bytes()[..TAG_LEN]);
+            if damaged {
+                data[12] ^= 1;
+            }
+            tx.send(&data).await.unwrap();
+        }
+        for expected in [1, 2, 3, 5] {
+            let packet = timeout(Duration::from_secs(2), stream.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let AuthenticatedVideoPacket::Rtp(data) = packet else {
+                panic!("expected RTP")
+            };
+            assert_eq!(data[3], expected);
+            assert_eq!(&data[12..], &[40, 1, expected]);
+        }
+    }
 }

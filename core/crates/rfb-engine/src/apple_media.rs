@@ -2,12 +2,19 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
+use rfb_proto::apple_media::{MediaControl, SingleVideoConfiguration};
 use tokio::net::UdpSocket;
+use tokio::sync::broadcast;
+
+use crate::session::{Session, SessionConfig, SessionError};
 
 mod srtp;
+mod video;
 
 pub use srtp::{AppleVideoReceiver, AuthenticatedVideoPacket};
+pub use video::AppleVideoStream;
 
 /// Connected datagram sockets for the two negotiated media ports. The caller
 /// must authenticate and decrypt media before giving it to a decoder.
@@ -50,5 +57,128 @@ impl DirectEndpoints {
         let socket = UdpSocket::bind(local).await?;
         socket.connect(peer).await?;
         Ok(socket)
+    }
+}
+
+/// A direct Apple session with an inbox registered before the RFB reader starts.
+/// The media backend must still arrange the virtual display and supply its offers.
+pub struct AppleMediaStartup {
+    pub session: Session,
+    inbox: broadcast::Receiver<Vec<u8>>,
+}
+
+/// Answer parameters are opaque until the media backend validates them.
+pub struct SingleVideoAnswer {
+    pub flags: u32,
+    pub audio: Vec<u8>,
+    pub video: Vec<u8>,
+}
+
+pub struct AppleMediaConnection {
+    pub session: Session,
+    pub sockets: AppleMediaSockets,
+    pub answer: SingleVideoAnswer,
+    pub control: broadcast::Receiver<Vec<u8>>,
+}
+
+#[derive(Debug)]
+pub enum StartupError {
+    Session(SessionError),
+    Timeout,
+    Lagged(u64),
+    Rejected {
+        flags: u32,
+        error_type: u32,
+        subcode: i32,
+    },
+    InvalidControl,
+}
+
+impl From<SessionError> for StartupError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+impl AppleMediaStartup {
+    pub async fn connect(config: SessionConfig) -> Result<Self, SessionError> {
+        if !config.apple_session
+            || config.ssh.is_some()
+            || config.wireguard.is_some()
+            || config.openvpn.is_some()
+        {
+            return Err(SessionError::InvalidInput(
+                "media requires a direct Apple connection",
+            ));
+        }
+        let (sender, inbox) = broadcast::channel(8);
+        let session = Session::connect_inner(config, Some(sender)).await?;
+        Ok(Self { session, inbox })
+    }
+
+    /// Reserve both ports before sending an offer. One budget covers the
+    /// notification, configuration write and answer. Cancellation drops the session and sockets.
+    pub async fn start(
+        mut self,
+        offer: &SingleVideoConfiguration<'_>,
+        budget: Duration,
+    ) -> Result<AppleMediaConnection, StartupError> {
+        tokio::time::timeout(budget, async move {
+            let body = self.receive().await?;
+            let notification = match control(&body)? {
+                msg @ MediaControl::Notification { .. } => msg,
+                _ => return Err(StartupError::InvalidControl),
+            };
+            let sockets = self.session.bind_apple_media_sockets(notification).await?;
+            self.session.configure_apple_media(offer).await?;
+            let body = self.receive().await?;
+            let MediaControl::Answer {
+                flags,
+                audio,
+                video,
+                second_video: [],
+            } = control(&body)?
+            else {
+                return Err(StartupError::InvalidControl);
+            };
+            if video.is_empty() {
+                return Err(StartupError::InvalidControl);
+            }
+            Ok(AppleMediaConnection {
+                session: self.session,
+                sockets,
+                answer: SingleVideoAnswer {
+                    flags,
+                    audio: audio.to_vec(),
+                    video: video.to_vec(),
+                },
+                control: self.inbox,
+            })
+        })
+        .await
+        .map_err(|_| StartupError::Timeout)?
+    }
+
+    async fn receive(&mut self) -> Result<Vec<u8>, StartupError> {
+        self.inbox.recv().await.map_err(|error| match error {
+            broadcast::error::RecvError::Closed => StartupError::Session(SessionError::Closed),
+            broadcast::error::RecvError::Lagged(n) => StartupError::Lagged(n),
+        })
+    }
+}
+
+fn control(body: &[u8]) -> Result<MediaControl<'_>, StartupError> {
+    match MediaControl::parse(body) {
+        Some(MediaControl::Error {
+            flags,
+            error_type,
+            subcode,
+        }) => Err(StartupError::Rejected {
+            flags,
+            error_type,
+            subcode,
+        }),
+        Some(msg) => Ok(msg),
+        None => Err(StartupError::InvalidControl),
     }
 }
