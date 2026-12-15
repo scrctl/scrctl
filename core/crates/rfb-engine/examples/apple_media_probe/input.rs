@@ -19,6 +19,7 @@ pub enum Input {
         symbol: u32,
     },
     Release,
+    PictureLoss,
     Ignore,
 }
 
@@ -56,21 +57,28 @@ fn parse(record: [u8; 8], width: u16, height: u16) -> Option<Input> {
                 symbol,
             }))
         }
+        4 if record[1..] == [0; 7] => Some(Input::PictureLoss),
         3 if record[1..] == [0; 7] => Some(Input::Release),
         _ => None,
     }
 }
 
-pub fn listen(width: u16, height: u16) -> mpsc::Receiver<Input> {
+pub fn listen(
+    mut source: impl Read + Send + 'static,
+    control: Option<(u16, u16)>,
+) -> mpsc::Receiver<Input> {
     let (tx, rx) = mpsc::channel(64);
     // An OS thread keeps partial reads intact across tokio::select! cancellation.
     std::thread::spawn(move || {
-        let mut source = std::io::stdin().lock();
+        let (width, height) = control.unwrap_or_default();
         let mut record = [0; 8];
         while source.read_exact(&mut record).is_ok() {
             let Some(event) = parse(record, width, height) else {
                 break;
             };
+            if control.is_none() && event != Input::PictureLoss {
+                break;
+            }
             if tx.blocking_send(event).is_err() {
                 break;
             }
@@ -117,7 +125,7 @@ impl Held {
                 session.send_key(down, symbol).await?;
             }
             Input::Release => self.release(session).await?,
-            Input::Ignore => {}
+            Input::Ignore | Input::PictureLoss => {}
         }
         Ok(())
     }
@@ -136,6 +144,15 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feedback_only_pipe_never_delivers_input() {
+        let data = [[4, 0, 0, 0, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0, 0, 0]].concat();
+        let mut rx = listen(std::io::Cursor::new(data), None);
+        assert_eq!(rx.blocking_recv(), Some(Input::PictureLoss));
+        assert_eq!(rx.blocking_recv(), None);
+        assert_eq!(parse([4, 1, 0, 0, 0, 0, 0, 0], 0, 0), None);
+    }
+
     #[test]
     fn event_limits_and_wheel_sign() {
         assert_eq!(

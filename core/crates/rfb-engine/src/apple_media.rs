@@ -13,7 +13,7 @@ use crate::session::{Event, Session, SessionConfig, SessionError};
 mod srtp;
 mod video;
 
-pub use srtp::{AppleVideoReceiver, AuthenticatedVideoPacket};
+pub use srtp::{AppleVideoReceiver, AuthenticatedVideoPacket, VideoFeedback};
 pub use video::AppleVideoStream;
 
 /// Connected datagram sockets for the two negotiated media ports. The caller

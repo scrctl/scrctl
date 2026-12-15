@@ -19,6 +19,54 @@ pub enum AuthenticatedVideoPacket<'a> {
     Rtcp(&'a [u8]),
 }
 
+/// Outbound video feedback for this negotiation only. Never share the
+/// receiver's key material or reuse an index under the same sending key.
+pub struct VideoFeedback {
+    sender: u32,
+    source: u32,
+    rtcp: TrafficKeys,
+    index: u32,
+}
+
+impl VideoFeedback {
+    pub fn new(sender: u32, source: u32, key: &[u8; 32], salt: &[u8; 14]) -> Option<Self> {
+        if sender == 0 || source == 0 || sender == source {
+            return None;
+        }
+        Some(Self {
+            sender,
+            source,
+            rtcp: TrafficKeys::derive(key, salt, 3),
+            index: 0,
+        })
+    }
+
+    /// RFC 4585 6.3.1 PLI in reduced-size SRTCP.
+    pub fn picture_loss(&mut self) -> Option<Vec<u8>> {
+        let mut packet = vec![0x81, 206, 0, 2];
+        packet.extend(self.sender.to_be_bytes());
+        packet.extend(self.source.to_be_bytes());
+        self.protect(packet)
+    }
+
+    fn protect(&mut self, mut packet: Vec<u8>) -> Option<Vec<u8>> {
+        if self.index >= 1 << 31 {
+            return None;
+        }
+        let index = self.index;
+        self.index += 1;
+        self.rtcp.apply_ctr(
+            self.sender,
+            u64::from(index),
+            &mut packet[RTCP_HEADER_LEN..],
+        );
+        packet.extend((index | (1 << 31)).to_be_bytes());
+        let tag = self.rtcp.mac(&packet).finalize().into_bytes();
+        packet.extend_from_slice(&tag[..TAG_LEN]);
+        Some(packet)
+    }
+}
+
 /// Receive context for one source using AES_256_CM_HMAC_SHA1_80 with the
 /// default key derivation rate and no master key identifier.
 pub struct AppleVideoReceiver {
@@ -114,7 +162,7 @@ impl AppleVideoReceiver {
         let mut mac = self.rtp.mac(packet);
         mac.update(&roc.to_be_bytes());
         mac.verify_truncated_left(tag).ok()?;
-        self.rtp.decrypt(source, index, &mut packet[header_len..]);
+        self.rtp.apply_ctr(source, index, &mut packet[header_len..]);
         replay.record(index);
         if new_source {
             self.tiles.push((source, initial));
@@ -140,7 +188,7 @@ impl AppleVideoReceiver {
         self.rtcp.mac(packet).verify_truncated_left(tag).ok()?;
         if index_word >> 31 != 0 {
             self.rtcp
-                .decrypt(self.ssrc, index, &mut packet[RTCP_HEADER_LEN..body_len]);
+                .apply_ctr(self.ssrc, index, &mut packet[RTCP_HEADER_LEN..body_len]);
         }
         self.rtcp_replay.record(index);
         Some(&packet[..body_len])
@@ -182,7 +230,7 @@ impl TrafficKeys {
         mac
     }
 
-    fn decrypt(&self, ssrc: u32, index: u64, ciphertext: &mut [u8]) {
+    fn apply_ctr(&self, ssrc: u32, index: u64, ciphertext: &mut [u8]) {
         // RFC 3711 section 4.1.1. The final two bytes count AES blocks.
         let mut iv = [0; 16];
         iv[..14].copy_from_slice(&self.salt[..]);
@@ -260,12 +308,34 @@ mod tests {
     use tokio::time::timeout;
 
     #[test]
+    fn picture_loss_indication_uses_outbound_key_and_unique_index() {
+        let mut sender = VideoFeedback::new(9, 17, &[1; 32], &[2; 14]).unwrap();
+        let mut peer = AppleVideoReceiver::new(9, 100, &[1; 32], &[2; 14]).unwrap();
+        let mut other = AppleVideoReceiver::new(9, 100, &[3; 32], &[4; 14]).unwrap();
+        for index in [0u32, 1, 2] {
+            let mut packet = sender.picture_loss().unwrap();
+            assert_eq!(packet.len(), 26);
+            assert_eq!(read_u32(&packet, 12), index | (1 << 31));
+            assert!(other.open(&mut packet).is_none());
+            let mut duplicate = packet.clone();
+            let Some(AuthenticatedVideoPacket::Rtcp(body)) = peer.open(&mut packet) else {
+                panic!()
+            };
+            assert_eq!(body, &[0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 17]);
+            assert!(peer.open(&mut duplicate).is_none());
+        }
+        sender.index = 0x7fff_ffff;
+        assert!(sender.picture_loss().is_some());
+        assert!(sender.picture_loss().is_none());
+    }
+
+    #[test]
     fn tile_slots_require_authentication_and_have_independent_replay_windows() {
         let mut receiver = AppleVideoReceiver::new(7, 100, &[3; 32], &[4; 14]).unwrap();
         let keys = TrafficKeys::derive(&[3; 32], &[4; 14], 0);
         let packet = |src: u8| {
             let mut bytes = vec![0x80, 100, 0, 1, 0, 0, 0, 1, 0, 0, 0, src, 40];
-            keys.decrypt(src.into(), 1, &mut bytes[12..]);
+            keys.apply_ctr(src.into(), 1, &mut bytes[12..]);
             let mut mac = keys.mac(&bytes);
             mac.update(&[0; 4]);
             bytes.extend_from_slice(&mac.finalize().into_bytes()[..TAG_LEN]);
@@ -308,7 +378,7 @@ mod tests {
             let mut data = vec![
                 0x80, 100, 0, sequence, 0, 0, 0, 1, 0, 0, 0, 7, 40, 1, sequence,
             ];
-            keys.decrypt(7, sequence.into(), &mut data[12..]);
+            keys.apply_ctr(7, sequence.into(), &mut data[12..]);
             let mut mac = keys.mac(&data);
             mac.update(&[0; 4]);
             data.extend_from_slice(&mac.finalize().into_bytes()[..TAG_LEN]);

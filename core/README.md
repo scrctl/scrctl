@@ -516,8 +516,25 @@ ordered transport and still checks each datagram. Retransmission can
 delay later packets. It cannot repair losses before the relay. In-band
 recovery requires a complete random-access picture. Synthetic tests
 cover replay isolation, reordered packets, missing fragments, recovery at
-an IDR and rejection of mixed strip timestamps. No forced loss on the
-live network or active keyframe request was tested.
+an IDR and rejection of mixed strip timestamps. Active recovery was
+tested separately by omitting authenticated packets before decoding.
+
+The ordered SSH viewer now sends a reduced-size RTCP Picture Loss
+Indication (RFC 4585 section 6.3.1) under the negotiated outbound SRTCP
+context. The relay sends it via a separate ephemeral loopback socket.
+Reusing the connected receive socket reflected feedback back to the
+viewer on this host. The receiver invalidates broken references and
+waits for random access. A PLI is advisory. The development viewer
+limits each outage to three attempts, with a 500 ms retry interval.
+The probe independently rate limits requests to one per 250 ms. No
+feedback was added to the experimental direct UDP transport.
+
+In two 30 s runs, three whole-strip omissions at 3840×2160 and three
+whole-picture omissions at 1920×1080 each triggered one PLI and
+recovered in the same session. Time to upload a changed serial via
+Metal was 110/168/58 ms and 151/131/41 ms respectively. These are
+decoder-input fault tests, with no on-wire loss injection or physical
+display timing.
 
 The final per-size checks used 30 s from the media answer, a 60 Hz
 numbered moving pattern and four horizontal fiducials. Each passed the

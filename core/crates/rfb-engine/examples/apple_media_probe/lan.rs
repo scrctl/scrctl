@@ -42,9 +42,25 @@ if reliable: sys.stdout.buffer.write(b"HPv1")
 else: sys.stdout.buffer.write(struct.pack("!HH",*(s.getsockname()[1] for s in routes.values())))
 sys.stdout.flush()
 end=time.monotonic()+3600
+# The connected receive socket would reflect feedback to itself.
+# A separate ephemeral loopback source reaches the unconnected AVConference socket.
+if reliable:
+    feedback=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    feedback.bind(("127.0.0.1",0))
+    feedback.connect(("127.0.0.1",int(sys.argv[2])))
+    pending=b""
 while time.monotonic()<end:
     ready=select.select([0,*routes],[],[],2)[0]
-    if 0 in ready: break
+    if 0 in ready:
+        if not reliable: break
+        chunk=os.read(0,26-len(pending))
+        if not chunk: break
+        pending+=chunk
+        if len(pending)==26:
+            if pending[:4]!=bytes([129,206,0,2]): sys.exit(4)
+            feedback.send(pending)
+            pending=b""
+        ready.remove(0)
     for rx in ready:
         try:
             data=rx.recv(65535)

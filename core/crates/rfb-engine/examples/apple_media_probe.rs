@@ -125,12 +125,10 @@ async fn exchange(
     write_blob(&mut sink, &conn.answer.video)?;
     drop(sink);
     let mut meta = [0; 5];
-    helper
-        .0
-        .stdout
-        .take()
-        .ok_or("negotiator output")?
-        .read_exact(&mut meta)?;
+    let mut sender = [0; 4];
+    let mut reply = helper.0.stdout.take().ok_or("negotiator output")?;
+    reply.read_exact(&mut meta)?;
+    reply.read_exact(&mut sender)?;
     if !helper.0.wait()?.success() {
         return Err("negotiator failed".into());
     }
@@ -153,14 +151,30 @@ async fn exchange(
     let receiver =
         AppleVideoReceiver::new(ssrc, pt, record[..32].try_into()?, record[32..].try_into()?)
             .ok_or("unsupported RTP configuration")?;
+    // First video record is the viewer-to-server direction.
+    let outbound = &keys[1][0];
+    let mut feedback = rfb_engine::apple_media::VideoFeedback::new(
+        u32::from_be_bytes(sender),
+        ssrc,
+        outbound[..32].try_into()?,
+        outbound[32..].try_into()?,
+    )
+    .ok_or("invalid feedback SSRC")?;
     drop(keys);
     let wait = Duration::from_millis(12);
+    let mut feedback_pipe: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = None;
     let mut stream = match conn.sockets {
         PathMedia::Datagram(sockets) => AppleVideoStream::new(sockets.video, receiver, wait),
         #[cfg(unix)]
-        PathMedia::Reliable(pipe) if tiled => AppleVideoStream::framed_tiles(pipe, receiver, 4)?,
-        #[cfg(unix)]
-        PathMedia::Reliable(pipe) => AppleVideoStream::framed(pipe, receiver, wait),
+        PathMedia::Reliable(pipe) => {
+            let (read, write) = pipe.into_split();
+            feedback_pipe = Some(Box::new(write));
+            if tiled {
+                AppleVideoStream::framed_tiles(read, receiver, 4)?
+            } else {
+                AppleVideoStream::framed(read, receiver, wait)
+            }
+        }
     };
     let deadline = start
         + Duration::from_secs(if canvas {
@@ -175,7 +189,17 @@ async fn exchange(
     let mut control = conn.control;
     let mut control_open = true;
     let mut held = input::Held::default();
-    let mut commands = interactive.map(|(width, height)| input::listen(width, height));
+    let mut next_feedback = Instant::now();
+    let mut commands = if canvas {
+        Some(input::listen(std::io::stdin(), interactive))
+    } else if playback && feedback_pipe.is_some() {
+        decoder
+            .as_mut()
+            .and_then(|d| d.0.stdout.take())
+            .map(|source| input::listen(source, None))
+    } else {
+        None
+    };
     loop {
         if Instant::now() >= deadline
             || decoder
@@ -203,8 +227,23 @@ async fn exchange(
                     None => std::future::pending().await,
                 }
             } => {
-                let Some(command) = command else { break };
-                if held.send(&conn.session, command).await.is_err() { break; }
+                let Some(command) = command else {
+                    // Older view-only consumers close stdin after setup.
+                    if interactive.is_some() { break; }
+                    commands = None;
+                    continue;
+                };
+                if command == input::Input::PictureLoss {
+                    use tokio::io::AsyncWriteExt;
+                    let Some(pipe) = feedback_pipe.as_mut() else { continue };
+                    if Instant::now() < next_feedback { continue; }
+                    next_feedback = Instant::now() + Duration::from_millis(250);
+                    let packet = feedback.picture_loss().ok_or("exhausted feedback index")?;
+                    if !matches!(timeout(Duration::from_millis(250), pipe.write_all(&packet)).await, Ok(Ok(()))) {
+                        break;
+                    }
+                    if playback && !canvas { eprintln!("playback sent PLI"); }
+                } else if held.send(&conn.session, command).await.is_err() { break; }
             },
             message = control.recv(), if control_open => {
                 match message {
