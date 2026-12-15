@@ -205,6 +205,11 @@ pub enum SessionEvent {
         height: u16,
         pixels: Vec<u8>,
     },
+    SpiceMouseMode {
+        absolute: bool,
+        can_absolute: bool,
+        can_relative: bool,
+    },
     PointerPosition {
         x: u16,
         y: u16,
@@ -797,6 +802,26 @@ impl RemoteSession {
         }
     }
 
+    pub async fn request_spice_mouse_mode(&self, absolute: bool) -> Result<(), SessionFailure> {
+        let Backend::Spice(s) = &self.session else {
+            return Err(spice::failure(spice_engine::Error::Input));
+        };
+        s.request_mouse_mode(absolute).await.map_err(spice::failure)
+    }
+    pub async fn send_spice_relative(
+        &self,
+        mask: u8,
+        dx: i32,
+        dy: i32,
+        wheel: i32,
+    ) -> Result<(), SessionFailure> {
+        let Backend::Spice(s) = &self.session else {
+            return Err(spice::failure(spice_engine::Error::Input));
+        };
+        s.send_relative(mask, dx, dy, wheel)
+            .await
+            .map_err(spice::failure)
+    }
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionFailure> {
         match &self.session {
             Backend::Rfb(s) => s.send_pointer(mask, x, y).await.map_err(to_failure),

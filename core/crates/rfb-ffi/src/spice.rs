@@ -47,6 +47,15 @@ impl From<Event> for SessionEvent {
                     })
                     .collect(),
             },
+            Event::MouseMode {
+                absolute,
+                can_absolute,
+                can_relative,
+            } => Self::SpiceMouseMode {
+                absolute,
+                can_absolute,
+                can_relative,
+            },
             Event::Position(x, y) => Self::PointerPosition { x, y },
             Event::Cursor(c) => Self::Cursor {
                 hotspot_x: c.hotspot_x,

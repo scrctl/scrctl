@@ -71,6 +71,7 @@ pub(crate) fn needs_shift(sym: u32) -> bool {
 pub(crate) enum Input {
     Key(bool, u32, bool),
     Pointer(u8, u16, u16),
+    Relative(u8, i32, i32, i32),
     Wheel(i32, u16, u16),
 }
 // SPICE server mode expects deltas. Seed the first movement from the
@@ -131,6 +132,9 @@ impl Pointer {
         let Some((absolute, x, y)) = movement else {
             return Ok(());
         };
+        self.movement(io, absolute, x, y).await
+    }
+    async fn movement(&self, io: &Writer, absolute: bool, x: i32, y: i32) -> Result<()> {
         let mut packet = [0u8; 11];
         packet[8] = self.buttons;
         packet[..4].copy_from_slice(&x.to_le_bytes());
@@ -140,6 +144,23 @@ impl Pointer {
         } else {
             io.send(111, &packet[..10]).await
         }
+    }
+    async fn buttons(&mut self, io: &Writer, mask: u8) -> Result<()> {
+        for i in 0..5 {
+            let bit = 1 << i;
+            if (self.buttons ^ mask) & bit != 0 {
+                self.button(io, i + 1, mask & bit != 0).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn wheel(&mut self, io: &Writer, steps: i32) -> Result<()> {
+        let index = if steps > 0 { 5 } else { 4 };
+        for _ in 0..steps.unsigned_abs() {
+            self.button(io, index, true).await?;
+            self.button(io, index, false).await?;
+        }
+        Ok(())
     }
 }
 pub(crate) async fn run(
@@ -189,20 +210,24 @@ pub(crate) async fn run(
                 }
                 Input::Pointer(mask, x, y) => {
                     ptr.position(&io, x, y).await?;
-                    for i in 0..5 {
-                        let bit = 1 << i;
-                        if (ptr.buttons ^ mask) & bit != 0 {
-                            ptr.button(&io, i + 1, mask & bit != 0).await?;
-                        }
+                    ptr.buttons(&io, mask).await?;
+                }
+                Input::Relative(mask, dx, dy, wheel) => {
+                    let absolute = ptr.motion.lock().map_err(|_| Error::Closed)?.absolute;
+                    if absolute {
+                        // Late events after renegotiation may only release buttons.
+                        ptr.buttons(&io, mask & ptr.buttons).await?;
+                        continue;
                     }
+                    if dx != 0 || dy != 0 {
+                        ptr.movement(&io, false, dx, dy).await?;
+                    }
+                    ptr.buttons(&io, mask).await?;
+                    ptr.wheel(&io, wheel).await?;
                 }
                 Input::Wheel(steps, x, y) => {
                     ptr.position(&io, x, y).await?;
-                    let index = if steps > 0 { 5 } else { 4 };
-                    for _ in 0..steps.unsigned_abs() {
-                        ptr.button(&io, index, true).await?;
-                        ptr.button(&io, index, false).await?;
-                    }
+                    ptr.wheel(&io, steps).await?;
                 }
             }
         }

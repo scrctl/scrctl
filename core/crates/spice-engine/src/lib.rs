@@ -105,12 +105,18 @@ pub enum Event {
     Layout(u16, u16, Vec<Screen>),
     Cursor(CursorShape),
     Position(u16, u16),
+    MouseMode {
+        absolute: bool,
+        can_absolute: bool,
+        can_relative: bool,
+    },
     Disconnected(Error),
 }
 pub struct Session {
     display: Arc<Mutex<display::Display>>,
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
     input: Option<mpsc::Sender<Input>>,
+    mode_requests: mpsc::Sender<bool>,
     worker: tokio::task::JoinHandle<()>,
 }
 impl Drop for Session {
@@ -171,10 +177,35 @@ impl Session {
                 mouse.motion.clone(),
             ));
         }
+        let (mode_requests, mut changes) = mpsc::channel(4);
+        let notify = tx.clone();
+        let interactive = input.is_some();
+        if interactive {
+            emit(&tx, mouse.event()).await?;
+        }
         tasks.spawn(async move {
+            let writer = main.writer.clone();
             loop {
-                let (kind, b) = main.next().await?;
+                // Do not cancel a partially read TLS message on a user request.
+                let (kind, b) = {
+                    let packet = main.next();
+                    tokio::pin!(packet);
+                    loop {
+                        tokio::select! {
+                            result = &mut packet => break result?,
+                            request = changes.recv() => {
+                                let absolute = request.ok_or(Error::Closed)?;
+                                if let Some(mode) = mouse.select(absolute) {
+                                    writer.send(105, &mode.to_le_bytes()).await?;
+                                }
+                            }
+                        }
+                    }
+                };
                 mouse.handle(&main, kind, &b).await?;
+                if interactive && kind == 105 {
+                    emit(&notify, mouse.event()).await?;
+                }
             }
         });
         let outgoing = tx.clone();
@@ -203,6 +234,7 @@ impl Session {
             display,
             events: tokio::sync::Mutex::new(rx),
             input,
+            mode_requests,
             worker,
         })
     }
@@ -235,6 +267,19 @@ impl Session {
             input::needs_shift(sym),
         ))
         .await
+    }
+    pub async fn request_mouse_mode(&self, absolute: bool) -> Result<()> {
+        self.input.as_ref().ok_or(Error::Input)?;
+        self.mode_requests
+            .send(absolute)
+            .await
+            .map_err(|_| Error::Closed)
+    }
+    pub async fn send_relative(&self, mask: u8, dx: i32, dy: i32, wheel: i32) -> Result<()> {
+        if mask & !7 != 0 || wheel.unsigned_abs() > 128 {
+            return Err(Error::Input);
+        }
+        self.send(Input::Relative(mask, dx, dy, wheel)).await
     }
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<()> {
         self.send(Input::Pointer(mask, x, y)).await

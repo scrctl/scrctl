@@ -66,6 +66,8 @@ pub(super) struct MouseNegotiation {
     pub motion: Arc<Mutex<Motion>>,
     requested: bool,
     preferred: u32,
+    supported: u32,
+    current: u32,
     agent: Agent,
     view_only: bool,
 }
@@ -75,6 +77,8 @@ impl MouseNegotiation {
         Self {
             motion: Default::default(),
             requested: false,
+            supported: 0,
+            current: 0,
             preferred: if std::env::var_os("SCRCTL_SPICE_RELATIVE_MOUSE").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
             {
@@ -92,6 +96,8 @@ impl MouseNegotiation {
         if !matches!(current, SERVER | CLIENT) {
             return Err(Error::Protocol);
         }
+        self.current = current;
+        self.supported = supported;
         self.motion
             .lock()
             .map_err(|_| Error::Closed)?
@@ -106,6 +112,24 @@ impl MouseNegotiation {
             );
         }
         Ok(request)
+    }
+
+    pub fn event(&self) -> super::Event {
+        super::Event::MouseMode {
+            absolute: self.current == CLIENT,
+            can_absolute: self.supported & CLIENT != 0,
+            can_relative: self.supported & SERVER != 0,
+        }
+    }
+
+    pub fn select(&mut self, absolute: bool) -> Option<u16> {
+        let mode = if absolute { CLIENT } else { SERVER };
+        if self.view_only || self.supported & mode == 0 {
+            return None;
+        }
+        self.preferred = mode;
+        self.requested = self.current != mode;
+        self.requested.then_some(mode as u16)
     }
 
     pub async fn handle(&mut self, main: &Channel, kind: u16, b: &[u8]) -> Result<()> {
@@ -195,5 +219,21 @@ mod tests {
         assert!(mouse.motion.lock().unwrap().absolute);
         assert!(!mouse.update(SERVER | CLIENT, SERVER).unwrap());
         assert!(!mouse.motion.lock().unwrap().absolute);
+    }
+
+    #[test]
+    fn manual_switch_preserves_actual_mode_until_ack() {
+        let mut m = MouseNegotiation::new(false);
+        m.preferred = CLIENT;
+        m.update(3, CLIENT).unwrap();
+        assert_eq!(m.select(false), Some(1));
+        assert!(m.motion.lock().unwrap().absolute);
+        assert!(!m.update(3, SERVER).unwrap());
+        assert!(!m.motion.lock().unwrap().absolute);
+        assert_eq!(m.select(true), Some(2));
+        assert!(!m.update(3, CLIENT).unwrap());
+        assert!(m.update(SERVER, SERVER).is_ok());
+        assert_eq!(m.select(true), None);
+        assert!(!m.motion.lock().unwrap().absolute);
     }
 }
