@@ -576,6 +576,7 @@ pub struct Session {
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
     apple_media_control: broadcast::WeakSender<Vec<u8>>,
+    virtual_display_media: bool,
     direct_endpoints: Option<DirectEndpoints>,
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
@@ -600,6 +601,30 @@ pub struct Session {
     name: String,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
+}
+
+impl crate::apple_media::AppleMediaStartup {
+    /// Both commands must be advertised for this experimental single-display path.
+    pub fn supports_virtual_display_media(&self) -> bool {
+        self.session.virtual_display_media
+    }
+
+    /// Send only after the caller has selected High Performance.
+    /// A successful enqueue is not an acceptance.
+    pub async fn request_virtual_display(
+        &self,
+        display: &rfb_proto::apple_display::SingleSdrDisplay<'_>,
+    ) -> Result<(), SessionError> {
+        if !self.supports_virtual_display_media() {
+            return Err(SessionError::InvalidInput(
+                "server did not advertise both Apple display and media configuration",
+            ));
+        }
+        let packet = display.encode().ok_or(SessionError::InvalidInput(
+            "invalid Apple virtual display modes",
+        ))?;
+        self.session.send(packet).await
+    }
 }
 
 impl Session {
@@ -830,6 +855,11 @@ impl Session {
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
             apple_media_control: apple_media_control.downgrade(),
+            virtual_display_media: apple_session
+                && handshake
+                    .server_init
+                    .apple_features
+                    .is_some_and(|features| features.supports_virtual_display_media()),
             direct_endpoints,
             diagnostics,
             framebuffer,

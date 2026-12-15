@@ -26,6 +26,14 @@ impl AppleServerFeatures {
         self.feature_bits & Self::SERVER_CAN_RECEIVE_PASTEBOARD != 0
     }
 
+    /// The command bitmap is MSB-first. Commands 0x1c and 0x1d occupy
+    /// bits 35 and 34 of the first big-endian word. These bits only
+    /// advertise the commands, not admission to High Performance.
+    pub fn supports_virtual_display_media(&self) -> bool {
+        const REQUIRED: u64 = (1 << (63 - 0x1c)) | (1 << (63 - 0x1d));
+        self.feature_bits & REQUIRED == REQUIRED
+    }
+
     /// Bit 41: the clipboard integration ("automatic pasteboard") feature.
     pub fn has_clipboard_integration(&self) -> bool {
         self.feature_bits & (1 << 41) != 0

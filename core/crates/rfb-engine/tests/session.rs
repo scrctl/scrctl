@@ -2079,7 +2079,9 @@ async fn standard_continuous_updates_negotiates_fence_and_waits_for_stop() {
     .unwrap();
 }
 
-async fn media_fixture() -> (rfb_engine::apple_media::AppleMediaStartup, DuplexStream) {
+async fn media_fixture_with_bits(
+    bits: u64,
+) -> (rfb_engine::apple_media::AppleMediaStartup, DuplexStream) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = SessionConfig::new("127.0.0.1", listener.local_addr().unwrap().port());
     config.apple_session = true;
@@ -2091,11 +2093,38 @@ async fn media_fixture() -> (rfb_engine::apple_media::AppleMediaStartup, DuplexS
     let (startup, ()) = tokio::join!(
         rfb_engine::apple_media::AppleMediaStartup::connect(config),
         async {
-            perform_apple_handshake(&mut server).await;
+            apple_handshake_with_init(&mut server, apple_server_init(bits)).await;
             read_setup(&mut server).await;
         }
     );
     (startup.unwrap(), server)
+}
+
+async fn media_fixture() -> (rfb_engine::apple_media::AppleMediaStartup, DuplexStream) {
+    media_fixture_with_bits(0x0c << 32).await
+}
+
+#[tokio::test]
+async fn virtual_display_needs_both_advertised_commands() {
+    use rfb_proto::apple_display::{DisplayMode, SingleSdrDisplay};
+    let display = SingleSdrDisplay {
+        modes: &[DisplayMode {
+            width: 1920,
+            height: 1080,
+            hidpi: false,
+        }],
+        dynamic_resolution: false,
+    };
+    for flag in [0_u64, 4, 8] {
+        let (startup, mut server) = media_fixture_with_bits(flag << 32).await;
+        assert!(!startup.supports_virtual_display_media());
+        assert!(startup.request_virtual_display(&display).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(20), server.read_u8())
+                .await
+                .is_err()
+        );
+    }
 }
 
 fn video_fixture_offer() -> SingleVideoConfiguration<'static> {
@@ -2115,6 +2144,20 @@ fn video_fixture_offer() -> SingleVideoConfiguration<'static> {
 async fn apple_startup_keeps_early_notice_and_binds_ports_before_offer() {
     timeout(Duration::from_secs(4), async {
         let (startup, mut server) = media_fixture().await;
+        use rfb_proto::apple_display::{DisplayMode, SingleSdrDisplay};
+        let display = SingleSdrDisplay {
+            modes: &[DisplayMode {
+                width: 1920,
+                height: 1080,
+                hidpi: false,
+            }],
+            dynamic_resolution: false,
+        };
+        startup.request_virtual_display(&display).await.unwrap();
+        let mut configuration = [0; 196];
+        server.read_exact(&mut configuration).await.unwrap();
+        assert_eq!(&configuration[..8], &[29, 0, 0, 192, 0, 1, 0, 1]);
+        assert_eq!(&configuration[168..176], &[0, 0, 7, 128, 0, 0, 4, 56]);
         let ports = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
         let [audio, video] = ports.each_ref().map(|socket| socket.local_addr().unwrap());
         let mut notice = [0; 36];

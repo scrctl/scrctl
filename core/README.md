@@ -389,10 +389,35 @@ matrix, primaries and transfer tagged, the corners and center read
 any fallback. These tests establish neither sustained frame rate nor
 compatibility with Apple's negotiated video stream.
 
-Still pending are virtual-display setup, creating and validating the
-AVConference binary-plist parameters, and feeding the negotiated stream
-through the GUI session bridge. Standard remains the default. No new
-capability is advertised by the ordinary RFB client.
+#### Experimental virtual display request
+
+On the same 27.2.1 viewer image, `RFBSetDisplayConfiguration` at
+`0x22EA4D02C` builds a separate viewer command. The stores starting at
+`0x22EA4D38C` identify type `0x1d`, length excluding four bytes, version 1,
+display count and a zero word. The size calculation at `0x22EA4D21C`
+and `0x22EA4D2CC` gives a 12-byte header and 156 bytes per display plus
+28 per mode. The mode writes at `0x22EA4D548` and the format string at
+`0x22EAB2E6F` identify pixel width/height, point width/height, a double
+refresh rate and flags. The viewer stores 7 at display offset 150
+(`0x22E9DD400`, `0x22E9DD4D0`), with semantics still unknown. The default
+refresh is 60 Hz. The diagnostic strings for setting or clearing dynamic
+resolution correspond to flag bit 0. The caller supplies the display name
+and mode list. Scrctl currently sends one SDR display on explicit request.
+
+The two branches of `doesServerSupportProMode` query different features.
+The switch at `0x22E961688` maps feature 26 to command 29 and feature
+32 to command 28. `RFBServerCommandSupported` at `0x22E964AA8` indexes the
+command bitmap most-significant bit first. Scrctl conservatively requires
+both commands before requesting a virtual display (mask 0x0c in byte 3).
+That check alone cannot establish server admission or SafeView support.
+The TCP fixture exercises a 196-byte 1080p request, then a simulated
+notification and media exchange. This order is a test hypothesis.
+
+Still pending are live confirmation of virtual-display creation and
+message ordering, creating and validating the AVConference binary-plist
+parameters, and feeding the negotiated stream through the GUI session
+bridge. Standard remains the default. No new capability is advertised
+by the ordinary RFB client.
 
 For acceptance, run native High Performance, Scrctl High Performance and
 Scrctl Standard sequentially with the same target, resolution, source
