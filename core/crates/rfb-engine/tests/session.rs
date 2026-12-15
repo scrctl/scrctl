@@ -2264,6 +2264,78 @@ async fn apple_startup_drains_busy_rfb_queue_during_both_waits() {
 }
 
 #[tokio::test]
+async fn apple_media_reinitialization_during_negotiation() {
+    use rfb_engine::apple_media::StartupError;
+    let offer = video_fixture_offer();
+    let mut answer = [0; 19];
+    answer[..4].copy_from_slice(&[0, 2, 0, 2]);
+    answer[11] = 1;
+    answer[18] = 99;
+    let mut rejection = [0; 16];
+    rejection[..4].copy_from_slice(&[0, 3, 0, 1]);
+    rejection[11] = 7;
+
+    for (repeat, reply) in [
+        (true, &answer[..]),
+        (false, &answer[..]),
+        (true, &rejection[..]),
+        (true, &[][..]),
+    ] {
+        let (startup, mut server) = media_fixture().await;
+        let ports = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [audio, video] = ports.each_ref().map(|s| s.local_addr().unwrap().port());
+        let mut notice = [0; 36];
+        notice[..4].copy_from_slice(&[0, 1, 0, 1]);
+        notice[8..10].copy_from_slice(&audio.to_be_bytes());
+        notice[14..16].copy_from_slice(&video.to_be_bytes());
+        drop(ports);
+
+        // A second notice can queue while AVConference is creating offers.
+        server
+            .write_all(&apple_media_update(&notice))
+            .await
+            .unwrap();
+        if !repeat {
+            notice[15] ^= 1;
+        }
+        server
+            .write_all(&apple_media_update(&notice))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(2), startup.prepare())
+            .await
+            .unwrap()
+            .unwrap();
+        if !reply.is_empty() {
+            server.write_all(&apple_media_update(reply)).await.unwrap();
+        }
+        let budget = Duration::from_millis(if reply.is_empty() { 100 } else { 2000 });
+        let result = timeout(budget, ready.configure(&offer)).await;
+        if !repeat {
+            assert!(matches!(result, Ok(Err(StartupError::InvalidControl))));
+        } else if reply.is_empty() {
+            assert!(result.is_err());
+        } else if reply == rejection {
+            assert!(matches!(
+                result,
+                Ok(Err(StartupError::Rejected { error_type: 7, .. }))
+            ));
+        } else {
+            let conn = result.unwrap().unwrap();
+            assert_eq!(conn.answer.video, [99]);
+            assert_eq!(conn.sockets.video.local_addr().unwrap().port(), video);
+            conn.session.disconnect().await;
+            let mut requests = Vec::new();
+            timeout(Duration::from_secs(2), server.read_to_end(&mut requests))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(requests, offer.encode().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
 async fn apple_startup_reports_timeout_rejection_bad_order_and_eof() {
     use rfb_engine::apple_media::StartupError;
     use rfb_engine::session::SessionError;

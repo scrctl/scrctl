@@ -446,6 +446,36 @@ protection. Neither media key records nor captured frames are fixtures.
   accepted 1,982 RTP and one RTCP datagram. The tiled payload parser
   did not produce a picture. The advertised rate is not measured fps.
 
+#### First full 720p frame, December 16, 2026
+
+The M2 loopback probe then used the signed-in tester's opt-in local
+account with mode 8 audio and mode 5 video. The native Standard connection
+remained open. In the first four trials, two completed and two failed with
+`InvalidControl`. In both failures, screensharingd logged a second
+`RFBMediaStreamMessage1Encoding` after media reinitialization, before the
+configuration answer. The client had treated that notice as the answer.
+The client now skips byte-identical repeats while waiting under the same
+deadline. It keeps both sockets and sends the offer once. Changed notices,
+rejections and timeouts are covered by the session regression test.
+
+All four subsequent starts completed, including three with a second
+notice in the server log. Each produced a hardware-decoded 1280×720
+HEVC pixel buffer via RFC 7798 after 29 authenticated video packets and
+a matching Metal texture readback. The built-in 2560×1600 display
+returned and the loopback control connection closed after every run.
+
+| Trial | Repeated notice | Launch to first buffer (ms) | Answer to buffer (ms) | Answer to Metal readback (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | yes | 1257 | 114 | 218 |
+| 2 | yes | 1294 | 122 | 129 |
+| 3 | yes | 1251 | 120 | 128 |
+| 4 | no | 1278 | 117 | 125 |
+
+Times are approximate observations of process output polled every 3 ms
+from desktop launch via `open`. The check stops after one frame and
+validates dimensions only. It does not measure on-screen presentation,
+image fidelity, sustained frame rate or network latency between Macs.
+
 The Core example uses the development-only helpers from the Apple
 repository under `scripts/mac-media`. The remaining work includes
 protected cross-host control transport, full GUI integration and

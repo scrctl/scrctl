@@ -71,6 +71,7 @@ pub struct AppleMediaStartup {
 /// Media was requested by the server. Both UDP ports are reserved.
 pub struct AppleMediaReady {
     startup: AppleMediaStartup,
+    notification: Vec<u8>,
     sockets: AppleMediaSockets,
 }
 
@@ -159,6 +160,7 @@ impl AppleMediaStartup {
         let sockets = self.session.bind_apple_media_sockets(notification).await?;
         Ok(AppleMediaReady {
             startup: self,
+            notification: body,
             sockets,
         })
     }
@@ -192,10 +194,19 @@ impl AppleMediaReady {
     ) -> Result<AppleMediaConnection, StartupError> {
         let Self {
             mut startup,
+            notification,
             sockets,
         } = self;
         startup.session.configure_apple_media(offer).await?;
-        let body = startup.receive().await?;
+        // During a virtual display transition macOS can reinitialize media
+        // before the answer. Ignore only the identical, already validated
+        // notice. Keep the bound sockets, original offer and caller deadline.
+        let body = loop {
+            let body = startup.receive().await?;
+            if body != notification {
+                break body;
+            }
+        };
         let MediaControl::Answer {
             flags,
             audio,
