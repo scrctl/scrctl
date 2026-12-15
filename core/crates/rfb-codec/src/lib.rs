@@ -31,6 +31,62 @@ pub struct Framebuffer {
     pixels: Vec<u8>,
 }
 
+pub fn copy_region_from(framebuffer: &Framebuffer, rect: Rect) -> Option<Vec<u8>> {
+    let width = usize::from(framebuffer.width());
+    let height = usize::from(framebuffer.height());
+    let x = usize::from(rect.x);
+    let y = usize::from(rect.y);
+    let rect_width = usize::from(rect.width);
+    let rect_height = usize::from(rect.height);
+    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
+        return None;
+    }
+
+    let stride = width * 4;
+    let row_bytes = rect_width * 4;
+    let mut out = Vec::with_capacity(row_bytes * rect_height);
+    for row in 0..rect_height {
+        let start = (y + row) * stride + x * 4;
+        out.extend_from_slice(&framebuffer.pixels()[start..start + row_bytes]);
+    }
+    Some(out)
+}
+
+pub fn copy_region_scaled_from(framebuffer: &Framebuffer, rect: Rect, scale: u16) -> Option<Vec<u8>> {
+    if scale <= 1 {
+        return copy_region_from(framebuffer, rect);
+    }
+
+    let width = usize::from(framebuffer.width());
+    let height = usize::from(framebuffer.height());
+    let x = usize::from(rect.x);
+    let y = usize::from(rect.y);
+    let rect_width = usize::from(rect.width);
+    let rect_height = usize::from(rect.height);
+    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
+        return None;
+    }
+
+    let scale = usize::from(scale);
+    let start_x = x / scale;
+    let start_y = y / scale;
+    let end_x = (x + rect_width - 1) / scale;
+    let end_y = (y + rect_height - 1) / scale;
+    let out_width = end_x - start_x + 1;
+    let out_height = end_y - start_y + 1;
+
+    let stride = width * 4;
+    let mut out = Vec::with_capacity(out_width * out_height * 4);
+    for row in start_y..=end_y {
+        let source_row = row * scale * stride;
+        for column in start_x..=end_x {
+            let start = source_row + column * scale * 4;
+            out.extend_from_slice(&framebuffer.pixels()[start..start + 4]);
+        }
+    }
+    Some(out)
+}
+
 impl Framebuffer {
     pub fn new(width: u16, height: u16) -> Self {
         Self {
