@@ -299,17 +299,19 @@ impl Session {
                 loop {
                     let (kind, b) = video.next().await?;
                     let _order = paint.lock().await;
-                    let events = surface
-                        .lock()
-                        .map_err(|_| Error::Closed)?
-                        .message(n, kind, &b)?;
+                    let events = {
+                        // Publish geometry and its resize eligibility as one snapshot.
+                        let mut desktop = surface.lock().map_err(|_| Error::Closed)?;
+                        let events = desktop.message(n, kind, &b)?;
+                        changes.display(&events)?;
+                        events
+                    };
                     for event in events {
                         // Surface destruction precedes recreation. Zero is not
                         // a valid desktop geometry for the native renderers.
                         if matches!(event, Event::Resized(0, _) | Event::Layout(0, _, _)) {
                             continue;
                         }
-                        changes.display(&event)?;
                         emit(&outgoing, event).await?;
                     }
                 }

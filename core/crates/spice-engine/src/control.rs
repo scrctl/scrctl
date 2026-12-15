@@ -56,19 +56,17 @@ impl Control {
         }
         Ok(())
     }
-    pub(super) fn display(&self, event: &Event) -> Result<()> {
-        if !matches!(event, Event::Resized(..) | Event::Layout(..)) {
+    pub(super) fn display(&self, events: &[Event]) -> Result<()> {
+        // Desktop publishes Resized followed by Layout for each geometry change.
+        // The combined width of two heads may happen to match a pending request.
+        let Some((size, heads)) = events.iter().find_map(|event| match event {
+            Event::Layout(w, h, heads) if *w != 0 && *h != 0 => Some(((*w, *h), heads)),
+            _ => None,
+        }) else {
             return Ok(());
-        }
-        let mut state = self.0.lock().map_err(|_| Error::Closed)?;
-        let size = match event {
-            Event::Layout(w, h, heads) => {
-                state.multiple = heads.len() != 1 || heads[0].id != 0;
-                (*w, *h)
-            }
-            Event::Resized(w, h) => (*w, *h),
-            _ => unreachable!(),
         };
+        let mut state = self.0.lock().map_err(|_| Error::Closed)?;
+        state.multiple = heads.len() != 1 || heads[0].id != 0;
         if !state.can_resize() {
             state.finish(false);
         } else if state
@@ -165,15 +163,90 @@ impl Session {
     }
 
     pub async fn set_desktop_size(&self, width: u16, height: u16) -> Result<bool> {
-        if !self.supports_desktop_resize() {
-            return Ok(false);
-        }
-        if self.size() == Some((width, height)) {
-            return Ok(true);
+        {
+            let desktop = self.display.lock().map_err(|_| Error::Closed)?;
+            if !self.supports_desktop_resize() {
+                return Ok(false);
+            }
+            if desktop.size() == Some((width, height)) {
+                return Ok(true);
+            }
         }
         match self.agent_request(Command::Resize(width, height)).await {
             Err(Error::Timeout) => Ok(false),
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Rect, Screen};
+
+    fn head(id: u32, x: u16, width: u16) -> Screen {
+        Screen {
+            id,
+            rect: Rect {
+                x,
+                y: 0,
+                width,
+                height: 720,
+            },
+            flags: 0,
+        }
+    }
+
+    fn request(control: &Control) -> oneshot::Receiver<Result<bool>> {
+        let (tx, rx) = oneshot::channel();
+        let mut state = control.0.lock().unwrap();
+        state.enabled = true;
+        state.pending = Some(((1280, 720), tx));
+        rx
+    }
+
+    #[test]
+    fn aggregate_size_cannot_acknowledge_a_single_monitor_resize() {
+        let control = Control::default();
+        for screens in [
+            vec![head(0, 0, 640), head(1, 640, 640)],
+            vec![head(1, 0, 1280)],
+            vec![],
+        ] {
+            let mut rx = request(&control);
+            control
+                .display(&[Event::Resized(1280, 720), Event::Layout(1280, 720, screens)])
+                .unwrap();
+            assert!(!rx.try_recv().unwrap().unwrap());
+            assert!(!control.0.lock().unwrap().can_resize());
+        }
+        control
+            .display(&[Event::Layout(1280, 720, vec![head(0, 0, 1280)])])
+            .unwrap();
+        assert!(control.0.lock().unwrap().can_resize());
+    }
+
+    #[test]
+    fn temporary_surface_loss_waits_for_the_replacement_layout() {
+        let control = Control::default();
+        let mut rx = request(&control);
+        control
+            .display(&[Event::Resized(0, 0), Event::Layout(0, 0, vec![])])
+            .unwrap();
+        control.display(&[Event::Resized(1280, 720)]).unwrap();
+        control
+            .display(&[Event::Layout(1024, 720, vec![head(0, 0, 1024)])])
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        control
+            .display(&[
+                Event::Resized(1280, 720),
+                Event::Layout(1280, 720, vec![head(0, 0, 1280)]),
+            ])
+            .unwrap();
+        assert!(rx.try_recv().unwrap().unwrap());
     }
 }
