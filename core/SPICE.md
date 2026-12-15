@@ -49,8 +49,13 @@ images, video streams, additional display channels and unsupported drawing
 operations can end the session. This path can consume substantial bandwidth.
 
 Input covers US set-1 keyboard transitions, pointer motion, buttons and
-vertical wheel. Server mode uses the visible guest cursor as the first
-relative origin if available. Without it the first sample sets the origin.
+vertical wheel. On macOS the SPICE display menu requests a new mouse
+mode without reconnecting. The server's confirmation determines the
+active mode. In server mode click the image to capture the mouse. AppKit
+device deltas bypass framebuffer normalization. Tap the configured release
+key (right Option by default) or switch windows to release. For callers
+sending positions in server mode, the first relative origin is the guest
+cursor if available, otherwise the first sample.
 Absolute input starts only after the server confirms client mode, including
 when a tablet or agent becomes available after the initial handshake.
 Set SCRCTL_SPICE_MOUSE_TRACE=1 to log supported and active mouse modes
@@ -75,6 +80,45 @@ launch to request server mode. Pointer acceleration in the guest can
 still affect the resulting position. The portable backend does not yet
 implement audio, clipboard, file transfer or guest resizing. The optional Linux viewer
 retains its independent spice-gtk implementation for those features.
+
+### Isolating absolute pointer failures on QXL (2026-12-15)
+
+Use the QEMU monitor's read-only `info mice`, `info usb` and `info chardev`
+to identify the route. SPICE client mode (2) confirms that the server
+accepted absolute packets. It does not identify the final input device
+or confirm that the desktop acted on a click.
+
+Repeating the six mouse states above on isolated QEMU 10.0.13 with Core
+`475c80d` produced the following results.
+
+| Route | Guest observation |
+| --- | --- |
+| USB tablet, no connected agent, 720×400 | evdev ABS X 13652 → 18203, Y 16383. BTN_LEFT and BTN_RIGHT pressed and released. |
+| SPICE with native `spicevmc`, guest port opened before or after connecting | Agent received (300, 200) → (400, 200), display 0, with the expected button masks. |
+| SPICE with built-in `qemu-vdagent`, 2048×768 | Agent received (149, 199) → (199, 199), display 255. |
+| VNC on the same 2048×768 fixture, after negotiating PointerTypeChange (-257) and confirming absolute mode | Agent received (299, 199) → (399, 199), display 0. |
+
+The 2048×768 framebuffer had one active 1024×768 Xorg output. The
+observations are consistent with QEMU passing no source console in
+[SPICE input](https://github.com/qemu/qemu/blob/v10.0.13/ui/spice-input.c),
+then using fallback dimensions and an invalid display index in
+[qemu-vdagent](https://github.com/qemu/qemu/blob/v10.0.13/ui/vdagent.c).
+Do not scale client coordinates to compensate. The ratio depends on the
+framebuffer, and that would leave the display ID unchanged.
+
+On PVE 9.3.1 with QEMU 11.1.3 and Windows QXL, `clipboard=vnc` routed
+the agent through `qemu-vdagent`. The monitor listed a PS/2 mouse and
+a vdagent mouse, no USB tablet. macOS build 436 negotiated client mode
+but absolute drag selection and right click failed. In server mode the
+pointer moved, and right click and drag worked after moving via noVNC.
+This is not a clean test of independent server mode button routing.
+Selecting Default for Clipboard and performing a full guest shutdown and
+start kept QXL, changed the agent backend to `spicevmc`, and produced a
+SPICE agent connection and a confirmed switch to client mode. With no noVNC viewer open, build 436 selected digits 3 through 7 of a
+ten-digit line by absolute drag in Notepad and opened the context menu
+at the target. This trades away the noVNC agent clipboard. No raw
+agent packets were recorded from Windows. The Linux traces above are
+a reproduction on a different QEMU version.
 
 ### TLS and display checks on 2026-12-15
 
