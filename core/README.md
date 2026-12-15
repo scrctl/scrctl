@@ -519,6 +519,22 @@ cover replay isolation, reordered packets, missing fragments, recovery at
 an IDR and rejection of mixed strip timestamps. Active recovery was
 tested separately by omitting authenticated packets before decoding.
 
+The macOS 27.2.1 (26B131) arm64e AVConference image, UUID
+`D57227F5-F343-3547-A231-A822508F77CA`, provides independent evidence
+for the feedback format. In the unslid disassembly:
+
+* `-[VCVideoStreamReceiver scheduleDecodeForTimestamp:]` calls
+  `_RTCPSetSendPLI` at `0x1C0831A18`.
+* `_RTPSendRTCP` calls `_RTCPAddPLI` at `0x1C070AB5C`. At
+  `0x1C070C45C…0x1C070C48C` the latter checks for 12 available bytes,
+  writes `81 CE 00 02` followed by two network-order 32-bit identifiers,
+  and reports a 12-byte block. This matches RFC 4585 section 6.3.1.
+* `-[VCVideoStream vcVideoReceiverRequestKeyFrame:rtcpPSFBType:]`
+  distinguishes types 1 and 4 for event reporting at `0x1C0B9B1E0`.
+  This alone does not establish the feedback policy of Screen Sharing.
+  The live tests below exercise PLI only. Neither the native retry cadence
+  nor standalone versus compound RTCP can be inferred from this block.
+
 The ordered SSH viewer now sends a reduced-size RTCP Picture Loss
 Indication (RFC 4585 section 6.3.1) under the negotiated outbound SRTCP
 context. The relay sends it via a separate ephemeral loopback socket.
