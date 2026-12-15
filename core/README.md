@@ -499,10 +499,58 @@ receiver do not start simultaneously. The source draw count cannot be
 used to infer packet or frame loss. These short loopback runs do not
 exercise packet loss recovery or establish visible presentation cadence.
 
+#### Single-display LAN receive, December 16, 2026
+
+The M2 Max viewer (macOS 27.2.1) and M2 server (27.0) ran separate
+processes. The branch probe used host-verified OpenSSH to protect RFB
+signalling to the server's loopback socket. An independent SSH process
+read the server's loopback media sockets and forwarded the original
+length-framed SRTP. Authentication, ordering, HEVC decode and Metal
+upload ran on the viewer. This requires SSH and Python 3 on the server.
+Native Apple direct LAN control encryption is still unverified.
+
+In direct UDP comparison runs at 720p, the first run completed. A repeat
+had four sequence discontinuities and only 464 uploads spanning 7.96 s
+despite 1,675 video markers. The development viewer now defaults to the
+ordered transport and still checks each datagram. Retransmission can
+delay later packets. It cannot repair losses before the relay. In-band
+recovery requires a complete random-access picture. Synthetic tests
+cover replay isolation, reordered packets, missing fragments, recovery at
+an IDR and rejection of mixed strip timestamps. No forced loss on the
+live network or active keyframe request was tested.
+
+The final per-size checks used 30 s from the media answer, a 60 Hz
+numbered moving pattern and four horizontal fiducials. Each passed the
+first and last Metal texture checks, reported hardware decoding, zero
+sequence gaps at decoder input and zero decode errors. The server's
+built-in display returned to 2560×1600 after each disconnect.
+
+| SDR | Source draws | RTP / RTCP | Uploads | Serial changes | Change interval median / P95 / max (ms) | Intervals ≥100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p | 1798 | 3226 / 5 | 1703 | 1671 | 16.384 / 27.955 / 159.789 | 34 |
+| 1080p | 1796 | 4208 / 5 | 1681 | 1591 | 15.715 / 27.744 / 124.562 | 32 |
+| 2160p | 1797 | 18099 / 27 | 1649 | 1649 | 17.042 / 24.380 / 65.525 | 0 |
+
+These are texture upload intervals, not display presentation times.
+Do not compare absolute times across the two host clocks. Prior to
+the 1080p crop correction one run also showed a 1.458 s change interval
+with zero sequence gaps. The cause is unknown. One run at each size
+cannot establish a ranking.
+
+* Mode 5 delivered 1920×1088 for a 1920×1080 display. The active region
+  starts at row 4. Fiducials landed at rows 96, 366, 636 and 906 after
+  cropping. A 4K request in mode 5 only delivered 3168×1792.
+* Mode 7 at 4K negotiated four consecutive video SSRCs using the same
+  RTP timestamp per desktop image, independent sequence spaces and
+  a shared HEVC prediction chain. One marker ends a strip. The first
+  strip carried an IDR and the others used predicted slices. For the
+  observed 3840×544 buffers, keep 544 + 544 + 544 + 528 rows. Cropping
+  each to 540 put the fiducials at 96, 632, 1168, 1704. Keeping the full
+  first three restored 96, 636, 1176, 1716. Other layouts are unverified.
+
 The Core example uses the development-only helpers from the Apple
-repository under `scripts/mac-media`. The remaining work includes
-protected cross-host control transport, full GUI integration and
-sustained live playback. No mode is enabled in the shipping application.
+repository under `scripts/mac-media`. No mode is enabled in the
+shipping application.
 
 For acceptance, run native High Performance, Scrctl High Performance and
 Scrctl Standard sequentially with the same target, resolution, source
