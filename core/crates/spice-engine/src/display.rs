@@ -369,6 +369,41 @@ mod tests {
         assert_eq!(d.scratch_pixels(), 0);
     }
     #[test]
+    fn lz4_chains_blocks_and_rejects_incomplete_rows_before_display() {
+        let mut d = surface();
+        let row: Vec<u8> = (0..16).collect();
+        let mut data = vec![0, 8];
+        // Repeat 11 bytes at distance 16 (previous row), then five literals.
+        let encoded = vec![7, 16, 0, 0x50, 11, 12, 13, 77, 15];
+        for block in [lz4_flex::block::compress(&row), encoded] {
+            data.extend((block.len() as u32).to_be_bytes());
+            data.extend(block);
+        }
+        let make = |body: &[u8]| {
+            let mut msg = copy(4, 2, 1);
+            msg.extend(descriptor(109, 4, 2));
+            msg.extend((body.len() as u32).to_le_bytes());
+            msg.extend(body);
+            msg
+        };
+        for i in 0..data.len() {
+            assert!(d.message(304, &make(&data[..i])).is_err());
+        }
+        assert_eq!(pixels(&d), &[0; 32]);
+        d.message(304, &make(&data)).unwrap();
+        assert_eq!(&pixels(&d)[..4], &[0, 1, 2, 255]);
+        assert_eq!(pixels(&d)[14], 77);
+        assert_eq!(pixels(&d)[30], 14);
+        data.push(1);
+        assert!(d.message(304, &make(&data)).is_err());
+        let mut data = vec![1, 6];
+        let block = lz4_flex::block::compress(&[0x1f, 0].repeat(8));
+        data.extend((block.len() as u32).to_be_bytes());
+        data.extend(block);
+        d.message(304, &make(&data)).unwrap();
+        assert_eq!(pixels(&d), [255, 0, 0, 255].repeat(8));
+    }
+    #[test]
     fn indexed_rows_use_cached_palette_until_invalidation() {
         let mut d = surface();
         let mut msg = copy(4, 2, 0);
@@ -474,7 +509,9 @@ mod tests {
         d.message(304, &msg).unwrap();
         assert_eq!(pixels(&d), [1, 2, 3, 255].repeat(8));
         msg[65] = 109;
-        assert!(matches!(d.message(304, &msg), Err(Error::Encoding(109))));
+        assert!(matches!(d.message(304, &msg), Err(Error::Protocol)));
+        msg[65] = 255;
+        assert!(matches!(d.message(304, &msg), Err(Error::Encoding(255))));
     }
     #[test]
     fn jpeg_alpha_uses_separate_orientation_and_lengths() {

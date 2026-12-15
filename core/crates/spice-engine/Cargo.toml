@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 flate2 = "1"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "checked-decode", "safe-encode"] }
 zune-jpeg = "0.5"
 rfb-codec = { path = "../rfb-codec" }
 rsa = "0.10.0-rc.18"

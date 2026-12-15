@@ -85,8 +85,8 @@ impl Endpoint {
         // display: monitor configuration and preferred compression.
         let caps = match kind {
             1 => 1 << 2, // SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS
-            // Sized streams, monitors, preferred compression and MJPEG only.
-            2 => 1 | (1 << 1) | (1 << 6) | (1 << 8) | (1 << 9),
+            // Sized streams, monitors, LZ4, preferred compression and MJPEG only.
+            2 => 1 | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9),
             _ => 0,
         };
         for value in [1u32, 1, 18, 11, caps] {

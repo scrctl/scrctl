@@ -9,6 +9,7 @@ const GLZ_RGB: u8 = 102;
 const JPEG: u8 = 105;
 const ZLIB_GLZ_RGB: u8 = 107;
 const JPEG_ALPHA: u8 = 108;
+const LZ4: u8 = 109;
 
 #[derive(Default)]
 pub(super) struct Images {
@@ -38,6 +39,66 @@ fn payload(input: &[u8], length_at: usize) -> Result<&[u8]> {
     input[length_at + 4..].get(..n).ok_or(Error::Protocol)
 }
 
+/// SPICE uses a chain of raw LZ4 blocks, each containing whole scanlines.
+/// The block length is big endian even though the image descriptor is LE.
+fn lz4_image(data: &[u8], width: u16, height: u16) -> Result<Image<'static>> {
+    let [top @ 0..=1, format @ 6..=9, blocks @ ..] = data else {
+        return Err(Error::Protocol);
+    };
+    let mut input = blocks;
+    let bytes = usize::from((*format - 4).min(4));
+    let stride = usize::from(width) * bytes;
+    let mut raw = vec![0; stride * usize::from(height)];
+    let mut written = 0;
+    while !input.is_empty() {
+        let (len, rest) = input.split_first_chunk::<4>().ok_or(Error::Protocol)?;
+        let (block, tail) = rest
+            .split_at_checked(u32::from_be_bytes(*len) as usize)
+            .ok_or(Error::Protocol)?;
+        if block.is_empty() || written == raw.len() {
+            return Err(Error::Protocol);
+        }
+        let (head, out) = raw.split_at_mut(written);
+        let dict = &head[written.saturating_sub(65536)..];
+        let decoded = lz4_flex::block::decompress_into_with_dict(block, out, dict)
+            .map_err(|_| Error::Protocol)?;
+        if decoded == 0 || !decoded.is_multiple_of(stride) {
+            return Err(Error::Protocol);
+        }
+        written += decoded;
+        input = tail;
+    }
+    if written != raw.len() {
+        return Err(Error::Protocol);
+    }
+    if bytes == 2 {
+        raw = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|v| xrgb1555(u16::from_le_bytes(*v)))
+            .collect();
+    }
+    let bytes = if bytes == 2 { 4 } else { bytes };
+    Ok(Image {
+        width,
+        height,
+        bytes,
+        stride: usize::from(width) * bytes,
+        flip: *top == 0,
+        alpha: *format == 9,
+        data: Cow::Owned(raw),
+    })
+}
+
+fn xrgb1555(v: u16) -> [u8; 4] {
+    let expand = |v: u16| {
+        let c = (v & 31) as u8;
+        (c << 3) | (c >> 2)
+    };
+    [expand(v), expand(v >> 5), expand(v >> 10), 255]
+}
+
 impl Images {
     pub(super) fn invalidate(&mut self, msg: u16, b: &[u8]) -> Result<()> {
         match msg {
@@ -62,6 +123,7 @@ impl Images {
         let mut alpha = false;
         let pixels = match kind {
             BITMAP => return self.bitmap(b, body, iw, ih),
+            LZ4 => return lz4_image(payload(body, 0)?, iw, ih),
             QUIC => {
                 let data = payload(body, 0)?;
                 alpha = u32_at(data, 8)? == 5;
@@ -212,12 +274,7 @@ impl Images {
             for x in 0..width {
                 let mut color = if format == 6 {
                     // SPICE_BITMAP_FMT_16BIT is xRGB1555.
-                    let v = u16_at(row, x * 2)?;
-                    let expand = |v: u16| {
-                        let c = (v & 31) as u8;
-                        (c << 3) | (c >> 2)
-                    };
-                    [expand(v), expand(v >> 5), expand(v >> 10), 255]
+                    xrgb1555(u16_at(row, x * 2)?)
                 } else {
                     let offset = x * bits;
                     let shift = if matches!(format, 2 | 4) {
