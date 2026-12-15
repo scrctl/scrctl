@@ -83,7 +83,11 @@ impl Endpoint {
         req.extend([kind, id]);
         // common: explicit auth selection, SPICE ticket and mini headers.
         // display: monitor configuration and preferred compression.
-        let caps = if kind == 2 { (1 << 1) | (1 << 6) } else { 0 };
+        let caps = match kind {
+            1 => 1 << 2, // SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS
+            2 => (1 << 1) | (1 << 6),
+            _ => 0,
+        };
         for value in [1u32, 1, 18, 11, caps] {
             req.extend(value.to_le_bytes());
         }

@@ -63,11 +63,17 @@ the guest agent serial port one second after display setup. Before the
 fix QEMU emitted relative input only. After the fix the guest port received
 six mouse states. Move to (300, 200), press left, drag to (400, 200),
 release, press right and release. This checks delivery to the agent port,
-not Windows processing or the specific PVE server's mouse mode.
+not Windows processing. In a separate live PVE run, macOS build 434
+started in client mode but Windows Notepad still did not show a selection
+or context menu. This preceded the explicit guest-agent handshake.
 
 Unicode text injection and horizontal scrolling are unavailable.
-The portable backend does not yet implement agent integration, audio,
-clipboard, file transfer or guest resizing. The optional Linux viewer
+Interactive sessions start the agent stream when available and advertise
+only mouse support, once per attachment and subject to server credit.
+For diagnostic comparisons set SCRCTL_SPICE_RELATIVE_MOUSE=1 before
+launch to request server mode. Pointer acceleration in the guest can
+still affect the resulting position. The portable backend does not yet
+implement audio, clipboard, file transfer or guest resizing. The optional Linux viewer
 retains its independent spice-gtk implementation for those features.
 
 ### TLS and display checks on 2026-12-15
