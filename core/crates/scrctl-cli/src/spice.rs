@@ -12,7 +12,7 @@ struct Args {
     #[arg(long)]
     socket: PathBuf,
     /// Block remote input, clipboard sharing and guest resize.
-    #[arg(long, conflicts_with_all = ["clipboard", "resize_guest"])]
+    #[arg(long, conflicts_with_all = ["clipboard", "resize_guest", "file_drop"])]
     view_only: bool,
     /// Share the local clipboard with the guest agent in both directions.
     #[arg(long)]
@@ -20,6 +20,12 @@ struct Args {
     /// Ask a capable guest agent to adapt the display to the window.
     #[arg(long)]
     resize_guest: bool,
+    /// Allow dragging files from this desktop into a capable guest.
+    #[arg(long)]
+    file_drop: bool,
+    /// Play guest audio locally without sharing a microphone.
+    #[arg(long)]
+    playback: bool,
     /// Select a SPICE display channel (not a guest monitor index).
     #[arg(long, default_value_t = 0)]
     display_channel: u8,
@@ -36,6 +42,8 @@ unsafe extern "C" {
         view_only: c_int,
         clipboard: c_int,
         resize_guest: c_int,
+        file_drop: c_int,
+        playback: c_int,
     ) -> c_int;
 }
 
@@ -59,6 +67,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn E
             args.view_only.into(),
             args.clipboard.into(),
             args.resize_guest.into(),
+            args.file_drop.into(),
+            args.playback.into(),
         )
     })
 }
@@ -88,8 +98,8 @@ mod tests {
     fn sharing_and_resize_are_opt_in_and_incompatible_with_view_only() {
         let base = ["scrctl", "--socket", "/tmp/example.sock"];
         let args = Args::try_parse_from(base).unwrap();
-        assert!(!args.clipboard && !args.resize_guest);
-        for flag in ["--clipboard", "--resize-guest"] {
+        assert!(!args.clipboard && !args.resize_guest && !args.file_drop && !args.playback);
+        for flag in ["--clipboard", "--resize-guest", "--file-drop"] {
             assert!(Args::try_parse_from(base.into_iter().chain(["--view-only", flag])).is_err());
         }
         assert!(Args::try_parse_from(["scrctl", "spice://example.org"]).is_err());

@@ -12,6 +12,8 @@ typedef struct {
     gboolean view_only;
     gboolean clipboard;
     gboolean resize;
+    gboolean file_drop;
+    gboolean can_drop;
     gboolean can_resize;
     gboolean can_clipboard;
     gboolean single_monitor;
@@ -71,6 +73,13 @@ static void update_options(Viewer *v)
     gboolean resize = v->resize && v->can_resize && v->single_monitor && !v->extra_channel;
     g_object_set(v->gtk_session, "auto-clipboard", clipboard, NULL);
     if (v->display) {
+        GtkWidget *widget = GTK_WIDGET(v->display);
+        if (v->file_drop && v->can_drop) {
+            GtkTargetEntry target = { "text/uri-list", 0, 0 };
+            gtk_drag_dest_set(widget, GTK_DEST_DEFAULT_ALL, &target, 1, GDK_ACTION_COPY);
+        } else {
+            gtk_drag_dest_unset(widget);
+        }
         gboolean active;
         g_object_get(v->display, "resize-guest", &active, NULL);
         if (resize != active)
@@ -84,7 +93,9 @@ static void update_options(Viewer *v)
         g_string_append_printf(title, " — %u × %u", v->width, v->height);
     if (v->view_only)
         g_string_append(title, " (view only)");
-    if ((v->clipboard && !clipboard) || (v->resize && !v->can_resize))
+    if (v->file_drop && v->can_drop)
+        g_string_append(title, " (file drop enabled)");
+    if ((v->file_drop && !v->can_drop) || (v->clipboard && !clipboard) || (v->resize && !v->can_resize))
         g_string_append(title, " (waiting for guest capabilities)");
     if (v->resize && v->width && (!v->single_monitor || v->extra_channel))
         g_string_append(title, " (resize requires a single primary monitor)");
@@ -119,6 +130,8 @@ static void update_agent(SpiceMainChannel *main, Viewer *v)
 {
     gboolean agent = FALSE;
     g_object_get(main, "agent-connected", &agent, NULL);
+    v->can_drop = agent &&
+        !spice_main_channel_agent_test_capability(main, VD_AGENT_CAP_FILE_XFER_DISABLED);
     v->can_clipboard = agent &&
         spice_main_channel_agent_test_capability(main, VD_AGENT_CAP_CLIPBOARD_BY_DEMAND);
     v->can_resize = agent &&
@@ -174,7 +187,17 @@ static void channel_new(SpiceSession *session, SpiceChannel *channel, Viewer *v)
     g_signal_connect(channel, "channel-event", G_CALLBACK(channel_event), v);
 }
 
-int scrctl_spice_view(const char *socket, int channel, int monitor, int view_only, int clipboard, int resize)
+// Register before the GTK audio manager. It can automatically connect
+// both channel types, so never forward a record channel to that manager.
+static void exclude_record(SpiceSession *session, SpiceChannel *channel, gpointer unused)
+{
+    (void)unused;
+    if (SPICE_IS_RECORD_CHANNEL(channel))
+        g_signal_stop_emission_by_name(session, "channel-new");
+}
+
+int scrctl_spice_view(const char *socket, int channel, int monitor, int view_only, int clipboard,
+                      int resize, int file_drop, int playback)
 {
     if (!gtk_init_check(NULL, NULL)) {
         g_printerr("scrctl: SPICE needs a graphical desktop\n");
@@ -182,8 +205,15 @@ int scrctl_spice_view(const char *socket, int channel, int monitor, int view_onl
     }
     SpiceSession *session = spice_session_new();
     g_object_set(session, "unix-path", socket, "read-only", view_only,
-                 "enable-audio", FALSE, "enable-usbredir", FALSE,
+                 "enable-audio", playback, "enable-usbredir", FALSE,
                  "enable-smartcard", FALSE, NULL);
+    g_signal_connect(session, "channel-new", G_CALLBACK(exclude_record), NULL);
+    // Create before connecting so no pre-existing channels can be picked up.
+    if (playback && !spice_audio_get(session, NULL)) {
+        g_printerr("scrctl: SPICE audio backend unavailable\n");
+        g_object_unref(session);
+        return 1;
+    }
     Viewer v = {
         .window = gtk_window_new(GTK_WINDOW_TOPLEVEL),
         .monitor = monitor,
@@ -192,6 +222,7 @@ int scrctl_spice_view(const char *socket, int channel, int monitor, int view_onl
         .channel = channel,
         .clipboard = clipboard && !view_only,
         .resize = resize && !view_only,
+        .file_drop = file_drop && !view_only,
     };
     g_object_set(v.gtk_session, "auto-clipboard", FALSE, "auto-usbredir", FALSE,
                  "sync-modifiers", !view_only, NULL);
@@ -210,8 +241,9 @@ int scrctl_spice_view(const char *socket, int channel, int monitor, int view_onl
         g_source_remove(v.timeout);
     g_signal_handlers_disconnect_by_data(session, &v);
     GList *channels = spice_session_get_channels(session);
-    for (GList *item = channels; item; item = item->next)
+    for (GList *item = channels; item; item = item->next) {
         g_signal_handlers_disconnect_by_data(item->data, &v);
+    }
     g_list_free(channels);
     gtk_widget_destroy(v.window);
     spice_session_disconnect(session);

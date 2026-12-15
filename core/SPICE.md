@@ -22,9 +22,20 @@ No monitor layout is saved. Closing the viewer ends this session.
 
 Clipboard sharing and automatic guest resizing are disabled by default.
 `--clipboard` enables bidirectional sharing and `--resize-guest` follows
-the window for a single primary display. Each waits for the corresponding guest agent capability.
-The title indicates when requested capabilities are missing. View-only
-mode rejects either flag. USB redirection, audio and file drops are off.
+the window for a single primary display. Each waits for the corresponding
+guest agent capability. The title indicates when capabilities are missing.
+
+* `--file-drop` lets you drag local files onto the viewer for transfer to
+  the guest. It requires an agent and a writable guest destination. A
+  guest may still reject a transfer after it starts. Inspect stderr for
+  transfer errors. The CLI does not enable folder sharing.
+* `--playback` enables guest sound through spice-gtk and GStreamer. Install
+  the runtime plugins for the desired audio sink. Only playback is
+  requested. The viewer filters out the record channel before the GTK
+  audio manager handles new channels.
+
+Both flags default to off. View-only mode rejects clipboard sharing, guest
+resize and file drops. It allows listening. USB redirection stays disabled.
 
 The Linux CLI owns the GTK event loop on its main thread. Its small C
 adapter uses [SpiceDisplay](https://www.spice-space.org/api/spice-gtk/SpiceDisplay.html)
@@ -74,6 +85,17 @@ the automated VGA smoke test.
   800×600 green secondary at +1024+0. With `--monitor 1` the viewer
   reported 800×600 and the center pixel was green. Automatic resizing
   was inhibited. This tests one selected head, not simultaneous windows.
+* Drop a synthetic 36-byte text file from a local GTK drag source. The
+  guest refused it when no download location was configured. With
+  spice-vdagent configured to receive files in the disposable guest's
+  Downloads directory the SHA-256 values on both ends matched.
+* In a separate QEMU test, route a synthetic 440 Hz PC speaker tone to
+  the SPICE audio backend and a private PulseAudio null sink. The server
+  also offered an HDA record channel. With playback enabled the client
+  opened the playback channel (Opus, stereo, 48 kHz), not the record
+  channel. The sink monitor's strongest tested component was 440 Hz.
+  With playback disabled the sink samples were zero. Physical speakers
+  and other versions of the native audio stack were not tested.
 
 ## Why the display transport matters
 
@@ -99,4 +121,4 @@ driver will apply a particular size. No live resize was attempted on QXL.
   on a dedicated GLib context for the cross-platform session interface.
   Check stride and surface lifetime and bound pending display damage.
 - Review native dependencies and redistribution for every platform before
-  packaging. Evaluate playback and user-initiated transfers separately.
+  packaging. Check playback latency, large transfers and cancellation.
