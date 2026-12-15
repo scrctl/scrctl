@@ -1927,6 +1927,7 @@ dependencies = [
  "rfb-engine",
  "rfb-io",
  "rfb-openvpn",
+ "spice-engine",
  "thiserror",
  "tokio",
  "uniffi",
@@ -2246,6 +2247,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "xdb-engine",
+ "zeroize",
 ]
 
 [[package]]
@@ -2534,6 +2536,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "spice-engine"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "rfb-codec",
+ "rsa",
+ "rustls",
+ "rustls-pemfile",
+ "sha1 0.11.0",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2722,6 +2741,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]
@@ -3040,6 +3069,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

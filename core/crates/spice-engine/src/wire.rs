@@ -1,0 +1,213 @@
+//! SPICE 2.2 link and mini-header framing. A separate verified TLS connection
+//! is required for every channel, including inputs and cursor.
+use crate::{Error, Result};
+use rsa::{Oaep, RsaPublicKey, pkcs8::DecodePublicKey};
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use zeroize::Zeroizing;
+
+pub(crate) struct Endpoint {
+    host: String,
+    port: u16,
+    ticket: Zeroizing<Vec<u8>>,
+    tls: TlsConnector,
+}
+
+impl Endpoint {
+    pub fn new(host: String, port: u16, ticket: String, ca: Option<&str>) -> Result<Self> {
+        let mut ticket = Zeroizing::new(ticket.into_bytes());
+        if ticket.len() > 85 || ticket.contains(&0) || port == 0 || host.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        ticket.push(0);
+        let mut roots = RootCertStore::empty();
+        if let Some(ca) = ca {
+            if ca.len() > 1024 * 1024 {
+                return Err(Error::Certificate);
+            }
+            for cert in rustls_pemfile::certs(&mut ca.as_bytes()) {
+                roots
+                    .add(cert.map_err(|_| Error::Certificate)?)
+                    .map_err(|_| Error::Certificate)?;
+            }
+            if roots.is_empty() {
+                return Err(Error::Certificate);
+            }
+        } else {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        let cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| Error::Configuration)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        Ok(Self {
+            host,
+            port,
+            ticket,
+            tls: TlsConnector::from(Arc::new(cfg)),
+        })
+    }
+
+    pub async fn link(&self, session: u32, kind: u8, id: u8) -> Result<Channel> {
+        tokio::time::timeout(Duration::from_secs(12), self.open(session, kind, id))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn open(&self, session: u32, kind: u8, id: u8) -> Result<Channel> {
+        let name = ServerName::try_from(self.host.clone()).map_err(|_| Error::Configuration)?;
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        tcp.set_nodelay(true)?;
+        let mut io = self.tls.connect(name, tcp).await.map_err(|_| Error::Tls)?;
+        let mut req = b"REDQ".to_vec();
+        for value in [2u32, 2, 26, session] {
+            req.extend(value.to_le_bytes());
+        }
+        req.extend([kind, id]);
+        // common: explicit auth selection, SPICE ticket and mini headers.
+        // display: monitor configuration and preferred compression.
+        let caps = if kind == 2 { (1 << 1) | (1 << 6) } else { 0 };
+        for value in [1u32, 1, 18, 11, caps] {
+            req.extend(value.to_le_bytes());
+        }
+        io.write_all(&req).await?;
+        let mut header = [0; 16];
+        io.read_exact(&mut header).await?;
+        if &header[..4] != b"REDQ" || u32_at(&header, 4)? != 2 {
+            return Err(Error::Version);
+        }
+        let len = u32_at(&header, 12)? as usize;
+        if !(178..=65536).contains(&len) {
+            return Err(Error::Protocol);
+        }
+        let mut reply = vec![0; len];
+        io.read_exact(&mut reply).await?;
+        if u32_at(&reply, 0)? != 0 {
+            return Err(Error::Protocol);
+        }
+        let common = u32_at(&reply, 166)? as usize;
+        let specific = u32_at(&reply, 170)? as usize;
+        let offset = u32_at(&reply, 174)? as usize;
+        if offset < 178
+            || offset > len
+            || common == 0
+            || common > (len - offset) / 4
+            || specific > (len - offset) / 4 - common
+        {
+            return Err(Error::Protocol);
+        }
+        let flags = u32_at(&reply, offset)?;
+        if flags & 11 != 11 {
+            return Err(Error::Version);
+        }
+        let compression = specific > 0 && u32_at(&reply, offset + 4 * common)? & (1 << 6) != 0;
+        // RSA-OAEP/SHA-1 is the SPICE ticket format inside the verified TLS tunnel.
+        let key = RsaPublicKey::from_public_key_der(&reply[4..166]).map_err(|_| Error::Protocol)?;
+        let encrypted = key
+            .encrypt(&mut rand::rng(), Oaep::<sha1::Sha1>::new(), &self.ticket)
+            .map_err(|_| Error::Protocol)?;
+        if encrypted.len() != 128 {
+            return Err(Error::Protocol);
+        }
+        io.write_u32_le(1).await?;
+        io.write_all(&encrypted).await?;
+        if io.read_u32_le().await? != 0 {
+            return Err(Error::Authentication);
+        }
+        let (io, writer) = tokio::io::split(io);
+        Ok(Channel {
+            io,
+            writer: Writer(Arc::new(tokio::sync::Mutex::new(writer))),
+            compression,
+            window: 0,
+            left: 0,
+            kind,
+        })
+    }
+}
+
+pub(crate) struct Channel {
+    io: tokio::io::ReadHalf<TlsStream<TcpStream>>,
+    pub writer: Writer,
+    pub compression: bool,
+    window: u32,
+    left: u32,
+    kind: u8,
+}
+
+#[derive(Clone)]
+pub(crate) struct Writer(Arc<tokio::sync::Mutex<tokio::io::WriteHalf<TlsStream<TcpStream>>>>);
+impl Writer {
+    pub async fn send(&self, id: u16, body: &[u8]) -> Result<()> {
+        let mut data = Vec::with_capacity(body.len() + 6);
+        data.extend(id.to_le_bytes());
+        data.extend((body.len() as u32).to_le_bytes());
+        data.extend(body);
+        self.0.lock().await.write_all(&data).await?;
+        Ok(())
+    }
+}
+impl Channel {
+    pub async fn send(&self, id: u16, body: &[u8]) -> Result<()> {
+        self.writer.send(id, body).await
+    }
+    pub async fn next(&mut self) -> Result<(u16, Vec<u8>)> {
+        loop {
+            let id = self.io.read_u16_le().await?;
+            let size = self.io.read_u32_le().await? as usize;
+            let max = if self.kind == 2 {
+                64 * 1024 * 1024 + 65536
+            } else {
+                1024 * 1024
+            };
+            if size > max {
+                return Err(Error::Protocol);
+            }
+            let mut body = vec![0; size];
+            self.io.read_exact(&mut body).await?;
+            if self.left > 0 {
+                self.left -= 1;
+                if self.left == 0 {
+                    self.send(2, &[]).await?;
+                    self.left = self.window;
+                }
+            }
+            match id {
+                3 => {
+                    self.window = u32_at(&body, 4)?;
+                    self.left = self.window;
+                    self.send(1, &body[..4]).await?;
+                }
+                4 => self.send(3, body.get(..12).ok_or(Error::Protocol)?).await?,
+                6 => return Err(Error::Closed),
+                5 | 7 => (),
+                101.. => return Ok((id, body)),
+                _ => return Err(Error::Unsupported(id)),
+            }
+        }
+    }
+}
+
+pub fn u32_at(b: &[u8], i: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(
+        b.get(i..)
+            .and_then(|v| v.first_chunk())
+            .copied()
+            .ok_or(Error::Protocol)?,
+    ))
+}
+pub fn u16_at(b: &[u8], i: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(
+        b.get(i..)
+            .and_then(|v| v.first_chunk())
+            .copied()
+            .ok_or(Error::Protocol)?,
+    ))
+}

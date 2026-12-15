@@ -585,6 +585,25 @@ impl ConnectionAttempt {
         self.cancelled.send_replace(true);
     }
 
+    /// Experimental SPICE 2.2. All channels require verified TLS.
+    pub async fn connect_spice(
+        &self,
+        host: String,
+        port: u16,
+        ticket: String,
+        ca_pem: Option<String>,
+        view_only: bool,
+    ) -> Result<Arc<RemoteSession>, SessionFailure> {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            _=cancelled.wait_for(|value| *value)=>Err(spice::failure(spice_engine::Error::Closed)),
+            session=spice_engine::Session::connect(host,port,ticket,ca_pem.as_deref(),view_only)=>{
+                Ok(Arc::new(RemoteSession{session:Backend::Spice(session.map_err(spice::failure)?)}))
+            }
+        }
+    }
+
     pub async fn connect(
         &self,
         config: SessionConfig,
@@ -607,7 +626,7 @@ impl ConnectionAttempt {
                     MacSessionTarget::Guest => MacSessionChoice::Guest,
                 });
                 let session = Session::connect(config).await.map_err(to_failure)?;
-                Ok(Arc::new(RemoteSession { session: Arc::new(session) }))
+                Ok(Arc::new(RemoteSession { session: Backend::Rfb(Box::new(session)) }))
             } => result
         }
     }
@@ -628,7 +647,23 @@ pub struct FrameDiagnostics {
 mod dct_backend;
 #[derive(uniffi::Object)]
 pub struct RemoteSession {
-    session: Arc<Session>,
+    session: Backend,
+}
+mod spice;
+enum Backend {
+    Rfb(Box<Session>),
+    Spice(spice_engine::Session),
+}
+impl RemoteSession {
+    fn rfb(&self) -> Result<&Session, SessionFailure> {
+        match &self.session {
+            Backend::Rfb(session) => Ok(session),
+            Backend::Spice(_) => Err(SessionFailure::Session {
+                kind: SessionFailureKind::InvalidInput,
+                reason: "This control requires an RFB session".into(),
+            }),
+        }
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -639,7 +674,8 @@ impl RemoteSession {
         if token != 0 && backend.is_none() {
             return false;
         }
-        self.session.set_dct_backend(backend);
+        let Ok(s) = self.rfb() else { return false };
+        s.set_dct_backend(backend);
         true
     }
 
@@ -647,7 +683,7 @@ impl RemoteSession {
     pub async fn connect(config: SessionConfig) -> Result<Arc<Self>, SessionFailure> {
         let session = Session::connect(config.into()).await.map_err(to_failure)?;
         Ok(Arc::new(Self {
-            session: Arc::new(session),
+            session: Backend::Rfb(Box::new(session)),
         }))
     }
 
@@ -659,7 +695,7 @@ impl RemoteSession {
         config.mac_session_choice = Some(rfb_engine::handshake::MacSessionChoice::Share);
         let session = Session::connect(config).await.map_err(to_failure)?;
         Ok(Arc::new(Self {
-            session: Arc::new(session),
+            session: Backend::Rfb(Box::new(session)),
         }))
     }
 
@@ -671,30 +707,38 @@ impl RemoteSession {
         config.mac_session_choice = Some(rfb_engine::handshake::MacSessionChoice::Personal);
         let session = Session::connect(config).await.map_err(to_failure)?;
         Ok(Arc::new(Self {
-            session: Arc::new(session),
+            session: Backend::Rfb(Box::new(session)),
         }))
     }
 
     pub fn server_name(&self) -> String {
-        self.session.name().to_owned()
+        self.rfb().map_or("SPICE", Session::name).to_owned()
     }
 
     pub fn size(&self) -> Option<SessionSize> {
-        self.session
-            .size()
-            .map(|(width, height)| SessionSize { width, height })
+        match &self.session {
+            Backend::Rfb(s) => s.size(),
+            Backend::Spice(s) => s.size(),
+        }
+        .map(|(width, height)| SessionSize { width, height })
     }
 
     pub async fn disconnect(&self) {
-        self.session.disconnect().await;
+        match &self.session {
+            Backend::Rfb(s) => s.disconnect().await,
+            Backend::Spice(s) => s.disconnect(),
+        }
     }
 
     pub fn set_frame_diagnostics_enabled(&self, enabled: bool) {
-        self.session.set_frame_diagnostics_enabled(enabled);
+        if let Ok(s) = self.rfb() {
+            s.set_frame_diagnostics_enabled(enabled);
+        }
     }
 
     pub fn frame_diagnostics(&self) -> Option<FrameDiagnostics> {
-        self.session
+        self.rfb()
+            .ok()?
             .frame_diagnostics()
             .map(|state| FrameDiagnostics {
                 received_updates: state.received_updates,
@@ -709,17 +753,17 @@ impl RemoteSession {
     }
 
     pub async fn next_event(&self) -> Option<SessionEvent> {
-        self.session
-            .next_display_event()
-            .await
-            .map(SessionEvent::from)
+        match &self.session {
+            Backend::Rfb(s) => s.next_display_event().await.map(Into::into),
+            Backend::Spice(s) => s.next_event().await.map(Into::into),
+        }
     }
 
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionFailure> {
-        self.session
-            .send_pointer(mask, x, y)
-            .await
-            .map_err(to_failure)
+        match &self.session {
+            Backend::Rfb(s) => s.send_pointer(mask, x, y).await.map_err(to_failure),
+            Backend::Spice(s) => s.send_pointer(mask, x, y).await.map_err(spice::failure),
+        }
     }
 
     pub async fn send_scroll(
@@ -729,27 +773,39 @@ impl RemoteSession {
         steps_x: i32,
         steps_y: i32,
     ) -> Result<(), SessionFailure> {
-        self.session
-            .send_scroll(x, y, steps_x, steps_y)
-            .await
-            .map_err(to_failure)
+        match &self.session {
+            Backend::Rfb(s) => s
+                .send_scroll(x, y, steps_x, steps_y)
+                .await
+                .map_err(to_failure),
+            Backend::Spice(s) => s
+                .send_scroll(x, y, steps_x, steps_y)
+                .await
+                .map_err(spice::failure),
+        }
     }
 
     pub async fn send_key(&self, down: bool, keysym: u32) -> Result<(), SessionFailure> {
-        self.session
-            .send_key(down, keysym)
-            .await
-            .map_err(to_failure)
+        match &self.session {
+            Backend::Rfb(s) => s.send_key(down, keysym).await.map_err(to_failure),
+            Backend::Spice(s) => s.send_key(down, keysym).await.map_err(spice::failure),
+        }
     }
 
     /// Returns false for push-only servers. A successful Apple request delivers
     /// the reply through the ordinary Clipboard event.
     pub async fn request_clipboard(&self) -> Result<bool, SessionFailure> {
-        self.session.request_clipboard().await.map_err(to_failure)
+        if self.rfb().is_err() {
+            return Ok(false);
+        }
+        self.rfb()?.request_clipboard().await.map_err(to_failure)
     }
 
     pub async fn set_clipboard_sharing(&self, enabled: bool) -> Result<(), SessionFailure> {
-        self.session
+        if !enabled && self.rfb().is_err() {
+            return Ok(());
+        }
+        self.rfb()?
             .set_clipboard_sharing(enabled)
             .await
             .map_err(to_failure)
@@ -760,14 +816,14 @@ impl RemoteSession {
         text: String,
         automatic: bool,
     ) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .send_clipboard(&text, automatic)
             .await
             .map_err(to_failure)
     }
 
     pub fn next_transfer_handle(&self) -> u32 {
-        self.session.next_transfer_handle()
+        self.rfb().map_or(0, Session::next_transfer_handle)
     }
 
     /// Announces a drag-in with local file URLs and returns once the message is
@@ -777,7 +833,7 @@ impl RemoteSession {
         handle: u32,
         file_urls: Vec<String>,
     ) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .announce_upload(handle, &file_urls)
             .await
             .map_err(to_failure)
@@ -788,7 +844,7 @@ impl RemoteSession {
         handle: u32,
         folder: String,
     ) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .upload_destination(handle, &folder)
             .await
             .map_err(to_failure)
@@ -801,7 +857,7 @@ impl RemoteSession {
         files: u32,
         directories: u32,
     ) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .upload_summary(handle, total_bytes, files, directories)
             .await
             .map_err(to_failure)
@@ -813,28 +869,28 @@ impl RemoteSession {
         entry: TransferEntry,
     ) -> Result<(), SessionFailure> {
         let entry = entry.to_engine()?;
-        self.session
+        self.rfb()?
             .upload_entry(handle, &entry)
             .await
             .map_err(to_failure)
     }
 
     pub async fn upload_data(&self, handle: u32, chunk: Vec<u8>) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .upload_data(handle, &chunk)
             .await
             .map_err(to_failure)
     }
 
     pub async fn upload_complete(&self, handle: u32) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .upload_complete(handle)
             .await
             .map_err(to_failure)
     }
 
     pub async fn cancel_transfer(&self, handle: u32) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .cancel_transfer(handle)
             .await
             .map_err(to_failure)
@@ -843,21 +899,15 @@ impl RemoteSession {
     /// Starts an Apple drag-out sequence (message 0x0E) and returns the handle
     /// used. The server answers with `SessionEvent.DragOutInfo`.
     pub async fn begin_drag_out(&self, handle: Option<u32>) -> Result<u32, SessionFailure> {
-        self.session
-            .begin_drag_out(handle)
-            .await
-            .map_err(to_failure)
+        self.rfb()?.begin_drag_out(handle).await.map_err(to_failure)
     }
 
     pub async fn start_drag_out(&self, handle: u32) -> Result<(), SessionFailure> {
-        self.session
-            .start_drag_out(handle)
-            .await
-            .map_err(to_failure)
+        self.rfb()?.start_drag_out(handle).await.map_err(to_failure)
     }
 
     pub async fn request_download(&self, handle: u32, path: String) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .request_download(handle, &path)
             .await
             .map_err(to_failure)
@@ -871,32 +921,32 @@ impl RemoteSession {
         path: String,
         root: String,
     ) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .start_download(handle, &path, std::path::PathBuf::from(root))
             .await
             .map_err(to_failure)
     }
 
     pub async fn request_refresh(&self) -> Result<(), SessionFailure> {
-        self.session.request_refresh().await.map_err(to_failure)
+        self.rfb()?.request_refresh().await.map_err(to_failure)
     }
 
     /// Sets a fixed Tight JPEG quality (0 through 9) and refreshes the
     /// current viewport. The server may ignore the quality hint.
     pub async fn set_quality(&self, level: u8) -> Result<(), SessionFailure> {
-        self.session.set_quality(level).await.map_err(to_failure)
+        self.rfb()?.set_quality(level).await.map_err(to_failure)
     }
 
     /// Selects manual delivery without reconnecting.
     pub async fn set_on_demand_updates(&self, enabled: bool) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .set_frame_updates(update_mode(enabled))
             .await
             .map_err(to_failure)
     }
 
     pub async fn set_automatic_frame_updates(&self) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .set_automatic_frame_updates()
             .await
             .map_err(to_failure)
@@ -904,36 +954,36 @@ impl RemoteSession {
 
     /// Reports whether the session negotiated Apple's RFB 3.889 variant.
     pub fn is_apple_remote(&self) -> bool {
-        self.session.is_apple_remote()
+        self.rfb().is_ok_and(Session::is_apple_remote)
     }
 
     /// Reports whether the Apple server advertised drag-in support.
     pub fn supports_file_upload(&self) -> bool {
-        self.session.supports_file_upload()
+        self.rfb().is_ok_and(Session::supports_file_upload)
     }
 
     /// Reports whether the Apple server advertised drag-out support.
     pub fn supports_file_download(&self) -> bool {
-        self.session.supports_file_download()
+        self.rfb().is_ok_and(Session::supports_file_download)
     }
 
     pub fn supports_curtain_mode(&self) -> bool {
-        self.session.supports_curtain_mode()
+        self.rfb().is_ok_and(Session::supports_curtain_mode)
     }
 
     pub async fn request_curtain_mode(&self, enabled: bool) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .request_curtain_mode(enabled)
             .await
             .map_err(to_failure)
     }
 
     pub fn supports_desktop_resize(&self) -> bool {
-        self.session.supports_desktop_resize()
+        self.rfb().is_ok_and(Session::supports_desktop_resize)
     }
 
     pub async fn set_desktop_size(&self, width: u16, height: u16) -> Result<bool, SessionFailure> {
-        self.session
+        self.rfb()?
             .set_desktop_size(width, height)
             .await
             .map_err(to_failure)
@@ -941,7 +991,7 @@ impl RemoteSession {
 
     /// Selects an Apple display by id; `None` shows all displays.
     pub async fn select_display(&self, display_id: Option<u32>) -> Result<(), SessionFailure> {
-        self.session
+        self.rfb()?
             .select_display(display_id)
             .await
             .map_err(to_failure)
@@ -962,17 +1012,20 @@ impl RemoteSession {
             width,
             height,
         });
-        self.session.set_viewport(rect).await.map_err(to_failure)
+        self.rfb()?.set_viewport(rect).await.map_err(to_failure)
     }
 
     /// Returns tightly packed BGRA8888 pixels for one framebuffer region.
     pub fn copy_region(&self, rect: Rect) -> Option<Vec<u8>> {
-        self.session.copy_region(rect.into())
+        self.copy_region_scaled(rect, 1)
     }
 
     /// Returns a region sampled every `scale` pixels for a downscaled display.
     pub fn copy_region_scaled(&self, rect: Rect, scale: u16) -> Option<Vec<u8>> {
-        self.session.copy_region_scaled(rect.into(), scale)
+        match &self.session {
+            Backend::Rfb(s) => s.copy_region_scaled(rect.into(), scale),
+            Backend::Spice(s) => s.copy_region(rect.into(), scale),
+        }
     }
 
     /// Copies a sampled BGRA region, serializing the pixels in bulk for display.

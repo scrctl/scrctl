@@ -196,7 +196,8 @@ static void exclude_record(SpiceSession *session, SpiceChannel *channel, gpointe
         g_signal_stop_emission_by_name(session, "channel-new");
 }
 
-int scrctl_spice_view(const char *socket, int channel, int monitor, int view_only, int clipboard,
+int scrctl_spice_view(const char *socket, const char *host, const char *port,
+                      const char *ca_file, const char *ticket, int channel, int monitor, int view_only, int clipboard,
                       int resize, int file_drop, int playback)
 {
     if (!gtk_init_check(NULL, NULL)) {
@@ -204,7 +205,16 @@ int scrctl_spice_view(const char *socket, int channel, int monitor, int view_onl
         return 1;
     }
     SpiceSession *session = spice_session_new();
-    g_object_set(session, "unix-path", socket, "read-only", view_only,
+    if (socket) {
+        g_object_set(session, "unix-path", socket, NULL);
+    } else {
+        const gchar *channels[] = {"all", NULL};
+        g_object_set(session, "host", host, "tls-port", port, "ca-file", ca_file,
+                     "secure-channels", channels, "verify", SPICE_SESSION_VERIFY_HOSTNAME, NULL);
+    }
+    if (*ticket)
+        g_object_set(session, "password", ticket, NULL);
+    g_object_set(session, "read-only", view_only,
                  "enable-audio", playback, "enable-usbredir", FALSE,
                  "enable-smartcard", FALSE, NULL);
     g_signal_connect(session, "channel-new", G_CALLBACK(exclude_record), NULL);

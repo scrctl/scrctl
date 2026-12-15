@@ -1,7 +1,81 @@
 # Native SPICE transport evaluation
 
-Status on 2026-12-15 — optional Linux CLI viewer. The VNC and mobile
-clients keep their existing transports. No protocol probing is performed.
+Status on 2026-12-15 — an experimental portable Rust client and an optional
+Linux GTK viewer. No protocol probing is performed.
+
+## Portable SPICE session
+
+Choose the experimental SPICE TLS protocol explicitly. Use the server's
+certificate name and its TLS port (the GUI suggests 5901). There is no
+discovery, VNC fallback or plaintext retry. An existing VNC connection
+retains its protocol. A SPICE agent on a VNC-only host does not create a
+SPICE endpoint.
+
+`ConnectionAttempt.connect_spice(host, port, ticket, ca_pem, view_only)`
+returns the same UniFFI `RemoteSession` used by existing renderers. The
+Rust client verifies the name and chain of every channel with rustls.
+A non-empty PEM bundle replaces the public Mozilla roots. Only standard
+SPICE ticket authentication is negotiated over TLS. An empty ticket is
+allowed, and non-empty tickets are limited to 85 bytes without NUL.
+The client does not support SASL, client certificates or proxied sessions.
+
+The main channel attaches display zero, cursor zero when available, and
+inputs zero for interactive sessions. The display requests uncompressed
+bitmaps when supported. A bounded event queue carries damage and layout
+metadata. The BGRA primary surface uses the existing region sampler and
+is limited to 16,777,216 pixels. The initial implementation handles raw
+24/32-bit bitmap copies without scaling, solid fills, black/white fills,
+copy-bits, clipping and multiple heads on one primary surface. Compressed
+images, video streams, additional display channels and unsupported drawing
+operations can end the session. This path can consume substantial bandwidth.
+
+Input covers US set-1 keyboard transitions, pointer motion, buttons and
+vertical wheel. Server mouse mode uses relative deltas and needs a first
+position sample. Absolute input depends on the server offering client
+mouse mode. Unicode text injection and horizontal scrolling are unavailable.
+The portable backend does not yet implement agent integration, audio,
+clipboard, file transfer or guest resizing. The optional Linux viewer
+retains its independent spice-gtk implementation for those features.
+
+### TLS and display checks on 2026-12-15
+
+From the repository root with QEMU, SeaBIOS, OpenSSL, NASM and Rust installed
+on Linux, reserve loopback port 26091 and run
+
+```sh
+bash core/tests/spice_tls.sh
+COMPRESSION=off bash core/tests/spice_tls.sh
+```
+
+The script creates a temporary CA, a localhost certificate, a random
+ticket and a diskless test guest. The test checks rejection of an untrusted
+chain, a name mismatch and an invalid ticket. QEMU logs expected TLS and
+authentication warnings. A read-only connection receives a blue frame and
+refuses input. A control connection changes the image to red then green
+using A and B, and sends relative motion and a left click. A new connection
+reads the green frame. The original guest process stays up across these
+connections. This tests explicit reconnect, not the GUI retry timer.
+QEMU 10.0.13 passed with both off and auto_glz server settings. Both runs
+requested raw pixels, so neither demonstrates a GLZ decoder.
+
+The separate ignored `rfb-ffi` test `qxl` needs an isolated TLS fixture
+with a Linux QXL X server. Set `SCRCTL_SPICE_FIXTURE` to the directory with
+`ticket` and `tls/ca-cert.pem`, using the same localhost endpoint.
+Configure two adjacent 1024 × 768 heads using xrandr. Present red/green,
+green/blue and blue/red across the heads while switching between two
+cursor masks after connection. Build the test with `--no-run` before starting
+the guest animation. Run the prebuilt test at the first stage. A late
+connection can miss all changes. Both prebuilt reruns passed.
+
+```sh
+cargo test --manifest-path core/Cargo.toml -p rfb-ffi --test spice qxl -- --ignored --nocapture
+```
+
+The shared interface returned the two offsets 0 and 1024, three matching
+pairs sampled on a 4-pixel grid and two distinct 64 × 64 cursor bitmaps.
+The second output was forced on in Xrandr. This verifies a combined
+2048 × 768 surface, not two native windows or separate display channels.
+Windows QXL, physical devices and native GUI rendering remain unverified.
 
 ## Run the viewer
 
@@ -14,8 +88,20 @@ core/target/debug/scrctl --target-type spice --socket /absolute/path/to/guest.so
 ```
 
 Use an existing trusted local SPICE Unix socket. A private directory should
-restrict access to it. Network URLs and ticket authentication are outside
-this prototype. Leave off `--view-only` to send input. Select a single display with
+restrict access to it. Alternatively, use a TLS endpoint and provide a
+ticket through standard input from a trusted source.
+
+```sh
+core/target/debug/scrctl --target-type spice --host guest.example.org --tls-port 5901 \
+    --ca-file /path/to/ca.pem --ticket-stdin < /path/to/private-ticket
+```
+
+Omit `--ca-file` for system roots and `--ticket-stdin` for a server that
+requires no ticket. All network channels require TLS. On the isolated
+Linux fixture, the GTK window showed blue, red and green over TLS and the
+guest debug port emitted 01 04 02.
+
+Leave off `--view-only` to send input. Select a single display with
 `--display-channel N` or choose a head on channel zero with `--monitor M`.
 Both default to zero.
 No monitor layout is saved. Closing the viewer ends this session.
@@ -40,8 +126,7 @@ resize and file drops. It allows listening. USB redirection stays disabled.
 The Linux CLI owns the GTK event loop on its main thread. Its small C
 adapter uses [SpiceDisplay](https://www.spice-space.org/api/spice-gtk/SpiceDisplay.html)
 for display lifecycle, key translation and cursor handling. No raw surface
-pointer crosses the Rust ABI. Other frontends will need a separate
-transport and pixel adapter to reuse the existing renderers.
+pointer crosses the Rust ABI.
 
 ## Repeatable Linux smoke test
 
@@ -116,9 +201,8 @@ driver will apply a particular size. No live resize was attempted on QXL.
 
 - Verify guest agent behavior on Windows QXL, including clipboard in both
   directions and geometry independently confirmed inside the guest.
-- Exercise reconnects and simultaneous windows before exposing layout edits. Keep the existing guest layout by default.
-- Evaluate [spice-client-glib](https://docs.rs/crate/spice-client-glib/0.8.0)
-  on a dedicated GLib context for the cross-platform session interface.
-  Check stride and surface lifetime and bound pending display damage.
+- Verify automatic reconnect, native GUI rendering, multi-channel displays
+  and simultaneous windows. Keep the existing guest layout by default.
+- Extend the portable display decoder and add guest-agent features.
 - Review native dependencies and redistribution for every platform before
   packaging. Check playback latency, large transfers and cancellation.

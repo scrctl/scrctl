@@ -14,6 +14,7 @@ crate-type = ["cdylib", "staticlib", "lib"]
 xdb = ["dep:xdb-engine"]
 
 [dependencies]
+spice-engine = { path = "../spice-engine" }
 xdb-engine = { path = "../xdb-engine", features = ["xdb"], optional = true }
 rfb-codec = { path = "../rfb-codec" }
 rfb-engine = { path = "../rfb-engine" }

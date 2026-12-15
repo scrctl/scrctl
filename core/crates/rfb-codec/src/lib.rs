@@ -52,7 +52,11 @@ pub fn copy_region_from(framebuffer: &Framebuffer, rect: Rect) -> Option<Vec<u8>
     Some(out)
 }
 
-pub fn copy_region_scaled_from(framebuffer: &Framebuffer, rect: Rect, scale: u16) -> Option<Vec<u8>> {
+pub fn copy_region_scaled_from(
+    framebuffer: &Framebuffer,
+    rect: Rect,
+    scale: u16,
+) -> Option<Vec<u8>> {
     if scale <= 1 {
         return copy_region_from(framebuffer, rect);
     }
