@@ -2093,7 +2093,13 @@ async fn reader_task<R>(
                         let queued = transport.pending_tcp_bytes().unwrap_or_default();
                         let waiting = EVENT_CHANNEL_CAPACITY - events.capacity();
                         let mut requests = frame_requests.lock().await;
-                        if !apple_backlog.sample(queued, waiting, requests.apple_draining) {
+                        if !apple_backlog.observe(
+                            tokio::time::Instant::now(),
+                            bytes_read.load(Ordering::Relaxed),
+                            queued,
+                            waiting,
+                            requests.apple_draining,
+                        ) {
                             continue;
                         }
                         if automatic.is_enabled() {

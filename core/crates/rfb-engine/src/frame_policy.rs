@@ -18,20 +18,86 @@ const TRANSFER_RETRY_HOLD: Duration = Duration::from_secs(30);
 // consist almost entirely of small refinements. Ignore short network bursts.
 pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_millis(100);
 const HIGH_WATER: u64 = 256 * 1024;
-const LOW_WATER: u64 = 64 * 1024;
+const LOW_WATER: u64 = HIGH_WATER / 4;
+const MIN_HIGH_WATER: u64 = 96 * 1024;
+const MAX_HIGH_WATER: u64 = 512 * 1024;
+
+// Amount the single read/decode loop actually consumed in 80 ms, not the
+// link capacity. Keep a hard byte limit even for very fast local links.
+#[derive(Default)]
+struct DrainBudget {
+    last: Option<(Instant, u64)>,
+    smoothed: u64,
+    samples: u8,
+}
+
+impl DrainBudget {
+    fn update(&mut self, now: Instant, total: u64, queued: u64) {
+        let Some((then, before)) = self.last.replace((now, total)) else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(then);
+        let bytes = total.saturating_sub(before);
+        if elapsed > MAX_ACTIVE_GAP || total < before || (queued == 0 && bytes < 1024) {
+            // A static desktop or a new stream provides no rate evidence.
+            self.samples = 0;
+            return;
+        }
+        if elapsed < BACKLOG_INTERVAL / 2 {
+            // A late tick can leave a very short sample. Accumulate it.
+            self.last = Some((then, before));
+            return;
+        }
+        let budget = bytes.saturating_mul(80) / elapsed.as_millis() as u64;
+        let budget = budget.min(MAX_HIGH_WATER * 2);
+        self.smoothed = if self.samples == 0 {
+            budget
+        } else {
+            (3 * self.smoothed + budget) / 4
+        };
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn high_water(&self) -> u64 {
+        if self.samples < 3 {
+            HIGH_WATER
+        } else {
+            self.smoothed.clamp(MIN_HIGH_WATER, MAX_HIGH_WATER)
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct AppleBacklog {
+    budget: DrainBudget,
     previous: u64,
     high_samples: u8,
     low_samples: u8,
 }
 
 impl AppleBacklog {
-    pub(crate) fn sample(&mut self, queued: u64, waiting_events: usize, paused: bool) -> bool {
+    pub(crate) fn observe(
+        &mut self,
+        now: Instant,
+        total: u64,
+        queued: u64,
+        waiting_events: usize,
+        paused: bool,
+    ) -> bool {
+        if paused {
+            // Do not learn a lower rate from our own stop command.
+            self.budget.last = None;
+        } else {
+            self.budget.update(now, total, queued);
+        }
+        self.sample(queued, waiting_events, paused)
+    }
+
+    fn sample(&mut self, queued: u64, waiting_events: usize, paused: bool) -> bool {
+        let high = self.budget.high_water();
         if paused {
             self.high_samples = 0;
-            self.low_samples = if queued <= LOW_WATER && waiting_events <= 1 {
+            self.low_samples = if queued <= LOW_WATER.min(high / 4) && waiting_events <= 1 {
                 self.low_samples.saturating_add(1)
             } else {
                 0
@@ -40,7 +106,7 @@ impl AppleBacklog {
         }
 
         self.low_samples = 0;
-        self.high_samples = if queued >= HIGH_WATER || waiting_events >= 4 {
+        self.high_samples = if queued >= high || waiting_events >= 4 {
             self.high_samples.saturating_add(1)
         } else {
             0
@@ -48,7 +114,9 @@ impl AppleBacklog {
         // Give a shrinking queue longer to clear on its own.
         let required = if queued < self.previous && waiting_events < 4 {
             6
-        } else if self.previous >= HIGH_WATER && queued >= 2 * HIGH_WATER && queued > self.previous
+        } else if self.previous >= high
+            && queued >= (2 * high).min(MAX_HIGH_WATER)
+            && queued > self.previous
         {
             // Already growing through half a MiB. A further 100 ms of live
             // traffic would be added to everything still in flight.
@@ -193,6 +261,84 @@ mod tests {
         assert!(!queue.sample(0, 0, true));
         assert!(queue.sample(0, 0, true));
         assert!(!queue.sample(HIGH_WATER * 4, 0, false));
+    }
+
+    #[test]
+    fn same_unread_bytes_only_pause_a_slow_consumer() {
+        let now = Instant::now();
+        for (step, expected, pressure) in [
+            (100 * 1024, MIN_HIGH_WATER, true),
+            (400 * 1024, 320 * 1024, false),
+            (900 * 1024, MAX_HIGH_WATER, false),
+        ] {
+            let mut queue = AppleBacklog::default();
+            for n in 0..=3 {
+                assert!(!queue.observe(
+                    now + BACKLOG_INTERVAL * n,
+                    u64::from(n) * step,
+                    0,
+                    0,
+                    false
+                ));
+            }
+            assert_eq!(queue.budget.high_water(), expected);
+            for n in 4..=6 {
+                assert_eq!(
+                    queue.observe(
+                        now + BACKLOG_INTERVAL * n,
+                        u64::from(n) * step,
+                        160 * 1024,
+                        0,
+                        false
+                    ),
+                    n == 6 && pressure
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drain_budget_ignores_jitter_and_expires_idle_windows() {
+        let start = Instant::now();
+        let mut b = DrainBudget::default();
+        b.update(start, 0, 0);
+        b.update(start + Duration::from_millis(10), 300_000, 0);
+        for n in 1..=3 {
+            b.update(start + BACKLOG_INTERVAL * n, u64::from(n) * 500_000, 0);
+        }
+        assert_eq!(b.high_water(), 400_000);
+        b.update(start + BACKLOG_INTERVAL * 4, 1_500_000, 0);
+        assert_eq!(b.high_water(), HIGH_WATER);
+        for n in 5..=7 {
+            b.update(start + BACKLOG_INTERVAL * n, 1_500_000, HIGH_WATER);
+        }
+        assert_eq!(b.high_water(), MIN_HIGH_WATER);
+        b.update(start + Duration::from_secs(2), 2_000_000, HIGH_WATER);
+        assert_eq!(b.high_water(), HIGH_WATER);
+    }
+
+    #[test]
+    fn adaptive_watermarks_keep_event_pressure_and_resume_hysteresis() {
+        let now = Instant::now();
+        let mut q = AppleBacklog::default();
+        for n in 0..=3 {
+            q.observe(
+                now + BACKLOG_INTERVAL * n,
+                u64::from(n) * 20_000,
+                0,
+                0,
+                false,
+            );
+        }
+        for i in 1..=3 {
+            assert_eq!(q.sample(0, 4, false), i == 3);
+        }
+        for n in 4..=6 {
+            assert!(!q.observe(now + BACKLOG_INTERVAL * n, 60_000, 32 * 1024, 0, true));
+        }
+        assert!(!q.sample(0, 0, true));
+        assert!(q.sample(0, 0, true));
+        assert_eq!(q.budget.high_water(), MIN_HIGH_WATER);
     }
 
     #[test]
