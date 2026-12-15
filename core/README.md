@@ -350,10 +350,49 @@ parameters from a successful authorized session.
 The AVConference HEVC packet parser (`0x1C0B50948`, called by video
 frame assembly) handles NAL aggregation and fragmentation. The
 Remote Desktop session's payload options and parameter-set delivery
-still need confirmation. The binary-plist offer and answer schema,
-virtual-display configuration and media startup remain outside the
-current connection path. Keep standard as the default and open a fresh
-standard connection on explicit retry.
+still need confirmation.
+
+#### Single-display development checkpoint, 2026-12-15
+
+With the native Screen Sharing app on macOS 27.2.1 (M2 Max) and an M2
+target running 27.0 on the same LAN, the single-display session reached
+3840×2160. The viewer reported 316-byte audio and 461-byte video answers
+and a first video frame about 206 ms after the media answer. This interval
+excludes login and does not measure input latency or presentation time.
+UDP 5900 and 5901 were active. Reconnecting in Standard restored the
+target's 2560×1600 internal display. This baseline used Apple's viewer.
+
+The experimental Core path uses `AppleMediaStartup::connect` to register
+a bounded inbox before starting the RFB reader. For callers that already
+have the negotiated prerequisites and an offer, `start` consumes the
+notification, reserves both UDP ports before the write and waits for a
+single-video answer under one deadline. Reader exit closes the inbox.
+A loopback fixture lets a complete framebuffer update pass after the
+notification before attempting startup. It also checks the offer bytes,
+port ownership, refusal, invalid messages, timeout and disconnect.
+
+`AppleVideoStream` takes a connected socket and a configured receive
+context. It authenticates before buffering, bounds RTP reordering by
+the replay window and a caller-selected deadline, and preserves sequence
+gaps. Synthetic UDP tests cover corruption, duplicates, sequence ordering
+and release on silence. Run `cargo test --locked -p rfb-engine -p rfb-proto`
+from the core directory.
+
+The macOS canvas can derive a VideoToolbox format from in-band HEVC
+VPS/SPS/PPS and reconfigure on a random-access picture. Canvas XCTest
+fixtures cover fragmentation, damage and Metal readback at two sizes.
+On the M2 target, separate synthetic 3840×2160 8-bit 4:2:0 and 4:4:4
+red stills both reported hardware decoding through VideoToolbox. Untagged
+stills produced BGRA (0,24,255,255). With the source's SMPTE 170M
+matrix, primaries and transfer tagged, the corners and center read
+(0,0,254,255). Check color metadata on a real stream before choosing
+any fallback. These tests establish neither sustained frame rate nor
+compatibility with Apple's negotiated video stream.
+
+Still pending are virtual-display setup, creating and validating the
+AVConference binary-plist parameters, and feeding the negotiated stream
+through the GUI session bridge. Standard remains the default. No new
+capability is advertised by the ordinary RFB client.
 
 For acceptance, run native High Performance, Scrctl High Performance and
 Scrctl Standard sequentially with the same target, resolution, source
