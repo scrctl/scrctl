@@ -119,6 +119,11 @@ impl IosSession {
         self.with_session(|session| session.touch(x, y, down))
     }
 
+    /// Forward a stable contact slot for the lifetime of each gesture.
+    pub fn touch_contact(&self, contact: u8, x: f64, y: f64, down: bool) -> Result<(), IosError> {
+        self.with_session(|session| session.touch_contact(contact, x, y, down))
+    }
+
     pub fn keyboard(&self, usages: Vec<u16>) -> Result<(), IosError> {
         self.with_session(|session| session.keyboard(&usages))
     }
