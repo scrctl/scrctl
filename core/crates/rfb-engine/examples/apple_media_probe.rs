@@ -59,6 +59,35 @@ impl Drop for Helper {
     }
 }
 
+/// One pending PLI across a burst. A second loss after a successful
+/// refresh may still be inside the previous 250 ms pacing interval.
+struct PictureLossPacer {
+    next: Instant,
+    pending: bool,
+}
+
+impl PictureLossPacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            pending: false,
+        }
+    }
+
+    fn request(&mut self) {
+        self.pending = true;
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        if !self.pending || now < self.next {
+            return false;
+        }
+        self.pending = false;
+        self.next = now + Duration::from_millis(250);
+        true
+    }
+}
+
 enum PathMedia {
     Datagram(rfb_engine::apple_media::AppleMediaSockets),
     #[cfg(unix)]
@@ -197,7 +226,7 @@ async fn exchange(
     let mut control = conn.control;
     let mut control_open = true;
     let mut held = input::Held::default();
-    let mut next_feedback = Instant::now();
+    let mut pacing = PictureLossPacer::new(Instant::now());
     let mut commands = if canvas {
         Some(input::listen(std::io::stdin(), interactive))
     } else if playback && feedback_pipe.is_some() {
@@ -216,8 +245,28 @@ async fn exchange(
         {
             break;
         }
+        if pacing.take_due(Instant::now()) {
+            use tokio::io::AsyncWriteExt;
+            let packet = feedback.picture_loss().ok_or("exhausted feedback index")?;
+            let send = async {
+                if let Some(pipe) = feedback_pipe.as_mut() {
+                    pipe.write_all(&packet).await
+                } else {
+                    stream.send_feedback(&packet).await
+                }
+            };
+            if !matches!(timeout(Duration::from_millis(250), send).await, Ok(Ok(()))) {
+                break;
+            }
+            if playback && !canvas {
+                eprintln!("playback sent PLI");
+            }
+        }
         tokio::select! {
             _ = tokio::time::sleep_until(deadline), if limited => break,
+            // Wake even when the server has gone idle. Never sleep in
+            // the input branch: button releases and video must still flow.
+            _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
             result = stream.recv() => match result {
                 Ok(AuthenticatedVideoPacket::Rtp(payload)) => {
                     rtp += 1;
@@ -242,22 +291,7 @@ async fn exchange(
                     continue;
                 };
                 if command == input::Input::PictureLoss {
-                    use tokio::io::AsyncWriteExt;
-
-                    if Instant::now() < next_feedback { continue; }
-                    next_feedback = Instant::now() + Duration::from_millis(250);
-                    let packet = feedback.picture_loss().ok_or("exhausted feedback index")?;
-                    let send = async {
-                        if let Some(pipe) = feedback_pipe.as_mut() {
-                            pipe.write_all(&packet).await
-                        } else {
-                            stream.send_feedback(&packet).await
-                        }
-                    };
-                    if !matches!(timeout(Duration::from_millis(250), send).await, Ok(Ok(()))) {
-                        break;
-                    }
-                    if playback && !canvas { eprintln!("playback sent PLI"); }
+                    pacing.request();
                 } else if held.send(&conn.session, command).await.is_err() { break; }
             },
             message = control.recv(), if control_open => {
@@ -550,6 +584,29 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn second_loss_inside_cooldown_is_coalesced_not_dropped() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pacing = PictureLossPacer::new(start);
+        assert!(!pacing.take_due(start));
+        pacing.request();
+        assert!(pacing.take_due(start));
+        // Reproduce the 4K foreground trace. The first picture recovered
+        // at 69 ms and a new loss occurred at 184 ms.
+        pacing.request();
+        assert!(!pacing.take_due(at(184)));
+        pacing.request();
+        assert!(!pacing.take_due(at(249)));
+        assert!(pacing.take_due(at(250)));
+        assert!(!pacing.take_due(at(500)));
+        pacing.request();
+        assert!(pacing.take_due(at(900)));
+        pacing.request();
+        assert!(!pacing.take_due(at(901)));
+        assert!(pacing.take_due(at(1150)));
+    }
+
     #[test]
     fn account_paths_are_explicit_and_loopback_only() {
         for host in ["localhost", "192.0.2.1", "::1"] {
