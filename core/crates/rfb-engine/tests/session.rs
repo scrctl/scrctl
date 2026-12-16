@@ -3201,3 +3201,89 @@ async fn extended_clipboard_peek_and_direct_provide() {
         Event::Bell
     );
 }
+
+#[cfg(feature = "portable-media")]
+#[tokio::test]
+async fn sdr_session_validates_layout_and_starts_fresh_feedback() {
+    use rfb_engine::apple_media::StartupError;
+    use rfb_engine::apple_media::sdr::Layout;
+    fn description(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(data).unwrap();
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "avcMediaStreamNegotiatorMediaBlob".into(),
+            plist::Value::Data(z.finish().unwrap()),
+        );
+        let mut out = Vec::new();
+        plist::Value::Dictionary(dict)
+            .to_writer_binary(&mut out)
+            .unwrap();
+        out
+    }
+    let mut last_id = None;
+    for (layout, strips, accepted) in [
+        (Layout::Single, 1, true),
+        (Layout::FourStrips, 4, true),
+        (Layout::FourStrips, 1, false),
+    ] {
+        let (startup, mut server) = media_fixture().await;
+        let ports = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [a, v] = ports.each_ref().map(|s| s.local_addr().unwrap().port());
+        let mut notice = [0; 36];
+        notice[..4].copy_from_slice(&[0, 1, 0, 1]);
+        notice[8..10].copy_from_slice(&a.to_be_bytes());
+        notice[14..16].copy_from_slice(&v.to_be_bytes());
+        drop(ports);
+        let (result, id) = timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                async {
+                    let ready = startup.prepare().await.unwrap();
+                    ready.negotiate_sdr(layout).await
+                },
+                async {
+                    server
+                        .write_all(&apple_media_update(&notice))
+                        .await
+                        .unwrap();
+                    let mut prefix = [0; 4];
+                    server.read_exact(&mut prefix).await.unwrap();
+                    let size = u16::from_be_bytes([prefix[2], prefix[3]]);
+                    let mut offer = vec![0; usize::from(size)];
+                    server.read_exact(&mut offer).await.unwrap();
+                    assert!(size > 216);
+                    let id: [u8; 16] = offer[16..32].try_into().unwrap();
+                    assert_eq!(id[6] >> 4, 4);
+                    let audio = description(&[26, 2, 8, 99]);
+                    let video = description(&[42, 10, 8, 7, 48, strips, 26, 4, 8, 100, 32, 14]);
+                    let mut answer = vec![0; 18];
+                    answer[..4].copy_from_slice(&[0, 2, 0, 2]);
+                    answer[8..10].copy_from_slice(&(audio.len() as u16).to_be_bytes());
+                    answer[10..12].copy_from_slice(&(video.len() as u16).to_be_bytes());
+                    answer.extend(audio);
+                    answer.extend(video);
+                    server
+                        .write_all(&apple_media_update(&answer))
+                        .await
+                        .unwrap();
+                    id
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_ne!(last_id.replace(id), Some(id));
+        if accepted {
+            let mut sdr = result.unwrap();
+            assert_eq!(sdr.video.layout, layout);
+            assert_eq!(sdr.video.remote_ssrc, 7);
+            let pli = sdr.feedback.picture_loss().unwrap();
+            assert_eq!(&pli[..4], &[0x81, 206, 0, 2]);
+            assert_eq!(&pli[4..8], &sdr.video.local_ssrc.to_be_bytes());
+            assert_ne!(pli, sdr.feedback.picture_loss().unwrap());
+        } else {
+            assert!(matches!(result, Err(StartupError::InvalidControl)));
+        }
+    }
+}

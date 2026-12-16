@@ -11,25 +11,13 @@ use plist::{Dictionary, Value};
 const BLOB: &str = "avcMediaStreamNegotiatorMediaBlob";
 const MAX_BLOB: u64 = 16384;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
-    Single,
-    FourStrips,
-}
+pub use super::sdr::{Layout, VideoParameters};
 
 pub struct Negotiation {
     pub audio: Vec<u8>,
     pub video: Vec<u8>,
     local_video: u32,
     layout: Layout,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct VideoParameters {
-    pub local_ssrc: u32,
-    pub remote_ssrc: u32,
-    pub payload_type: u8,
-    pub layout: Layout,
 }
 
 #[derive(Default)]

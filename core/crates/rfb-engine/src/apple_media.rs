@@ -13,6 +13,7 @@ use crate::session::{Event, Session, SessionConfig, SessionError};
 #[cfg(feature = "portable-media")]
 pub mod negotiation;
 pub(crate) mod record;
+pub mod sdr;
 mod srtp;
 mod video;
 

@@ -7,14 +7,14 @@ mod input;
 #[cfg(unix)]
 #[path = "apple_media_probe/lan.rs"]
 mod lan;
+use rfb_engine::apple_media::sdr::{Layout, SdrSession};
 use rfb_engine::apple_media::{
-    AppleMediaReady, AppleMediaStartup, AppleVideoReceiver, AppleVideoStream,
-    AuthenticatedVideoPacket,
+    AppleMediaReady, AppleMediaStartup, AppleVideoStream, AuthenticatedVideoPacket,
 };
 use rfb_engine::handshake::MacSessionChoice;
 use rfb_engine::session::{Event, SessionConfig};
 use rfb_proto::apple_display::{DisplayMode, SingleSdrDisplay};
-use rfb_proto::apple_media::{KEY_RECORD_LEN, MediaControl, MediaOffer, SingleVideoConfiguration};
+use rfb_proto::apple_media::MediaControl;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(not(feature = "portable-media"))]
 fn read_blob(source: &mut impl Read) -> Result<Vec<u8>> {
     let mut length = [0; 2];
     source.read_exact(&mut length)?;
@@ -101,11 +102,48 @@ struct Viewer<'a> {
     interactive: Option<(u16, u16)>,
 }
 
+#[cfg(not(feature = "portable-media"))]
+async fn reference_sdr(
+    ready: AppleMediaReady<PathMedia>,
+    tiled: bool,
+) -> Result<SdrSession<PathMedia>> {
+    use rfb_engine::apple_media::sdr::VideoParameters;
+    let mut helper = Helper::start("negotiate", &[if tiled { "--tiles" } else { "--pipe" }])?;
+    let source = helper.0.stdout.as_mut().ok_or("negotiator output")?;
+    let audio = read_blob(source)?;
+    let video = read_blob(source)?;
+    let configured = ready
+        .configure_sdr(&audio, &video, |answer| {
+            let mut sink = helper.0.stdin.take()?;
+            write_blob(&mut sink, &answer.audio).ok()?;
+            write_blob(&mut sink, &answer.video).ok()?;
+            drop(sink);
+            let mut meta = [0; 5];
+            let mut sender = [0; 4];
+            let mut reply = helper.0.stdout.take()?;
+            reply.read_exact(&mut meta).ok()?;
+            reply.read_exact(&mut sender).ok()?;
+            if !helper.0.wait().ok()?.success() || (meta[4] & 128 != 0) != tiled {
+                return None;
+            }
+            Some(VideoParameters {
+                remote_ssrc: u32::from_be_bytes(meta[..4].try_into().ok()?),
+                local_ssrc: u32::from_be_bytes(sender),
+                payload_type: meta[4] & 127,
+                layout: if tiled {
+                    Layout::FourStrips
+                } else {
+                    Layout::Single
+                },
+            })
+        })
+        .await;
+    configured.map_err(|e| format!("configuration: {e:?}").into())
+}
+
 async fn exchange(
     ready: AppleMediaReady<PathMedia>,
-    mut helper: Helper,
-    audio: &[u8],
-    video: &[u8],
+    tiled: bool,
     viewer: Viewer<'_>,
 ) -> Result<()> {
     let Viewer {
@@ -120,28 +158,25 @@ async fn exchange(
     } else {
         Some(Helper::start("first-frame", args)?)
     };
-    let mut random = std::fs::File::open("/dev/urandom")?;
-    let mut keys = Zeroizing::new([[[0u8; KEY_RECORD_LEN]; 2]; 2]);
-    random.read_exact(keys.as_flattened_mut().as_flattened_mut())?;
-    let mut id = [0; 16];
-    random.read_exact(&mut id)?;
-    id[6] = (id[6] & 15) | 0x40;
-    id[8] = (id[8] & 63) | 0x80;
-    let offer = SingleVideoConfiguration {
-        session_id: id,
-        flags: 1,
-        audio: MediaOffer {
-            key_records: &keys[0],
-            parameters: audio,
-        },
-        video: MediaOffer {
-            key_records: &keys[1],
-            parameters: video,
-        },
-    };
-    let conn = timeout(Duration::from_secs(10), ready.configure(&offer))
-        .await?
-        .map_err(|e| format!("configuration: {e:?}"))?;
+    #[cfg(feature = "portable-media")]
+    let configured = timeout(
+        Duration::from_secs(10),
+        ready.negotiate_sdr(if tiled {
+            Layout::FourStrips
+        } else {
+            Layout::Single
+        }),
+    )
+    .await?
+    .map_err(|e| format!("configuration: {e:?}"))?;
+    #[cfg(not(feature = "portable-media"))]
+    let configured = timeout(Duration::from_secs(10), reference_sdr(ready, tiled)).await??;
+    let SdrSession {
+        connection: conn,
+        video,
+        receiver,
+        mut feedback,
+    } = configured;
     let start = Instant::now();
     eprintln!(
         "media answer flags={} audio={} video={}",
@@ -149,23 +184,9 @@ async fn exchange(
         conn.answer.audio.len(),
         conn.answer.video.len()
     );
-    let mut sink = helper.0.stdin.take().ok_or("negotiator input")?;
-    write_blob(&mut sink, &conn.answer.audio)?;
-    write_blob(&mut sink, &conn.answer.video)?;
-    drop(sink);
     let mut meta = [0; 5];
-    let mut sender = [0; 4];
-    let mut reply = helper.0.stdout.take().ok_or("negotiator output")?;
-    reply.read_exact(&mut meta)?;
-    reply.read_exact(&mut sender)?;
-    if !helper.0.wait()?.success() {
-        return Err("negotiator failed".into());
-    }
-    let ssrc = u32::from_be_bytes(meta[..4].try_into()?);
-    // The high bit is reserved in this private pipe for four-strip HEVC.
-    let tiled = meta[4] & 128 != 0;
-    let pt = meta[4] & 127;
-
+    meta[..4].copy_from_slice(&video.remote_ssrc.to_be_bytes());
+    meta[4] = video.payload_type | if tiled { 128 } else { 0 };
     let mut output: Box<dyn Write> = if let Some(decoder) = &mut decoder {
         Box::new(decoder.0.stdin.take().ok_or("decoder input")?)
     } else {
@@ -173,22 +194,6 @@ async fn exchange(
     };
     output.write_all(&meta)?;
     output.flush()?;
-    // The second record is server-to-viewer on the tested 27.0 host.
-    // Only forward authenticated media from the negotiated video source.
-    let record = &keys[1][1];
-    let receiver =
-        AppleVideoReceiver::new(ssrc, pt, record[..32].try_into()?, record[32..].try_into()?)
-            .ok_or("unsupported RTP configuration")?;
-    // First video record is the viewer-to-server direction.
-    let outbound = &keys[1][0];
-    let mut feedback = rfb_engine::apple_media::VideoFeedback::new(
-        u32::from_be_bytes(sender),
-        ssrc,
-        outbound[..32].try_into()?,
-        outbound[32..].try_into()?,
-    )
-    .ok_or("invalid feedback SSRC")?;
-    drop(keys);
     let wait = Duration::from_millis(12);
     let mut feedback_pipe: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = None;
     let mut stream = match conn.sockets {
@@ -557,20 +562,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let tiled = remote && size == "4k";
-    let mut helper = Helper::start("negotiate", &[if tiled { "--tiles" } else { "--pipe" }])?;
-    let source = helper.0.stdout.as_mut().ok_or("negotiator output")?;
-    let audio = read_blob(source)?;
-    let video = read_blob(source)?;
-    eprintln!(
-        "sending AVConference offers audio={} video={}",
-        audio.len(),
-        video.len()
-    );
     exchange(
         ready,
-        helper,
-        &audio,
-        &video,
+        tiled,
         Viewer {
             playback: remote || mode == Mode::AccountPlayback,
             canvas,

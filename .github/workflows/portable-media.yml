@@ -45,7 +45,7 @@ jobs:
           export CC_aarch64_linux_android="$tools/aarch64-linux-android26-clang"
           export AR_aarch64_linux_android="$tools/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-          cargo build --locked --release -p rfb-engine --features portable-media --target aarch64-linux-android --example portable_negotiate
+          cargo build --locked --release -p rfb-engine --features portable-media --target aarch64-linux-android --example portable_negotiate --example apple_media_probe
           "$tools/llvm-strip" target/aarch64-linux-android/release/examples/portable_negotiate
       - uses: actions/upload-artifact@v4
         with:
