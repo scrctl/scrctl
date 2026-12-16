@@ -33,5 +33,8 @@ zeroize = "1"
 [target.'cfg(target_vendor = "apple")'.dependencies]
 spice-apple-video = { path = "../spice-apple-video" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+spice-android-video = { path = "../spice-android-video" }
+
 [lints.rust]
 unsafe_code = "forbid"

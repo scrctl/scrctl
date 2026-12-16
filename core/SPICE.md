@@ -106,13 +106,21 @@ including an initial gap. Cached masks and unsupported surface formats
 can still end a session.
 
 All platforms negotiate MJPEG, with per-stream tables, size changes and
-clip lists. Apple builds also advertise H.264 and put it first when the
-server accepts codec preferences. The server still selects the encoder.
-VideoToolbox consumes Annex B access units, retaining reference pictures
-even for hidden frames. Each display channel permits up to four H.264
-sessions. Actual hardware use depends on the device and bitstream.
-Set `SCRCTL_SPICE_VIDEO_TRACE=1` to report the selected VideoToolbox
-hardware status (yes, no or unknown) and size once per decoder session.
+clip lists. Apple and compatible Android devices also advertise H.264
+and put it first when the server accepts codec preferences. The server
+selects the encoder. Each display channel permits up to four H.264
+sessions. Both decoders consume Annex B access units and keep decoding
+hidden reference pictures. Hardware use depends on the device and stream.
+
+On Apple, set `SCRCTL_SPICE_VIDEO_TRACE=1` to report VideoToolbox hardware
+status (yes, no or unknown) and size once per decoder session. On Android,
+a one-time MediaCodec probe decodes a local 320x240 red IDR and checks its
+colour. If it fails, the client only offers MJPEG. A failure after stream
+selection does not renegotiate the codec mid-session. On API 28 and later
+the Android log tag `ScrctlSpice` reports the codec component when available.
+Linear planar and semiplanar YUV420 are converted to BGRA on the CPU, using
+NEON on arm64. Vendor-specific tiled layouts are rejected.
+
 The decoded BGRA frame still passes through host memory. Unscaled video
 copies only visible row spans. There is no audio/video clock synchronization.
 
@@ -516,11 +524,18 @@ delivered CANCELLED after 17,933,664 bytes. A third file of 4,099 bytes
 passed validation in the same session. The receiver validated in memory,
 so this does not check filesystem cleanup in the Windows guest agent.
 
+A TLS test server offering 1920x1080 H.264 confirmed VideoToolbox hardware
+decoding in macOS build 452. On a Xiaomi 13 Ultra, the Android Core client
+preferred H.264 over MJPEG and selected `c2.qti.avc.decoder`. With a 60-frame
+clip looped at 15 fps, all 65 sampled framebuffer hashes matched standalone
+decoding in sequence. This checks Core delivery, not screen presentation
+or encoder selection by a production PVE host.
+
 ## Remaining integration work
 
 - Check mobile window following, direct PVE login on mobile and
   reconnect after expiry on a live PVE server. The one-retry rule has GUI unit tests.
 - Track SSH, drag and clipboard file workflows in the [file transfer roadmap](../docs/ROADMAP.md).
 - Check audible output on mobile and guest-specific partial file cleanup.
-- Check live H.264 server selection, hardware usage and latency, and
-  evaluate Android video decoding on representative devices.
+- Check production SPICE encoder selection, end-to-end video latency,
+  Android GUI presentation and additional Android codec implementations.

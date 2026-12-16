@@ -11,6 +11,18 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use zeroize::Zeroizing;
 
+fn display_caps(avc: bool) -> u32 {
+    // Sized streams, monitors, LZ4, preferred compression and multi-codec MJPEG.
+    let base = 1 | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9);
+    if avc { base | (1 << 11) } else { base }
+}
+
+#[test]
+fn avc_is_optional_and_mjpeg_always_available() {
+    assert_eq!(display_caps(true) ^ display_caps(false), 1 << 11);
+    assert_ne!(display_caps(false) & (1 << 9), 0);
+}
+
 pub(crate) struct Endpoint {
     host: String,
     port: u16,
@@ -83,21 +95,18 @@ impl Endpoint {
         req.extend([kind, id]);
         // common: explicit auth selection, SPICE ticket and mini headers.
         // display: monitor configuration and preferred compression.
+        // Probe off the async runtime once. A failed or unsupported device
+        // must not offer H.264 or send a preferred-codec request for it.
+        #[cfg(target_os = "android")]
+        let avc = kind == 2
+            && tokio::task::spawn_blocking(spice_android_video::available)
+                .await
+                .unwrap_or(false);
+        #[cfg(not(target_os = "android"))]
+        let avc = kind == 2 && cfg!(target_vendor = "apple");
         let caps = match kind {
             1 => 1 << 2, // SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS
-            // Sized streams, monitors, LZ4, preferred compression and multi-codec MJPEG.
-            2 => {
-                1 | (1 << 1)
-                    | (1 << 5)
-                    | (1 << 6)
-                    | (1 << 8)
-                    | (1 << 9)
-                    | if cfg!(target_vendor = "apple") {
-                        1 << 11
-                    } else {
-                        0
-                    }
-            }
+            2 => display_caps(avc),
             _ => 0,
         };
         for value in [1u32, 1, 18, 11, caps] {
@@ -158,6 +167,7 @@ impl Endpoint {
             io,
             writer: Writer(Arc::new(tokio::sync::Mutex::new(writer))),
             peer_caps,
+            avc,
             window: 0,
             left: 0,
             kind,
@@ -169,6 +179,7 @@ pub(crate) struct Channel {
     io: tokio::io::ReadHalf<TlsStream<TcpStream>>,
     pub writer: Writer,
     pub peer_caps: u32,
+    pub avc: bool,
     window: u32,
     left: u32,
     kind: u8,

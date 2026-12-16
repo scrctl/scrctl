@@ -92,7 +92,7 @@ async fn attach_display(ep: &Endpoint, session: u32, channel: u8) -> Result<Chan
     }
     // Only servers with PREF_VIDEO_CODEC_TYPE know the preference message.
     // Count, H.264, MJPEG. The server decides which available encoder to run.
-    if cfg!(target_vendor = "apple") && display.peer_caps & (1 << 12) != 0 {
+    if display.avc && display.peer_caps & (1 << 12) != 0 {
         display.send(105, &[2, 3, 1]).await?;
     }
     let mut init = [0u8; 14];
@@ -311,6 +311,8 @@ impl Session {
                         changes.display(&events)?;
                         events
                     };
+                    #[cfg(target_os = "android")]
+                    let video_frame = matches!(kind, 123 | 316) && !events.is_empty();
                     for event in events {
                         // Surface destruction precedes recreation. Zero is not
                         // a valid desktop geometry for the native renderers.
@@ -318,6 +320,13 @@ impl Session {
                             continue;
                         }
                         emit(&outgoing, event).await?;
+                    }
+                    #[cfg(target_os = "android")]
+                    if video_frame {
+                        // A Frame event references the latest surface. Give readers
+                        // a turn before decoding another buffered video packet.
+                        drop(_order);
+                        tokio::task::yield_now().await;
                     }
                 }
             });

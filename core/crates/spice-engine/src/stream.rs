@@ -7,6 +7,11 @@ use super::{
 };
 use std::collections::HashMap;
 
+#[cfg(target_os = "android")]
+use spice_android_video::Decoder as AvcDecoder;
+#[cfg(target_vendor = "apple")]
+use spice_apple_video::Decoder as AvcDecoder;
+
 const MJPEG: u8 = 1;
 const MAX_STREAMS: usize = 64;
 
@@ -22,8 +27,8 @@ struct Stream {
 
 enum Decoder {
     Mjpeg(Box<jpeg::Tables>),
-    #[cfg(target_vendor = "apple")]
-    H264(spice_apple_video::Decoder),
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    H264(AvcDecoder),
 }
 
 impl Decoder {
@@ -43,7 +48,7 @@ impl Decoder {
                     .transpose()
             }
             // Decode occluded reference pictures too. Only presentation is skipped.
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "android"))]
             Self::H264(decoder) => decoder
                 .decode(data, width, height)
                 .map_err(|_| Error::Protocol),
@@ -122,8 +127,12 @@ impl Streams {
                 clip: clip(b, 50, f)?,
                 decoder: match codec {
                     MJPEG => Decoder::Mjpeg(Box::default()),
-                    #[cfg(target_vendor = "apple")]
+                    #[cfg(any(target_vendor = "apple", target_os = "android"))]
                     3 => {
+                        #[cfg(target_os = "android")]
+                        if !spice_android_video::available() {
+                            return Err(Error::Unsupported(id));
+                        }
                         // Limit concurrent native sessions separately from lightweight MJPEG.
                         if self
                             .0
@@ -134,7 +143,7 @@ impl Streams {
                         {
                             return Err(Error::Unsupported(id));
                         }
-                        Decoder::H264(spice_apple_video::Decoder::new())
+                        Decoder::H264(AvcDecoder::new())
                     }
                     _ => return Err(Error::Unsupported(id)),
                 },
@@ -397,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "android"))]
     fn h264_negotiation_matches_decoder_and_damage() {
         let mut d = Display::default();
         d.message(314, &words(&[0, 64, 32, 32, 1])).unwrap();
@@ -419,6 +429,36 @@ mod tests {
             assert!(d.message(123, &data(3, frame)).is_err());
         }
     }
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_avc_negotiation_and_surface() {
+        let mut d = Display::default();
+        d.message(314, &words(&[0, 320, 240, 32, 1])).unwrap();
+        let mut msg = words(&[0, 3]);
+        msg.extend([1, 3]);
+        msg.extend([0; 8]);
+        msg.extend(words(&[320, 240, 320, 240, 0, 0, 240, 320]));
+        msg.push(0);
+        if !spice_android_video::available() {
+            assert!(matches!(d.message(122, &msg), Err(Error::Unsupported(122))));
+            return;
+        }
+        d.message(122, &msg).unwrap();
+        let frame = include_bytes!("../../spice-android-video/src/red-320x240.h264");
+        let damage = area(d.message(123, &data(3, frame)).unwrap(), 1);
+        assert_eq!((damage.width, damage.height), (320, 240));
+        assert!(
+            d.frame
+                .as_ref()
+                .unwrap()
+                .pixels()
+                .chunks_exact(4)
+                .all(|p| p[2] > 215 && p[1] < 40 && p[0] < 40 && p[3] == 255)
+        );
+        d.message(125, &3u32.to_le_bytes()).unwrap();
+        assert!(d.message(123, &data(3, frame)).is_err());
+    }
+
     #[test]
     fn rejects_bad_streams_without_painting_or_reusing_destroyed_state() {
         let mut d = display();
