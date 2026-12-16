@@ -1,4 +1,4 @@
-//! MJPEG runs in display-channel order. This client does not advertise
+//! Video decoding runs in display-channel order. This client does not advertise
 //! STREAM_REPORT and submits each decoded frame immediately, without an
 //! audio clock or an additional queue of decoded images.
 use super::{
@@ -17,7 +17,38 @@ struct Stream {
     top_down: bool,
     base: Geometry,
     clip: Clip,
-    tables: jpeg::Tables,
+    decoder: Decoder,
+}
+
+enum Decoder {
+    Mjpeg(Box<jpeg::Tables>),
+    #[cfg(target_vendor = "apple")]
+    H264(spice_apple_video::Decoder),
+}
+
+impl Decoder {
+    fn frame(
+        &mut self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        visible: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Mjpeg(tables) => {
+                // A fully occluded frame may redefine tables used next time.
+                let frame = tables.frame(data)?;
+                visible
+                    .then(|| jpeg::decode(&frame, width.into(), height.into()))
+                    .transpose()
+            }
+            // Decode occluded reference pictures too. Only presentation is skipped.
+            #[cfg(target_vendor = "apple")]
+            Self::H264(decoder) => decoder
+                .decode(data, width, height)
+                .map_err(|_| Error::Protocol),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +95,7 @@ impl Streams {
             }
             let flags = *b.get(8).ok_or(Error::Protocol)?;
             let codec = *b.get(9).ok_or(Error::Protocol)?;
-            if u32_at(b, 0)? != 0 || flags & !1 != 0 || codec != MJPEG {
+            if u32_at(b, 0)? != 0 || flags & !1 != 0 {
                 return Err(Error::Unsupported(id));
             }
             // stamp occupies bytes 10..18 in the packed wire structure.
@@ -89,7 +120,24 @@ impl Streams {
                     dst,
                 },
                 clip: clip(b, 50, f)?,
-                tables: jpeg::Tables::default(),
+                decoder: match codec {
+                    MJPEG => Decoder::Mjpeg(Box::default()),
+                    #[cfg(target_vendor = "apple")]
+                    3 => {
+                        // Limit concurrent native sessions separately from lightweight MJPEG.
+                        if self
+                            .0
+                            .values()
+                            .filter(|s| matches!(s.decoder, Decoder::H264(_)))
+                            .count()
+                            >= 4
+                        {
+                            return Err(Error::Unsupported(id));
+                        }
+                        Decoder::H264(spice_apple_video::Decoder::new())
+                    }
+                    _ => return Err(Error::Unsupported(id)),
+                },
             };
             self.0.insert(key, stream);
             return Ok(Vec::new());
@@ -136,10 +184,14 @@ impl Streams {
             dst,
         } = geometry;
         let clips = stream.clip.visible(dst, f.width(), f.height())?;
-        // A fully occluded frame may still redefine a table used next time.
-        let jpeg = stream.tables.frame(data)?;
+        let Some(pixels) = stream
+            .decoder
+            .frame(data, width, height, !clips.is_empty())?
+        else {
+            // A parameter-only access unit must not publish stale damage.
+            return Ok(Vec::new());
+        };
         if !clips.is_empty() {
-            let pixels = jpeg::decode(&jpeg, usize::from(width), usize::from(height))?;
             let image = Image {
                 width,
                 height,
@@ -276,6 +328,96 @@ mod tests {
         );
         let values = f.pixels().iter().step_by(4).copied().collect::<Vec<_>>();
         assert_eq!(values, [0, 200, 0, 150, 0, 50, 0, 0]);
+    }
+    #[test]
+    fn opaque_bgra_spans_respect_padding_flip_and_offset() {
+        let mut f = Framebuffer::new(4, 3);
+        let image = Image {
+            width: 3,
+            height: 2,
+            bytes: 4,
+            stride: 16,
+            flip: true,
+            alpha: false,
+            data: (0..8)
+                .flat_map(|n| [n, 42, 0, 255])
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let src = Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let dst = Rect { x: 1, y: 1, ..src };
+        draw::video(
+            &mut f,
+            image,
+            src,
+            dst,
+            &[Rect {
+                x: 2,
+                width: 1,
+                ..dst
+            }],
+        );
+        let mut expected = [0; 48];
+        expected[24..28].copy_from_slice(&[5, 42, 0, 255]);
+        expected[40..44].copy_from_slice(&[1, 42, 0, 255]);
+        assert_eq!(f.pixels(), expected);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn hidden_h264_reference_survives_until_visible_delta() {
+        let mut d = Display::default();
+        d.message(314, &words(&[0, 64, 48, 32, 1])).unwrap();
+        let mut msg = words(&[0, 6]);
+        msg.extend([1, 3]);
+        msg.extend([0; 8]);
+        msg.extend(words(&[64, 48, 64, 48, 0, 0, 48, 64]));
+        msg.extend([1, 0, 0, 0, 0]);
+        d.message(122, &msg).unwrap();
+        let key = include_bytes!("../../spice-apple-video/tests/data/ip-frame-0.h264");
+        let delta = include_bytes!("../../spice-apple-video/tests/data/ip-frame-1.h264");
+        assert!(d.message(123, &data(6, key)).unwrap().is_none());
+        assert!(d.frame.as_ref().unwrap().pixels().iter().all(|&v| v == 0));
+        d.message(124, &[6, 0, 0, 0, 0]).unwrap();
+        let damage = area(d.message(123, &data(6, delta)).unwrap(), 1);
+        assert_eq!((damage.width, damage.height), (64, 48));
+        assert!(
+            d.frame
+                .as_ref()
+                .unwrap()
+                .pixels()
+                .chunks_exact(4)
+                .all(|p| p[3] == 255)
+        );
+    }
+
+    #[test]
+    fn h264_negotiation_matches_decoder_and_damage() {
+        let mut d = Display::default();
+        d.message(314, &words(&[0, 64, 32, 32, 1])).unwrap();
+        let mut msg = words(&[0, 3]);
+        msg.extend([1, 3]);
+        msg.extend([0; 8]);
+        msg.extend(words(&[64, 32, 64, 32, 0, 0, 32, 64]));
+        msg.push(0);
+        #[cfg(not(target_vendor = "apple"))]
+        assert!(matches!(d.message(122, &msg), Err(Error::Unsupported(122))));
+        #[cfg(target_vendor = "apple")]
+        {
+            d.message(122, &msg).unwrap();
+            let frame = include_bytes!("../../spice-apple-video/tests/data/blue-64x32.h264");
+            let damage = area(d.message(123, &data(3, frame)).unwrap(), 1);
+            assert_eq!((damage.width, damage.height), (64, 32));
+            let pixels = d.frame.as_ref().unwrap().pixels();
+            assert!(pixels[0] > 180 && pixels[2] < 60 && pixels[3] == 255);
+            d.message(125, &3u32.to_le_bytes()).unwrap();
+            assert!(d.message(123, &data(3, frame)).is_err());
+        }
     }
     #[test]
     fn rejects_bad_streams_without_painting_or_reusing_destroyed_state() {

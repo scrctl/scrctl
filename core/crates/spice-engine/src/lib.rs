@@ -87,8 +87,13 @@ async fn attach(
 async fn attach_display(ep: &Endpoint, session: u32, channel: u8) -> Result<Channel> {
     let display = ep.link(session, 2, channel).await?;
     // AUTO_LZ lets the server choose between LZ and QUIC without a shared GLZ dictionary.
-    if display.compression {
+    if display.peer_caps & (1 << 6) != 0 {
         display.send(103, &[3]).await?;
+    }
+    // Only servers with PREF_VIDEO_CODEC_TYPE know the preference message.
+    // Count, H.264, MJPEG. The server decides which available encoder to run.
+    if cfg!(target_vendor = "apple") && display.peer_caps & (1 << 12) != 0 {
+        display.send(105, &[2, 3, 1]).await?;
     }
     let mut init = [0u8; 14];
     init[10..].copy_from_slice(&(1024 * 1024i32).to_le_bytes());

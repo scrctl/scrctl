@@ -59,6 +59,12 @@ jobs:
         # Make 生成器下，无数值的 --parallel 会传入无上限的 -j。
         run: cmake --build build --parallel ${{ matrix.build_jobs }}
 
+      - name: SPICE VideoToolbox 解码和显示回归
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --manifest-path core/Cargo.toml --locked -p spice-apple-video --test decode -- --nocapture
+          cargo test --manifest-path core/Cargo.toml --locked -p spice-engine --lib
+
       - name: 打包工具离线回归
         run: |
           python3 -m unittest discover -s tests -p 'test_*sources.py' -v

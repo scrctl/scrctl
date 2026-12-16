@@ -430,6 +430,22 @@ fn pixels<'a>(
 }
 
 pub(super) fn video(f: &mut Framebuffer, image: Image<'_>, src: Rect, dst: Rect, clips: &[Rect]) {
+    // Video decoders produce opaque BGRA, unlike general xRGB bitmaps.
+    // Unscaled frames can copy each visible span without rebuilding pixels.
+    if (src.width, src.height) == (dst.width, dst.height) {
+        debug_assert_eq!(image.bytes, 4);
+        let stride = usize::from(f.width()) * 4;
+        for area in clips {
+            let x = src.x + (area.x - dst.x);
+            let len = usize::from(area.width) * 4;
+            for y in area.y..area.y + area.height {
+                let start = usize::from(y) * stride + usize::from(area.x) * 4;
+                let data = image.row(x, src.y + (y - dst.y));
+                f.pixels_mut()[start..start + len].copy_from_slice(&data[..len]);
+            }
+        }
+        return;
+    }
     blit(
         f,
         Source::Pixels(image, src, true),

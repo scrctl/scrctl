@@ -85,8 +85,19 @@ impl Endpoint {
         // display: monitor configuration and preferred compression.
         let caps = match kind {
             1 => 1 << 2, // SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS
-            // Sized streams, monitors, LZ4, preferred compression and MJPEG only.
-            2 => 1 | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9),
+            // Sized streams, monitors, LZ4, preferred compression and multi-codec MJPEG.
+            2 => {
+                1 | (1 << 1)
+                    | (1 << 5)
+                    | (1 << 6)
+                    | (1 << 8)
+                    | (1 << 9)
+                    | if cfg!(target_vendor = "apple") {
+                        1 << 11
+                    } else {
+                        0
+                    }
+            }
             _ => 0,
         };
         for value in [1u32, 1, 18, 11, caps] {
@@ -122,7 +133,11 @@ impl Endpoint {
         if flags & 11 != 11 {
             return Err(Error::Version);
         }
-        let compression = specific > 0 && u32_at(&reply, offset + 4 * common)? & (1 << 6) != 0;
+        let peer_caps = if specific > 0 {
+            u32_at(&reply, offset + 4 * common)?
+        } else {
+            0
+        };
         // RSA-OAEP/SHA-1 is the SPICE ticket format inside the verified TLS tunnel.
         let key = RsaPublicKey::from_public_key_der(&reply[4..166]).map_err(|_| Error::Protocol)?;
         let encrypted = key
@@ -142,7 +157,7 @@ impl Endpoint {
         Ok(Channel {
             io,
             writer: Writer(Arc::new(tokio::sync::Mutex::new(writer))),
-            compression,
+            peer_caps,
             window: 0,
             left: 0,
             kind,
@@ -153,7 +168,7 @@ impl Endpoint {
 pub(crate) struct Channel {
     io: tokio::io::ReadHalf<TlsStream<TcpStream>>,
     pub writer: Writer,
-    pub compression: bool,
+    pub peer_caps: u32,
     window: u32,
     left: u32,
     kind: u8,
