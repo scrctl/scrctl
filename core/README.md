@@ -507,7 +507,7 @@ signalling to the server's loopback socket. An independent SSH process
 read the server's loopback media sockets and forwarded the original
 length-framed SRTP. Authentication, ordering, HEVC decode and Metal
 upload ran on the viewer. This requires SSH and Python 3 on the server.
-Native Apple direct LAN control encryption is still unverified.
+The later direct transport trial below did not use these relays.
 
 In direct UDP comparison runs at 720p, the first run completed. A repeat
 had four sequence discontinuities and only 464 uploads spanning 7.96 s
@@ -542,8 +542,8 @@ Reusing the connected receive socket reflected feedback back to the
 viewer on this host. The receiver invalidates broken references and
 waits for random access. A PLI is advisory. The development viewer
 limits each outage to three attempts, with a 500 ms retry interval.
-The probe independently rate limits requests to one per 250 ms. No
-feedback was added to the experimental direct UDP transport.
+The probe independently rate limits requests to one per 250 ms. This
+initial test predated feedback on the direct UDP transport.
 
 In two 30 s runs, three whole-strip omissions at 3840×2160 and three
 whole-picture omissions at 1920×1080 each triggered one PLI and
@@ -593,6 +593,28 @@ and queue depth or packet backlog where observable. Record missing
 measurements as unavailable. Check keyboard and pointer input, normal
 session teardown, blocked media UDP, reconnect, resolution changes and
 standard-mode regression.
+
+#### Explicit direct LAN account transport, December 16, 2026
+
+The development viewer can now opt in to encrypted Apple RFB 3.889
+control records for a personal session on a private IPv4 LAN. The
+[interoperability notes](https://github.com/renegadelink/iShareScreen/blob/main/docs/apple_vnc_rfc.md)
+guided the framing work. Independently checked type 30 on an M2 running
+macOS 27.0 with an M2 Max viewer on 27.2.1. The legacy handshake cannot
+authenticate the server. Use only on a trusted LAN. No guest mode,
+automatic downgrade or retry of account authentication is provided.
+SSH remains the default in the development viewer.
+
+Scrctl opened TCP 5900 and UDP 5901 directly. Both 1280×720 and
+3840×2160 single SDR desktops displayed a changing serial. The latter
+used four strips with independent sequence spaces. On the accepted
+record switch, input now uses the updated session state too. A 4K test
+target received all three buttons, a drag and a space down/up pair.
+The earlier run without confirmed exclusive input had zero clicks.
+It does not isolate the cause. The built-in display returned after
+disconnect. The direct socket supports outbound SRTCP PLI. Controlled
+loss timings above apply only to the ordered SSH path. Inter-strip
+reordering, long sessions and subsequent rekeys remain unverified.
 
 ## Optional XDB GUI bindings
 

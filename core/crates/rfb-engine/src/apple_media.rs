@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 
 use crate::session::{Event, Session, SessionConfig, SessionError};
 
+pub(crate) mod record;
 mod srtp;
 mod video;
 
@@ -109,6 +110,32 @@ impl From<SessionError> for StartupError {
 }
 
 impl AppleMediaStartup {
+    /// Explicit type-30 media transport. Only for a trusted LAN: legacy
+    /// Apple DH does not authenticate the server like a pinned SSH host.
+    pub async fn connect_encrypted(config: SessionConfig) -> Result<Self, SessionError> {
+        if !config.apple_session
+            || !config
+                .host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|addr| addr.is_private())
+            || config.mac_session_choice != Some(crate::handshake::MacSessionChoice::Personal)
+            || config.ssh.is_some()
+            || config.wireguard.is_some()
+            || config.openvpn.is_some()
+        {
+            return Err(SessionError::InvalidInput(
+                "expected direct Apple account session",
+            ));
+        }
+        let (sender, inbox) = broadcast::channel(8);
+        let session = Session::connect_encrypted_media(config, sender).await?;
+        Ok(Self {
+            session,
+            inbox,
+            on_event: None,
+        })
+    }
+
     pub async fn connect(config: SessionConfig) -> Result<Self, SessionError> {
         if !config.apple_session
             || config.ssh.is_some()

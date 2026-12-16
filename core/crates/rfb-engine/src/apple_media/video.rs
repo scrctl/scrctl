@@ -61,6 +61,35 @@ impl AppleVideoStream {
         Self::with_input(Input::Udp(socket), receiver, max_wait)
     }
 
+    /// Multiple sources use independent sequence spaces. Preserve arrival
+    /// order and let the HEVC assembler invalidate broken dependencies.
+    pub fn udp_tiles(
+        socket: UdpSocket,
+        mut receiver: AppleVideoReceiver,
+        count: usize,
+    ) -> io::Result<Self> {
+        if !(2..=4).contains(&count) {
+            return Err(io::Error::other("unsupported tile count"));
+        }
+        receiver.set_tile_count(count);
+        let mut stream = Self::new(socket, receiver, Duration::ZERO);
+        stream.tiled = true;
+        Ok(stream)
+    }
+
+    pub async fn send_feedback(&self, packet: &[u8]) -> io::Result<()> {
+        if packet.len() != 26 || !packet.starts_with(&[0x81, 206, 0, 2]) {
+            return Err(io::Error::other("invalid video feedback"));
+        }
+        let Input::Udp(socket) = &self.socket else {
+            return Err(io::Error::other("expected UDP media"));
+        };
+        if socket.send(packet).await? != packet.len() {
+            return Err(io::Error::other("incomplete feedback"));
+        }
+        Ok(())
+    }
+
     /// A stream of SRTP datagrams, each preceded by a big-endian u16 length.
     pub fn framed(
         reader: impl tokio::io::AsyncRead + Send + Unpin + 'static,

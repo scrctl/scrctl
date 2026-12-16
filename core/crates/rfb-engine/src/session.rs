@@ -580,6 +580,7 @@ pub struct Session {
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
     apple_media_control: broadcast::WeakSender<Vec<u8>>,
+    encrypted_media: bool,
     virtual_display_media: bool,
     direct_endpoints: Option<DirectEndpoints>,
     diagnostics: Arc<DiagnosticCounters>,
@@ -634,8 +635,13 @@ impl crate::apple_media::AppleMediaStartup {
         if !requests.offer_media {
             encodings.insert(0, Encoding::AppleMediaControl.to_id());
         }
-        packet.extend_from_slice(&set_encodings(&encodings));
-        self.session.send(packet).await?;
+        if self.session.encrypted_media {
+            self.session.send(packet).await?;
+            self.session.send(set_encodings(&encodings)).await?;
+        } else {
+            packet.extend_from_slice(&set_encodings(&encodings));
+            self.session.send(packet).await?;
+        }
         requests.offer_media = true;
         Ok(())
     }
@@ -738,7 +744,43 @@ impl Session {
             }
             Box::new(stream)
         };
-        Self::connect_with_diagnostics(stream, config, diagnostics, direct_endpoints, media).await
+        Self::connect_with_diagnostics(stream, config, diagnostics, direct_endpoints, media, false)
+            .await
+    }
+
+    pub(crate) async fn connect_encrypted_media(
+        config: SessionConfig,
+        sender: broadcast::Sender<Vec<u8>>,
+    ) -> Result<Self, SessionError> {
+        // An initial network permission prompt on macOS can cause EHOSTUNREACH.
+        // Retry only opening the socket, never the account handshake.
+        let mut attempts = 0;
+        let socket = loop {
+            match rfb_io::connect_tcp(&config.host, config.port).await {
+                Err(err)
+                    if cfg!(target_os = "macos")
+                        && err.kind() == io::ErrorKind::HostUnreachable
+                        && attempts < 4 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                result => break result?,
+            }
+        };
+        let endpoints = DirectEndpoints {
+            local: socket.local_addr()?,
+            peer: socket.peer_addr()?,
+        };
+        Self::connect_with_diagnostics(
+            socket,
+            config,
+            Arc::default(),
+            Some(endpoints),
+            Some(sender),
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn connect_media_stream<T>(
@@ -749,14 +791,15 @@ impl Session {
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        Self::connect_with_diagnostics(stream, config, Arc::default(), None, Some(media)).await
+        Self::connect_with_diagnostics(stream, config, Arc::default(), None, Some(media), false)
+            .await
     }
 
     pub async fn connect_stream<T>(stream: T, config: SessionConfig) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        Self::connect_with_diagnostics(stream, config, Arc::default(), None, None).await
+        Self::connect_with_diagnostics(stream, config, Arc::default(), None, None, false).await
     }
 
     async fn connect_with_diagnostics<T>(
@@ -765,6 +808,7 @@ impl Session {
         diagnostics: Arc<DiagnosticCounters>,
         direct_endpoints: Option<DirectEndpoints>,
         media: Option<broadcast::Sender<Vec<u8>>>,
+        encrypted: bool,
     ) -> Result<Self, SessionError>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -780,7 +824,7 @@ impl Session {
             },
         )
         .await?;
-        let input_key = handshake.input_key;
+        let mut input_key = handshake.input_key;
         let apple_session = handshake.version.major == 3 && handshake.version.minor == 889;
         if media.is_some() && !apple_session {
             return Err(SessionError::Protocol("expected Apple RFB for media"));
@@ -820,7 +864,30 @@ impl Session {
         let downloads = Arc::new(Mutex::new(HashMap::new()));
         let clipboard = Arc::new(Mutex::new(ClipboardState::default()));
 
+        let records = if encrypted {
+            let key = input_key
+                .as_ref()
+                .ok_or(SessionError::Protocol("missing Apple account session"))?;
+            Some(
+                crate::apple_media::record::negotiate(&mut stream, key, &APPLE_CLIENT_VERSION)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let (read_half, write_half) = tokio::io::split(stream);
+        let (read_half, tx) = match records {
+            Some(active) => {
+                input_key = Some(*active.input);
+                (
+                    MediaReader::Encrypted(Box::new(crate::apple_media::record::Reader::new(
+                        read_half, active.rx,
+                    ))),
+                    Some(Box::new(active.tx)),
+                )
+            }
+            None => (MediaReader::Plain(read_half), None),
+        };
         let bytes_read = Arc::new(AtomicU64::new(0));
         let ready_bytes = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -828,27 +895,28 @@ impl Session {
         let (frame_update_changes, mode_changes) = mpsc::channel(1);
         let apple_media_control = media.unwrap_or_else(|| broadcast::channel(8).0);
 
-        let writer = tokio::spawn(writer_task(write_half, command_rx));
+        let writer = tokio::spawn(writer_task(write_half, command_rx, tx));
 
-        let mut initial = Vec::new();
-        if apple_session {
-            // Screens sends its Apple capability message before SetEncodings;
-            // the server uses it to decide whether Apple codecs are allowed.
-            initial.extend_from_slice(&APPLE_CLIENT_VERSION);
-        }
-        initial.extend_from_slice(&set_pixel_format(&PixelFormat::bgra8888()));
-        initial.extend_from_slice(&set_encodings(
-            &frame_requests
-                .lock()
+        if !encrypted {
+            let mut initial = Vec::new();
+            if apple_session {
+                // Screens sends its Apple capability message before SetEncodings;
+                // the server uses it to decide whether Apple codecs are allowed.
+                initial.extend_from_slice(&APPLE_CLIENT_VERSION);
+            }
+            initial.extend_from_slice(&set_pixel_format(&PixelFormat::bgra8888()));
+            initial.extend_from_slice(&set_encodings(
+                &frame_requests
+                    .lock()
+                    .await
+                    .advertised_encodings(config.quality, config.adaptive_dct && apple_session),
+            ));
+            initial.extend_from_slice(&framebuffer_update_request(false, 0, 0, width, height));
+            command_tx
+                .send(WriteCommand::Bytes(initial))
                 .await
-                .advertised_encodings(config.quality, config.adaptive_dct && apple_session),
-        ));
-        initial.extend_from_slice(&framebuffer_update_request(false, 0, 0, width, height));
-        command_tx
-            .send(WriteCommand::Bytes(initial))
-            .await
-            .map_err(|_| SessionError::Closed)?;
-
+                .map_err(|_| SessionError::Closed)?;
+        }
         let reader = tokio::spawn(reader_task(
             CountingReader {
                 inner: read_half,
@@ -881,6 +949,7 @@ impl Session {
             commands: command_tx,
             events: AsyncMutex::new(event_rx),
             apple_media_control: apple_media_control.downgrade(),
+            encrypted_media: encrypted,
             virtual_display_media: apple_session
                 && handshake
                     .server_init
@@ -1548,16 +1617,46 @@ impl Drop for Session {
     }
 }
 
-async fn writer_task<W>(mut write: W, mut commands: mpsc::Receiver<WriteCommand>)
-where
+async fn writer_task<W>(
+    mut write: W,
+    mut commands: mpsc::Receiver<WriteCommand>,
+    mut cipher: Option<Box<crate::apple_media::record::Direction>>,
+) where
     W: AsyncWrite + Unpin,
 {
     while let Some(WriteCommand::Bytes(bytes)) = commands.recv().await {
-        if write.write_all(&bytes).await.is_err() {
+        let record;
+        let payload = if let Some(tx) = &mut cipher {
+            let Ok(sealed) = tx.seal(&bytes) else { break };
+            record = sealed;
+            record.as_slice()
+        } else {
+            bytes.as_slice()
+        };
+        if write.write_all(payload).await.is_err() {
             break;
         }
     }
     let _ = write.shutdown().await;
+}
+
+/// Keep ordinary VNC on its original concrete reader, without an extra
+/// heap allocation or a dynamic dispatch per read.
+enum MediaReader<R> {
+    Plain(R),
+    Encrypted(Box<crate::apple_media::record::Reader<R>>),
+}
+impl<R: AsyncRead + Unpin> AsyncRead for MediaReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(r) => Pin::new(r).poll_read(cx, out),
+            Self::Encrypted(r) => Pin::new(r).poll_read(cx, out),
+        }
+    }
 }
 
 struct CountingReader<R> {

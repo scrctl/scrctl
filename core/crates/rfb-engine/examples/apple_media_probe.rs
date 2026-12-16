@@ -1,7 +1,7 @@
 //! Guest or account-authorized macOS development probe. No framebuffer or key logging.
 //! By default it stops at the port notification. The media
-//! configuration contains fresh SRTP secrets, so require loopback or a host-verified
-//! SSH control pipe for the full development exchange.
+//! configuration contains fresh SRTP secrets. Only send it over loopback,
+//! verified SSH, or an explicitly selected encrypted LAN account session.
 #[path = "apple_media_probe/input.rs"]
 mod input;
 #[cfg(unix)]
@@ -18,7 +18,7 @@ use rfb_proto::apple_media::{KEY_RECORD_LEN, MediaControl, MediaOffer, SingleVid
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -134,7 +134,6 @@ async fn exchange(
     }
     let ssrc = u32::from_be_bytes(meta[..4].try_into()?);
     // The high bit is reserved in this private pipe for four-strip HEVC.
-    #[cfg(unix)]
     let tiled = meta[4] & 128 != 0;
     let pt = meta[4] & 127;
 
@@ -164,7 +163,13 @@ async fn exchange(
     let wait = Duration::from_millis(12);
     let mut feedback_pipe: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = None;
     let mut stream = match conn.sockets {
-        PathMedia::Datagram(sockets) => AppleVideoStream::new(sockets.video, receiver, wait),
+        PathMedia::Datagram(sockets) => {
+            if tiled {
+                AppleVideoStream::udp_tiles(sockets.video, receiver, 4)?
+            } else {
+                AppleVideoStream::new(sockets.video, receiver, wait)
+            }
+        }
         #[cfg(unix)]
         PathMedia::Reliable(pipe) => {
             let (read, write) = pipe.into_split();
@@ -176,6 +181,9 @@ async fn exchange(
             }
         }
     };
+    // The interactive LAN session owns its lifetime via stdin and RFB.
+    // Only the temporary SSH relay and standalone probes have time limits.
+    let limited = !canvas || interactive.is_none() || feedback_pipe.is_some();
     let deadline = start
         + Duration::from_secs(if canvas {
             3590
@@ -184,8 +192,8 @@ async fn exchange(
         } else {
             10
         });
-    let mut rtp = 0;
-    let mut rtcp = 0;
+    let mut rtp = 0u64;
+    let mut rtcp = 0u64;
     let mut control = conn.control;
     let mut control_open = true;
     let mut held = input::Held::default();
@@ -201,7 +209,7 @@ async fn exchange(
         None
     };
     loop {
-        if Instant::now() >= deadline
+        if (limited && Instant::now() >= deadline)
             || decoder
                 .as_mut()
                 .is_some_and(|d| matches!(d.0.try_wait(), Ok(Some(_))))
@@ -209,17 +217,17 @@ async fn exchange(
             break;
         }
         tokio::select! {
-            result = timeout_at(deadline, stream.recv()) => match result {
-                Ok(Ok(AuthenticatedVideoPacket::Rtp(payload))) => {
+            _ = tokio::time::sleep_until(deadline), if limited => break,
+            result = stream.recv() => match result {
+                Ok(AuthenticatedVideoPacket::Rtp(payload)) => {
                     rtp += 1;
                     if let Err(error) = write_blob(&mut output, payload).and_then(|()| Ok(output.flush()?)) {
                         if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) { break; }
                         return Err(error);
                     }
                 }
-                Ok(Ok(AuthenticatedVideoPacket::Rtcp(_))) => rtcp += 1,
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => break,
+                Ok(AuthenticatedVideoPacket::Rtcp(_)) => rtcp += 1,
+                Err(error) => return Err(error.into()),
             },
             command = async {
                 match &mut commands {
@@ -235,11 +243,18 @@ async fn exchange(
                 };
                 if command == input::Input::PictureLoss {
                     use tokio::io::AsyncWriteExt;
-                    let Some(pipe) = feedback_pipe.as_mut() else { continue };
+
                     if Instant::now() < next_feedback { continue; }
                     next_feedback = Instant::now() + Duration::from_millis(250);
                     let packet = feedback.picture_loss().ok_or("exhausted feedback index")?;
-                    if !matches!(timeout(Duration::from_millis(250), pipe.write_all(&packet)).await, Ok(Ok(()))) {
+                    let send = async {
+                        if let Some(pipe) = feedback_pipe.as_mut() {
+                            pipe.write_all(&packet).await
+                        } else {
+                            stream.send_feedback(&packet).await
+                        }
+                    };
+                    if !matches!(timeout(Duration::from_millis(250), send).await, Ok(Ok(()))) {
                         break;
                     }
                     if playback && !canvas { eprintln!("playback sent PLI"); }
@@ -356,7 +371,8 @@ async fn main() -> Result<()> {
         .nth(1)
         .ok_or("usage: apple_media_probe <host> [--local-media]")?;
     let option = std::env::args().nth(2);
-    let interactive = option.as_deref() == Some("--ssh-account-interactive");
+    let native = option.as_deref() == Some("--lan-account-interactive");
+    let interactive = native || option.as_deref() == Some("--ssh-account-interactive");
     let canvas = interactive
         || matches!(
             option.as_deref(),
@@ -368,6 +384,11 @@ async fn main() -> Result<()> {
             Some("--ssh-account-check" | "--ssh-account-playback" | "--ssh-account-canvas")
         );
     let remote = personal || canvas || option.as_deref() == Some("--ssh-playback");
+    if native
+        && (!host.parse::<std::net::Ipv4Addr>()?.is_private() || std::env::args().nth(4).is_some())
+    {
+        return Err("expected one trusted LAN address and display size".into());
+    }
     let size = std::env::args().nth(3).unwrap_or_else(|| "720p".into());
     #[cfg(unix)]
     let direct_udp = size.ends_with("-udp");
@@ -385,7 +406,7 @@ async fn main() -> Result<()> {
         return Err("unexpected argument".into());
     }
     #[cfg(unix)]
-    let mut tunnel = if remote {
+    let mut tunnel = if remote && !native {
         Some(lan::Lan::new(&host, std::env::args().nth(4).as_deref())?)
     } else {
         None
@@ -442,6 +463,9 @@ async fn main() -> Result<()> {
         #[cfg(unix)]
         if let Some(tunnel) = &mut tunnel {
             return AppleMediaStartup::over_stream(tunnel.control()?, config).await;
+        }
+        if native {
+            return AppleMediaStartup::connect_encrypted(config).await;
         }
         AppleMediaStartup::connect(config).await
     })

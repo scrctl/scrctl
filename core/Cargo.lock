@@ -1914,6 +1914,7 @@ dependencies = [
  "bytes",
  "ctr 0.9.2",
  "flate2",
+ "getrandom 0.3.4",
  "hmac 0.12.1",
  "rfb-codec",
  "rfb-io",
@@ -1921,6 +1922,7 @@ dependencies = [
  "rfb-proto",
  "rustix",
  "sha1 0.10.7",
+ "subtle",
  "tokio",
  "zeroize",
 ]
