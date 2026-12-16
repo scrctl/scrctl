@@ -2074,6 +2074,7 @@ name = "rfb-io"
 version = "0.1.0"
 dependencies = [
  "boringtun",
+ "rfb-openvpn",
  "rfb-tunnel",
  "russh",
  "sha2 0.11.0",
@@ -2689,6 +2690,7 @@ dependencies = [
  "lz4_flex",
  "rand",
  "rfb-codec",
+ "rfb-io",
  "rsa",
  "rustls",
  "rustls-pemfile",

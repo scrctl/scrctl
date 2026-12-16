@@ -1,6 +1,6 @@
 //! Mouse capabilities can change after the display has been attached.
 use super::input::Motion;
-use super::{Channel, Error, Result, u16_at, u32_at};
+use super::{Error, Result, u16_at, u32_at, wire::Writer};
 use std::sync::{Arc, Mutex};
 
 const SERVER: u32 = 1;
@@ -78,7 +78,7 @@ impl MouseNegotiation {
         self.requested.then_some(mode as u16)
     }
 
-    pub async fn handle(&mut self, main: &Channel, kind: u16, b: &[u8]) -> Result<()> {
+    pub async fn handle(&mut self, main: &Writer, kind: u16, b: &[u8]) -> Result<()> {
         let request = match kind {
             103 => self.update(u32_at(b, 8)?, u32_at(b, 12)?)?,
             105 => self.update(u16_at(b, 0)?.into(), u16_at(b, 2)?.into())?,
@@ -92,7 +92,7 @@ impl MouseNegotiation {
         if !self.view_only {
             let old = self.agent.status();
             self.agent.handle(kind, b)?;
-            self.flush(&main.writer).await?;
+            self.flush(main).await?;
             let status = self.agent.status();
             if old != status && std::env::var_os("SCRCTL_SPICE_MOUSE_TRACE").is_some() {
                 eprintln!("SPICE agent {status:?}");

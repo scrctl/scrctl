@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use zeroize::Zeroizing;
 
@@ -85,6 +85,7 @@ impl ServerCertVerifier for ApiVerifier {
 }
 
 struct Origin {
+    route: crate::Route,
     host: String,
     port: u16,
     tls: TlsConnector,
@@ -138,6 +139,7 @@ impl Origin {
             .with_no_client_auth();
         Ok((
             Self {
+                route: crate::Route::Direct,
                 host,
                 port,
                 tls: TlsConnector::from(Arc::new(config)),
@@ -146,9 +148,9 @@ impl Origin {
         ))
     }
 
-    async fn connect(&self) -> Result<TlsStream<TcpStream>> {
+    async fn connect(&self) -> Result<TlsStream<crate::BoxedTransport>> {
         let name = ServerName::try_from(self.host.clone()).map_err(|_| Error::Configuration)?;
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let tcp = crate::dial(&self.route, &self.host, self.port).await?;
         self.tls.connect(name, tcp).await.map_err(|_| Error::Tls)
     }
 
@@ -229,7 +231,11 @@ impl Origin {
 
 /// The probe sends no HTTP request. A rejected certificate stops the handshake.
 pub async fn certificate(host: &str, port: u16) -> Result<String> {
-    let (origin, verifier) = Origin::new(host, port, None)?;
+    certificate_via(host, port, crate::Route::Direct).await
+}
+pub async fn certificate_via(host: &str, port: u16, route: crate::Route) -> Result<String> {
+    let (mut origin, verifier) = Origin::new(host, port, None)?;
+    origin.route = route;
     match timeout(LIMIT, origin.connect())
         .await
         .map_err(|_| Error::Timeout)?
@@ -335,8 +341,19 @@ impl Client {
         password: String,
         pin: Option<String>,
     ) -> Result<Self> {
+        Self::login_via(host, port, username, password, pin, crate::Route::Direct).await
+    }
+    pub async fn login_via(
+        host: &str,
+        port: u16,
+        username: &str,
+        password: String,
+        pin: Option<String>,
+        route: crate::Route,
+    ) -> Result<Self> {
         let password = Zeroizing::new(password);
-        let (origin, _) = Origin::new(host, port, pin)?;
+        let (mut origin, _) = Origin::new(host, port, pin)?;
+        origin.route = route;
         if !username
             .rsplit_once('@')
             .is_some_and(|(user, realm)| !user.is_empty() && !realm.is_empty())
@@ -378,7 +395,8 @@ impl Client {
                 .origin
                 .request(&path, Some(body), Some(&self.auth))
                 .await?,
-        )
+        )?
+        .with_route(self.origin.route.clone())
     }
 }
 
