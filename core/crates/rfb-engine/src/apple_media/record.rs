@@ -56,7 +56,7 @@ impl Direction {
                 .chain_update(data)
                 .finalize(),
         );
-        for b in wire[2..].chunks_exact_mut(BLOCK) {
+        for b in wire[2..].as_chunks_mut::<BLOCK>().0 {
             for (byte, prev) in b.iter_mut().zip(self.iv.iter()) {
                 *byte ^= prev;
             }
@@ -72,7 +72,7 @@ impl Direction {
         if data.len() < 32 || !data.len().is_multiple_of(BLOCK) {
             return Err(invalid());
         }
-        for b in data.chunks_exact_mut(BLOCK) {
+        for b in data.as_chunks_mut::<BLOCK>().0 {
             let prev = *self.iv;
             self.iv.copy_from_slice(b);
             self.cipher
