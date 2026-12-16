@@ -10,6 +10,8 @@ use tokio::sync::broadcast;
 
 use crate::session::{Event, Session, SessionConfig, SessionError};
 
+#[cfg(feature = "portable-media")]
+pub mod negotiation;
 pub(crate) mod record;
 mod srtp;
 mod video;

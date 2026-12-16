@@ -616,6 +616,36 @@ disconnect. The direct socket supports outbound SRTCP PLI. Controlled
 loss timings above apply only to the ordered SSH path. Inter-strip
 reordering, long sessions and subsequent rekeys remain unverified.
 
+#### Portable SDR negotiation and feedback pacing, December 16, 2026
+
+The optional `rfb-engine/portable-media` feature implements the media
+description exchange in Rust. Build with
+`cargo build --locked -p rfb-engine --release --features portable-media --example portable_negotiate --example apple_media_probe`
+from the core workspace. Use the portable executable in the development
+viewer's negotiate slot. The default build remains unchanged.
+
+* The client generates independent stream IDs and call IDs and describes
+  audio (mode 8) and SDR video (mode 5 or mode 7). The macOS 27 samples
+  use a binary plist with a zlib-compressed message. The receiver
+  accepts the observed first codec selection (payload 100, kind 14)
+  and requires the requested one- or four-strip layout.
+* A local macOS 27.0 AVConference peer accepted five offer pairs per
+  layout. The Rust adapter returned the corresponding receive and
+  send SSRCs and payload type for all ten replies. A subsequent real
+  720p direct session received an audio and video answer (316 and 382
+  bytes). Presentation was not verified before the local session ended.
+  This does not establish support for Android playback, audio playback,
+  HDR, other codec selections or other server versions.
+* In a separate 4K direct test before the pacing change, a new RTP gap
+  followed the previous one by 184 ms. Video had recovered at 69 ms.
+  The probe discarded feedback inside 250 ms, while the viewer's
+  next retry was due at 500 ms. The next complete decode took 579 ms.
+  This timing is consistent with a missed feedback opportunity. No
+  matching outbound packet trace was collected for that interval.
+  The probe now keeps one pending request until the next permitted
+  transmission even during silence. The timing regression checks the
+  184/249/250 ms boundaries. Live post-change recovery remains to be timed.
+
 ## Optional XDB GUI bindings
 
 The default `rfb-ffi` build exports the existing VNC and Mac Screen Sharing

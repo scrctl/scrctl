@@ -7,7 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+portable-media = ["dep:plist"]
+
 [dependencies]
+plist = { version = "1.10.1", optional = true, default-features = false }
 aes = { version = "0.8", features = ["zeroize"] }
 bytes = "1"
 ctr = "0.9"
@@ -31,3 +35,7 @@ socket2 = "0.6"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[example]]
+name = "portable_negotiate"
+required-features = ["portable-media"]
