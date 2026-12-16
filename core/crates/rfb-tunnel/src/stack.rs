@@ -165,6 +165,12 @@ pub(crate) enum ConnState {
 }
 
 pub(crate) enum Command {
+    BindUdp {
+        peer: std::net::Ipv4Addr,
+        port: u16,
+        owner: std::sync::Weak<TunnelHandle>,
+        reply: oneshot::Sender<io::Result<rfb_datagram::Datagram>>,
+    },
     Connect {
         ip: IpAddr,
         port: u16,
@@ -203,6 +209,31 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
+    /// Bind the same port locally and remotely on the inner IPv4 interface.
+    pub async fn bind_udp(
+        &self,
+        peer: std::net::Ipv4Addr,
+        port: u16,
+    ) -> io::Result<rfb_datagram::Datagram> {
+        if self.handle.config.peer_for(peer.into()).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "UDP destination outside AllowedIPs",
+            ));
+        }
+        let (reply, result) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::BindUdp {
+                peer,
+                port,
+                owner: Arc::downgrade(&self.handle),
+                reply,
+            })
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.await.map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
     /// Starts a tunnel over a UDP socket to the peer `Endpoint`.
     pub async fn start(
         config: WireGuardConfig,
@@ -557,8 +588,9 @@ impl Connection {
 
 struct Driver {
     tunn: Noise,
-    iface: Interface,
-    sockets: SocketSet<'static>,
+    pub(crate) iface: Interface,
+    pub(crate) datagrams: rfb_datagram::DatagramSet,
+    pub(crate) sockets: SocketSet<'static>,
     device: QueueDevice,
     connections: HashMap<u32, Connection>,
     ports: HashSet<u16>,
@@ -624,6 +656,7 @@ impl Driver {
         let status_value = status.borrow().clone();
         Ok(Self {
             tunn,
+            datagrams: Default::default(),
             iface,
             sockets,
             device,
@@ -656,6 +689,24 @@ impl Driver {
 
     fn handle_command(&mut self, command: Command) {
         match command {
+            Command::BindUdp {
+                peer,
+                port,
+                owner,
+                reply,
+            } => {
+                if let Some(handle) = owner.upgrade() {
+                    let stack = self;
+                    let _ = reply.send(stack.datagrams.bind(
+                        &stack.iface,
+                        &mut stack.sockets,
+                        peer,
+                        port,
+                        handle.notify.clone(),
+                        handle,
+                    ));
+                }
+            }
             Command::Connect { ip, port, reply } => {
                 let result = self.open_connection(ip, port);
                 let _ = reply.send(result);
@@ -793,6 +844,7 @@ impl Driver {
     fn tick(&mut self, now: Instant, buffer: &mut [u8], out: &mut Vec<Vec<u8>>) {
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.drain_timers(buffer, out);
+        self.datagrams.pump(&mut self.sockets);
         self.pump_to_app();
         self.pump_to_tcp();
         // A second poll lets data accepted from the app above go out in this

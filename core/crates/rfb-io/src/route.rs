@@ -135,16 +135,31 @@ impl TunnelKind {
     pub fn capabilities(self) -> &'static [Capability] {
         match self {
             Self::Ssh => &[Capability::TcpStream],
-            Self::WireGuard => &[Capability::TcpStream],
-            Self::OpenVpn => &[Capability::TcpStream],
+            Self::WireGuard => &[Capability::TcpStream, Capability::UdpDatagrams],
+            Self::OpenVpn => &[Capability::TcpStream, Capability::UdpDatagrams],
         }
     }
 }
 
+pub use rfb_datagram::Datagram;
+
 impl Route {
+    /// Connected, symmetric UDP. Direct sessions must retain their TCP source interface.
+    pub async fn tunnel_udp(
+        &self,
+        peer: std::net::Ipv4Addr,
+        port: u16,
+    ) -> std::io::Result<Datagram> {
+        match self {
+            Self::WireGuard(dialer) => dialer.tunnel.bind_udp(peer, port).await,
+            Self::OpenVpn(tunnel) => tunnel.bind_udp(peer, port).await,
+            Self::Ssh(_) | Self::Direct => Err(std::io::ErrorKind::Unsupported.into()),
+        }
+    }
+
     pub fn capabilities(&self) -> &'static [Capability] {
         match self {
-            Self::Direct => &[Capability::TcpStream],
+            Self::Direct => &[Capability::TcpStream, Capability::UdpDatagrams],
             Self::Ssh(_) => TunnelKind::Ssh.capabilities(),
             Self::WireGuard(_) => TunnelKind::WireGuard.capabilities(),
             Self::OpenVpn(_) => TunnelKind::OpenVpn.capabilities(),

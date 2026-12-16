@@ -37,7 +37,7 @@ use crate::tcp::BoxedTransport;
 /// Cloning the dialer shares the same tunnel and its driver task.
 #[derive(Clone)]
 pub struct TunnelDialer {
-    tunnel: Arc<Tunnel>,
+    pub(crate) tunnel: Arc<Tunnel>,
 }
 
 impl fmt::Debug for TunnelDialer {

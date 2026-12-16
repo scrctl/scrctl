@@ -1064,7 +1064,20 @@ impl Session {
     pub(crate) async fn connect_encrypted_media(
         config: SessionConfig,
         sender: broadcast::Sender<Vec<u8>>,
+        route: &rfb_io::route::Route,
     ) -> Result<Self, SessionError> {
+        if !matches!(route, rfb_io::route::Route::Direct) {
+            let stream = route.tcp(&config.host, config.port).await?;
+            return Self::connect_with_diagnostics(
+                stream,
+                config,
+                Arc::default(),
+                None,
+                Some(sender),
+                true,
+            )
+            .await;
+        }
         // An initial network permission prompt on macOS can cause EHOSTUNREACH.
         // Retry only opening the socket, never the account handshake.
         let mut attempts = 0;

@@ -152,6 +152,20 @@ impl AppleMediaStartup {
     /// Explicit type-30 media transport. Only for a trusted LAN: legacy
     /// Apple DH does not authenticate the server like a pinned SSH host.
     pub async fn connect_encrypted(config: SessionConfig) -> Result<Self, SessionError> {
+        Self::connect_encrypted_via(config, &rfb_io::route::Route::Direct).await
+    }
+
+    pub(crate) async fn connect_encrypted_via(
+        config: SessionConfig,
+        route: &rfb_io::route::Route,
+    ) -> Result<Self, SessionError> {
+        use rfb_io::route::Capability;
+        if ![Capability::TcpStream, Capability::UdpDatagrams]
+            .iter()
+            .all(|c| route.capabilities().contains(c))
+        {
+            return Err(SessionError::InvalidInput("media requires TCP and UDP"));
+        }
         if !config.apple_session
             || !config
                 .host
@@ -162,12 +176,10 @@ impl AppleMediaStartup {
             || config.wireguard.is_some()
             || config.openvpn.is_some()
         {
-            return Err(SessionError::InvalidInput(
-                "expected direct Apple account session",
-            ));
+            return Err(SessionError::InvalidInput("expected Apple account session"));
         }
         let (sender, inbox) = broadcast::channel(8);
-        let session = Session::connect_encrypted_media(config, sender).await?;
+        let session = Session::connect_encrypted_media(config, sender, route).await?;
         Ok(Self {
             session,
             inbox,

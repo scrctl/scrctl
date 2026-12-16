@@ -17,7 +17,7 @@ use rfb_tunnel::{
     WireGuardConfig,
 };
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::socket::tcp;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,6 +37,8 @@ struct EchoServer {
     sockets: SocketSet<'static>,
     device: QueueDevice,
     listener: SocketHandle,
+    udp_listener: SocketHandle,
+    udp_wrong_peer: SocketHandle,
     echo: bool,
     pending: Vec<u8>,
     pending_offset: usize,
@@ -64,6 +66,13 @@ impl EchoServer {
             .listen(SERVER_TCP_PORT)
             .expect("the echo server can listen");
         let listener = sockets.add(socket);
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 4096]);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket.bind(5901).unwrap();
+        let udp_listener = sockets.add(socket);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket.bind(5902).unwrap();
+        let udp_wrong_peer = sockets.add(socket);
 
         Self {
             tunnel: Tunn::new(private, client_public, None, None, 1, None),
@@ -71,6 +80,8 @@ impl EchoServer {
             sockets,
             device,
             listener,
+            udp_listener,
+            udp_wrong_peer,
             echo,
             pending: Vec::new(),
             pending_offset: 0,
@@ -146,6 +157,23 @@ impl EchoServer {
         }
     }
 
+    fn pump_udp(&mut self) {
+        let socket = self.sockets.get_mut::<udp::Socket>(self.udp_listener);
+        let Ok((data, meta)) = socket.recv() else {
+            return;
+        };
+        let (data, peer) = (data.to_vec(), meta.endpoint);
+        // A packet from an unexpected source port must not reach the client.
+        self.sockets
+            .get_mut::<udp::Socket>(self.udp_wrong_peer)
+            .send_slice(b"wrong peer", peer)
+            .unwrap();
+        self.sockets
+            .get_mut::<udp::Socket>(self.udp_listener)
+            .send_slice(&data, peer)
+            .unwrap();
+    }
+
     fn egress(&mut self, buffer: &mut [u8], out: &mut Vec<Vec<u8>>) {
         while let Some(packet) = self.device.pop_tx() {
             match self.tunnel.encapsulate(&packet, buffer) {
@@ -183,6 +211,7 @@ impl EchoServer {
             self.timers(&mut buffer, &mut out);
             self.iface.poll(now, &mut self.device, &mut self.sockets);
             self.pump_echo();
+            self.pump_udp();
             self.iface.poll(now, &mut self.device, &mut self.sockets);
             self.egress(&mut buffer, &mut out);
 
@@ -516,5 +545,35 @@ async fn writes_block_when_the_peer_stops_reading() {
 
     drop(stream);
     drop(fixture.tunnel);
+    fixture.server.abort();
+}
+
+#[tokio::test]
+async fn udp_roundtrip_filters_peer_releases_port_and_rejects_disallowed_route() {
+    let fixture = start_fixture(false, MTU).await;
+    let peer = SERVER_TUNNEL_IP.parse().unwrap();
+    let mut udp = fixture.tunnel.bind_udp(peer, 5901).await.unwrap();
+    let duplicate = fixture.tunnel.bind_udp(peer, 5901).await;
+    assert!(matches!(duplicate, Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse));
+    let denied = fixture
+        .tunnel
+        .bind_udp("192.0.2.1".parse().unwrap(), 5901)
+        .await;
+    assert!(matches!(denied, Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+    udp.send(b"wireguard inner udp").await.unwrap();
+    let mut buffer = [0; 128];
+    let size = timeout(Duration::from_secs(5), udp.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], b"wireguard inner udp");
+    assert!(
+        timeout(Duration::from_millis(100), udp.recv(&mut buffer))
+            .await
+            .is_err(),
+        "unexpected peer packet was delivered"
+    );
+    drop(udp);
+    let _rebound = fixture.tunnel.bind_udp(peer, 5901).await.unwrap();
     fixture.server.abort();
 }

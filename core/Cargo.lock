@@ -2080,6 +2080,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfb-datagram"
+version = "0.1.0"
+dependencies = [
+ "smoltcp",
+ "tokio",
+]
+
+[[package]]
 name = "rfb-engine"
 version = "0.1.0"
 dependencies = [
@@ -2129,6 +2137,7 @@ name = "rfb-io"
 version = "0.1.0"
 dependencies = [
  "boringtun",
+ "rfb-datagram",
  "rfb-openvpn",
  "rfb-tunnel",
  "russh",
@@ -2148,6 +2157,7 @@ dependencies = [
  "hmac 0.12.1",
  "md-5",
  "rand",
+ "rfb-datagram",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -2181,6 +2191,7 @@ dependencies = [
  "boringtun",
  "ipnet",
  "rand",
+ "rfb-datagram",
  "smoltcp",
  "socket2",
  "thiserror",

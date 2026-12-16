@@ -66,6 +66,28 @@ impl HpSession {
         username: String,
         password: String,
     ) -> Result<Arc<Self>, super::SessionFailure> {
+        Self::open_via(host, size, username, password, None)
+    }
+
+    #[uniffi::constructor]
+    pub fn open_via(
+        host: String,
+        size: String,
+        username: String,
+        password: String,
+        route: Option<Arc<super::NetworkRoute>>,
+    ) -> Result<Arc<Self>, super::SessionFailure> {
+        use rfb_io::route::{Capability, Route};
+        let route = route.map_or(Route::Direct, |network| network.0.clone());
+        if ![Capability::TcpStream, Capability::UdpDatagrams]
+            .iter()
+            .all(|c| route.capabilities().contains(c))
+        {
+            return Err(super::SessionFailure::Session {
+                kind: super::SessionFailureKind::Tunnel,
+                reason: "Mac high performance requires TCP and UDP".into(),
+            });
+        }
         let invalid = || super::SessionFailure::Session {
             kind: super::SessionFailureKind::InvalidInput,
             reason: "Unsupported Mac high performance session".into(),
@@ -86,8 +108,15 @@ impl HpSession {
         std::thread::Builder::new()
             .name("scrctl-sdr".into())
             .spawn(move || {
-                let _ =
-                    runtime.block_on(viewer::run(addr, (w, h), username, password, rx, tx, stop));
+                let _ = runtime.block_on(viewer::run(
+                    addr,
+                    (w, h),
+                    (username, password),
+                    route,
+                    rx,
+                    tx,
+                    stop,
+                ));
             })
             .map_err(|_| invalid())?;
         Ok(Arc::new(Self {

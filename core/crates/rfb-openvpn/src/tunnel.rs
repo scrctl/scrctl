@@ -652,6 +652,12 @@ async fn handshake(
 }
 
 pub(crate) enum Command {
+    BindUdp {
+        peer: std::net::Ipv4Addr,
+        port: u16,
+        owner: std::sync::Weak<TunnelHandle>,
+        reply: oneshot::Sender<io::Result<rfb_datagram::Datagram>>,
+    },
     Connect {
         ip: Ipv4Addr,
         port: u16,
@@ -682,6 +688,28 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
+    /// Bind the same port locally and remotely on the inner IPv4 interface.
+    pub async fn bind_udp(
+        &self,
+        peer: std::net::Ipv4Addr,
+        port: u16,
+    ) -> io::Result<rfb_datagram::Datagram> {
+        self.resolve_inner(&peer.to_string(), port)
+            .await
+            .map_err(io::Error::other)?;
+        let (reply, result) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::BindUdp {
+                peer,
+                port,
+                owner: Arc::downgrade(&self.handle),
+                reply,
+            })
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.await.map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
     /// Connects and establishes the OpenVPN session described by `profile`.
     ///
     /// This performs the outer connect, the control-channel TLS handshake,
@@ -1107,6 +1135,24 @@ async fn run(
 
         let mut fatal = false;
         match event {
+            Event::Command(Some(Command::BindUdp {
+                peer,
+                port,
+                owner,
+                reply,
+            })) => {
+                if let Some(handle) = owner.upgrade() {
+                    let stack = &mut driver.stack;
+                    let _ = reply.send(stack.datagrams.bind(
+                        &stack.iface,
+                        &mut stack.sockets,
+                        peer,
+                        port,
+                        handle.notify.clone(),
+                        handle,
+                    ));
+                }
+            }
             Event::Command(Some(Command::Connect { ip, port, reply })) => {
                 let result = driver.stack.connect(ip, port);
                 let _ = reply.send(result);

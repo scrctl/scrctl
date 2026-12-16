@@ -23,6 +23,8 @@ pub struct AppleVideoStream {
 
 enum Input {
     Udp(UdpSocket),
+    #[cfg(feature = "portable-media")]
+    Tunnel(rfb_io::route::Datagram),
     Framed {
         reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
         bytes: bytes::BytesMut,
@@ -36,6 +38,8 @@ impl Input {
         use tokio::io::AsyncReadExt;
         match self {
             Self::Udp(socket) => socket.recv(out).await,
+            #[cfg(feature = "portable-media")]
+            Self::Tunnel(socket) => socket.recv(out).await,
             Self::Framed { reader, bytes } => loop {
                 if bytes.len() >= 2 {
                     let n = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
@@ -66,6 +70,28 @@ impl AppleVideoStream {
     /// different strips. Unresolved gaps stay visible to the HEVC assembler.
     pub fn udp_tiles(
         socket: UdpSocket,
+        receiver: AppleVideoReceiver,
+        count: usize,
+    ) -> io::Result<Self> {
+        Self::tile_stream(Input::Udp(socket), receiver, count)
+    }
+
+    #[cfg(feature = "portable-media")]
+    pub(super) fn tunneled(
+        socket: rfb_io::route::Datagram,
+        receiver: AppleVideoReceiver,
+        tiled: bool,
+    ) -> io::Result<Self> {
+        let input = Input::Tunnel(socket);
+        if tiled {
+            Self::tile_stream(input, receiver, 4)
+        } else {
+            Ok(Self::with_input(input, receiver, Duration::from_millis(12)))
+        }
+    }
+
+    fn tile_stream(
+        input: Input,
         mut receiver: AppleVideoReceiver,
         count: usize,
     ) -> io::Result<Self> {
@@ -73,7 +99,7 @@ impl AppleVideoStream {
             return Err(io::Error::other("unsupported tile count"));
         }
         receiver.set_tile_count(count);
-        let mut stream = Self::new(socket, receiver, Duration::ZERO);
+        let mut stream = Self::with_input(input, receiver, Duration::ZERO);
         stream.tiled = true;
         stream.tiles = Some(Box::default());
         Ok(stream)
@@ -83,10 +109,13 @@ impl AppleVideoStream {
         if packet.len() != 26 || !packet.starts_with(&[0x81, 206, 0, 2]) {
             return Err(io::Error::other("invalid video feedback"));
         }
-        let Input::Udp(socket) = &self.socket else {
-            return Err(io::Error::other("expected UDP media"));
+        let sent = match &self.socket {
+            Input::Udp(socket) => socket.send(packet).await?,
+            #[cfg(feature = "portable-media")]
+            Input::Tunnel(socket) => socket.send(packet).await?,
+            Input::Framed { .. } => return Err(io::Error::other("expected UDP media")),
         };
-        if socket.send(packet).await? != packet.len() {
+        if sent != packet.len() {
             return Err(io::Error::other("incomplete feedback"));
         }
         Ok(())

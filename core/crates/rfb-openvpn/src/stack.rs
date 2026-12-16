@@ -71,8 +71,9 @@ impl Connection {
 
 /// The in-process smoltcp interface.
 pub(crate) struct Stack {
-    iface: Interface,
-    sockets: SocketSet<'static>,
+    pub(crate) iface: Interface,
+    pub(crate) datagrams: rfb_datagram::DatagramSet,
+    pub(crate) sockets: SocketSet<'static>,
     device: QueueDevice,
     connections: BTreeMap<u32, Connection>,
     ports: HashSet<u16>,
@@ -118,6 +119,7 @@ impl Stack {
         }
 
         Ok(Self {
+            datagrams: Default::default(),
             iface,
             sockets: SocketSet::new(Vec::new()),
             device,
@@ -234,6 +236,7 @@ impl Stack {
             return;
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        self.datagrams.pump(&mut self.sockets);
         self.pump_to_app();
         self.pump_to_tcp();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
@@ -583,5 +586,95 @@ mod tests {
         // A malformed port zero is rejected by the socket layer, not by
         // panicking.
         let _ = stack.connect(Ipv4Addr::new(10, 8, 0, 1), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_roundtrip_filters_peer_and_releases_port() {
+        use smoltcp::socket::udp;
+        use tokio::sync::Notify;
+        let config = |last| StackConfig {
+            local: Ipv4Addr::new(10, 8, 0, last),
+            prefix: 24,
+            gateway: None,
+            mtu: 1280,
+        };
+        let mut client = Stack::new(config(2), Arc::new(AtomicBool::new(false))).unwrap();
+        let mut server = Stack::new(config(1), Arc::new(AtomicBool::new(false))).unwrap();
+        let bind = |stack: &mut Stack, peer, port| {
+            stack.datagrams.bind(
+                &stack.iface,
+                &mut stack.sockets,
+                peer,
+                port,
+                Arc::new(Notify::new()),
+                Arc::new(()),
+            )
+        };
+        let mut a = bind(&mut client, config(1).local, 5901).unwrap();
+        let mut b = bind(&mut server, config(2).local, 5901).unwrap();
+        assert!(
+            matches!(bind(&mut client, config(1).local, 5901), Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse)
+        );
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 1024]);
+        let mut wrong = udp::Socket::new(buffer(), buffer());
+        wrong.bind(5902).unwrap();
+        wrong
+            .send_slice(b"wrong peer", (IpAddress::v4(10, 8, 0, 2), 5901))
+            .unwrap();
+        server.sockets.add(wrong);
+        a.send(b"openvpn inner udp").await.unwrap();
+        let mut buf = [0; 128];
+        let mut echoed = false;
+        for step in 0..100 {
+            let now = Instant::from_millis(step * 10);
+            client.poll(now);
+            let mut packets = Vec::new();
+            client.take_egress(&mut packets);
+            for packet in packets {
+                server.feed(packet);
+            }
+            server.poll(now);
+            if !echoed {
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(1), b.recv(&mut buf)).await
+                {
+                    assert_eq!(&buf[..n], b"openvpn inner udp");
+                    b.send(&buf[..n]).await.unwrap();
+                    echoed = true;
+                }
+            }
+            server.poll(now);
+            let mut packets = Vec::new();
+            server.take_egress(&mut packets);
+            for packet in packets {
+                client.feed(packet);
+            }
+            client.poll(now);
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(1), a.recv(&mut buf)).await
+            {
+                assert_eq!(&buf[..n], b"openvpn inner udp");
+                for extra in 0..10 {
+                    let now = Instant::from_millis((step + extra + 1) * 10);
+                    server.poll(now);
+                    let mut packets = Vec::new();
+                    server.take_egress(&mut packets);
+                    for packet in packets {
+                        client.feed(packet);
+                    }
+                    client.poll(now);
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), a.recv(&mut buf))
+                        .await
+                        .is_err(),
+                    "unexpected peer packet was delivered"
+                );
+                drop(a);
+                let _rebound = bind(&mut client, config(1).local, 5901).unwrap();
+                return;
+            }
+        }
+        panic!("UDP roundtrip did not complete");
     }
 }

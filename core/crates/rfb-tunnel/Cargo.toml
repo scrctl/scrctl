@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rfb-datagram = { path = "../rfb-datagram" }
 base64 = "0.22"
 boringtun = "0.7.1"
 ipnet = "2"

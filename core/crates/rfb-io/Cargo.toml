@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rfb-datagram = { path = "../rfb-datagram" }
 rfb-openvpn = { path = "../rfb-openvpn" }
 rfb-tunnel = { path = "../rfb-tunnel" }
 russh = "0.65"

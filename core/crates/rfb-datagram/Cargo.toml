@@ -1,0 +1,12 @@
+[package]
+name = "rfb-datagram"
+description = "Connected IPv4 datagrams for userspace tunnel drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["sync"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-udp"] }

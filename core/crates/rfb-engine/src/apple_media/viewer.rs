@@ -42,12 +42,20 @@ pub fn target(host: &str, size: &str) -> Result<(Ipv4Addr, u16, u16)> {
     }
 }
 
+use rfb_io::route::{Datagram, Route};
+
+enum MediaPath {
+    Direct(super::AppleMediaSockets),
+    Tunnel { audio: Datagram, video: Datagram },
+}
+
 async fn connect(
+    route: &Route,
     addr: Ipv4Addr,
     (width, height): (u16, u16),
     username: String,
     password: String,
-) -> Result<SdrSession<super::AppleMediaSockets>> {
+) -> Result<SdrSession<MediaPath>> {
     let mut config = SessionConfig::new(addr.to_string(), 5900);
     config.apple_session = true;
     config.username = Some(username);
@@ -55,7 +63,7 @@ async fn connect(
     config.mac_session_choice = Some(MacSessionChoice::Personal);
     let startup = timeout(
         Duration::from_secs(90),
-        AppleMediaStartup::connect_encrypted(config),
+        AppleMediaStartup::connect_encrypted_via(config, route),
     )
     .await??;
     if !startup.supports_virtual_display_media() || !startup.session.has_input_encryption() {
@@ -72,9 +80,26 @@ async fn connect(
             dynamic_resolution: false,
         })
         .await?;
-    let ready = timeout(Duration::from_secs(15), startup.prepare())
-        .await?
-        .map_err(|e| format!("media startup: {e:?}"))?;
+    let ready = timeout(
+        Duration::from_secs(15),
+        startup.prepare_with(async |session, audio_port, video_port| {
+            if matches!(route, Route::Direct) {
+                let sockets = session
+                    .bind_apple_media_sockets(MediaControl::Notification {
+                        audio_port,
+                        video_port,
+                    })
+                    .await?;
+                Ok(MediaPath::Direct(sockets))
+            } else {
+                let audio = route.tunnel_udp(addr, audio_port).await?;
+                let video = route.tunnel_udp(addr, video_port).await?;
+                Ok(MediaPath::Tunnel { audio, video })
+            }
+        }),
+    )
+    .await?
+    .map_err(|e| format!("media startup: {e:?}"))?;
     let tiled = width == 3840;
     let layout = if tiled {
         Layout::FourStrips
@@ -93,8 +118,8 @@ async fn connect(
 pub async fn run(
     addr: Ipv4Addr,
     size: (u16, u16),
-    username: String,
-    password: String,
+    credentials: (String, String),
+    route: Route,
     mut commands: mpsc::Receiver<Input>,
     output: mpsc::Sender<Output>,
     mut stop: oneshot::Receiver<()>,
@@ -102,7 +127,7 @@ pub async fn run(
     let configured = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
-        ready = connect(addr,size,username,password) => ready?,
+        ready = connect(&route,addr,size,credentials.0,credentials.1) => ready?,
     };
     let SdrSession {
         connection: conn,
@@ -114,12 +139,22 @@ pub async fn run(
     let mut held = Held::default();
     let mut control = conn.control;
     let mut pacing = PictureLossPacer::new(Instant::now());
+    // Hold the tunnel audio binding alongside video until teardown.
+    let (_audio, mut stream) = match conn.sockets {
+        MediaPath::Tunnel { audio, video } => (
+            Some(audio),
+            AppleVideoStream::tunneled(video, receiver, tiled)?,
+        ),
+        MediaPath::Direct(sockets) => (
+            None,
+            if tiled {
+                AppleVideoStream::udp_tiles(sockets.video, receiver, 4)?
+            } else {
+                AppleVideoStream::new(sockets.video, receiver, Duration::from_millis(12))
+            },
+        ),
+    };
     let pump = async {
-        let mut stream = if tiled {
-            AppleVideoStream::udp_tiles(conn.sockets.video, receiver, 4)?
-        } else {
-            AppleVideoStream::new(conn.sockets.video, receiver, Duration::from_millis(12))
-        };
         output
             .send(Output::Ready {
                 ssrc: video.remote_ssrc,
