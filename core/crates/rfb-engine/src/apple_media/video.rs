@@ -234,20 +234,37 @@ impl TileOrder {
 
     fn take_ready(&mut self, now: Instant) -> Option<Vec<u8>> {
         let first = Self::lane(&self.pending.first()?.data);
-        let expired = self.pending.len() >= usize::from(WINDOW) || self.deadline()? <= now;
+        // An unrelated SSRC cannot evict an active fragment from its
+        // authentication replay window. Keep a separate absolute queue cap.
+        let expired = self.pending.len() >= 4 * usize::from(WINDOW) || self.deadline()? <= now;
         let lane = match self.active {
             Some(active) if self.pending.iter().any(|p| Self::lane(&p.data) == active) => active,
             Some(_) if !expired => return None,
             _ => first,
         };
         let expected = self.next[lane];
-        let (index, nearest) = self
+        let mut packets = self
             .pending
             .iter()
             .enumerate()
-            .filter(|(_, p)| Self::lane(&p.data) == lane)
-            .min_by_key(|(_, p)| expected.map_or(0, |n| p.sequence.wrapping_sub(n)))?;
-        if !expired && expected.is_some_and(|n| n != nearest.sequence) {
+            .filter(|(_, p)| Self::lane(&p.data) == lane);
+        let (mut index, head) = packets.next()?;
+        // A new lane can already contain several packets while waiting
+        // behind another strip. Its first arrival need not be its first
+        // sequence. Anchor at that arrival and compare across u16 wrap.
+        let anchor = expected.unwrap_or(head.sequence);
+        let offset = |p: &Pending| p.sequence.wrapping_sub(anchor) as i16;
+        let mut nearest = offset(head);
+        let mut furthest = nearest;
+        for (i, p) in packets {
+            let delta = offset(p);
+            furthest = furthest.max(delta);
+            if delta < nearest {
+                index = i;
+                nearest = delta;
+            }
+        }
+        if !expired && expected.is_some() && nearest != 0 && furthest < WINDOW as i16 {
             return None;
         }
         let packet = self.pending.remove(index);
@@ -395,7 +412,65 @@ mod tests {
         for i in 0..WINDOW {
             assert!(!q.accept_now(&strip(8, i, true), deadline));
         }
-        assert_eq!(q.take_ready(deadline), Some(strip(8, 0, true)));
+        assert_eq!(q.take_ready(deadline), None);
+        assert!(!q.accept_now(&strip(7, 5, true), deadline));
+        assert_eq!(q.take_ready(deadline), Some(strip(7, 5, true)));
+        for i in 0..WINDOW {
+            assert_eq!(q.take_ready(deadline), Some(strip(8, i, true)));
+        }
+    }
+
+    #[test]
+    fn first_queued_strip_is_ordered_even_across_wrap() {
+        let now = Instant::now();
+        let mut q = TileOrder::default();
+        assert!(q.accept_now(&strip(0, 1, false), now));
+        for p in [strip(1, 0, true), strip(1, 65535, false), strip(0, 2, true)] {
+            assert!(!q.accept_now(&p, now));
+        }
+        assert_eq!(q.take_ready(now), Some(strip(0, 2, true)));
+        assert_eq!(q.take_ready(now), Some(strip(1, 65535, false)));
+        assert_eq!(q.take_ready(now), Some(strip(1, 0, true)));
+        assert_eq!(q.take_ready(now), None);
+        assert!(q.accept_now(&strip(1, 1, true), now));
+    }
+
+    #[test]
+    fn tiled_missing_packet_leaves_replay_window_or_hits_memory_cap() {
+        let now = Instant::now();
+        let mut q = TileOrder::default();
+        assert!(q.accept_now(&strip(0, 0, false), now));
+        assert!(!q.accept_now(&strip(0, WINDOW, false), now));
+        assert_eq!(q.take_ready(now), None);
+        assert!(!q.accept_now(&strip(0, WINDOW + 1, false), now));
+        assert_eq!(q.take_ready(now), Some(strip(0, WINDOW, false)));
+        assert_eq!(q.take_ready(now), Some(strip(0, WINDOW + 1, false)));
+        for i in 0..4 * WINDOW {
+            assert!(!q.accept_now(&strip(1, i, true), now));
+        }
+        assert_eq!(q.take_ready(now), Some(strip(1, 0, true)));
+    }
+
+    #[test]
+    fn simulated_two_hours_of_interleaved_strips_and_delayed_markers() {
+        let mut now = Instant::now();
+        let mut q = TileOrder::default();
+        for tick in 0..(2 * 3600 * 60u32) {
+            let n = (tick as u16).wrapping_mul(2);
+            for lane in [0, 2] {
+                assert!(q.accept_now(&strip(lane, n, false), now));
+                let end = strip(lane, n.wrapping_add(1), true);
+                let other = strip(lane + 1, tick as u16, true);
+                assert!(!q.accept_now(&other, now));
+                assert_eq!(q.take_ready(now), None);
+                let later = now + Duration::from_millis(11);
+                assert!(!q.accept_now(&end, later));
+                assert_eq!(q.take_ready(later), Some(end));
+                assert_eq!(q.take_ready(later), Some(other));
+            }
+            assert!(q.deadline().is_none());
+            now += Duration::from_nanos(16_666_667);
+        }
     }
 
     fn order() -> Reorder {
