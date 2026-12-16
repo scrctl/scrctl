@@ -99,13 +99,20 @@ inline one-bit bitmap masks. FILL, OPAQUE and ROP3 support solid colors
 and tiled images anchored to the surface, including snapshotting a source
 surface before writing to it. Offscreen xRGB surfaces are
 scoped to a display channel. Their contents become visible when copied
-to the primary surface. Solid PUT brushes support A1/A4/A8 text and
-one-pixel polylines, including closed paths. Cached masks, dashed lines,
-Bezier segments, patterned text or strokes and unsupported surface formats
-can still end a session. Only MJPEG is advertised for video. Its
-per-stream decoder handles size changes, clip lists and abbreviated JPEG
-tables. There is no audio/video clock synchronization or hardware video
-decode. GPU presentation is separate from image decoding.
+to the primary surface. Text with A1/A4/A8 coverage can use independent solid
+or tiled foreground and background brushes. Cosmetic strokes support
+line segments, closed paths, cubic Bézier curves and dash sequences,
+including an initial gap. Cached masks and unsupported surface formats
+can still end a session.
+
+All platforms negotiate MJPEG, with per-stream tables, size changes and
+clip lists. Apple builds also advertise H.264 and put it first when the
+server accepts codec preferences. The server still selects the encoder.
+VideoToolbox consumes Annex B access units, retaining reference pictures
+even for hidden frames. Each display channel permits up to four H.264
+sessions. Actual hardware use depends on the device and bitstream.
+The decoded BGRA frame still passes through host memory. Unscaled video
+copies only visible row spans. There is no audio/video clock synchronization.
 
 Input covers US set-1 keyboard transitions, pointer motion, buttons and
 vertical wheel. On macOS the SPICE display menu requests a new mouse
@@ -490,15 +497,28 @@ adapter ran two Xorg screens. QMP reported display and cursor channels
 0 and 1. The portable client observed an 800 × 600 red screen followed
 by a 1440 × 600 desktop with a 640 × 480 blue screen on the right.
 Both per-screen reads and a read spanning the seam matched the combined
-BGRA frame pixel for pixel. This checks Core compositing. GUI monitor
-selection and input on a physical client still need separate testing.
+BGRA frame pixel for pixel. This checks Core compositing.
+
+On the same date, the Mac GUI (CI build 450) connected over TLS to
+a disposable dual-QXL Linux guest with a spicevmc agent. Switching
+between all displays and each one separately showed the two solid
+colors as expected. Center clicks in single-display mode arrived at
+(400, 300) on display 0 and (320, 240) on display 1. With both visible,
+the agent observed continuous left-button state over the seam in both
+directions and release on the destination. This checks agent events,
+not application-level drag and drop.
+
+In another isolated guest, the same Mac client sent 33,554,432 bytes
+in 16,896 packets, verified byte for byte. Cancelling a 64 MiB upload
+delivered CANCELLED after 17,933,664 bytes. A third file of 4,099 bytes
+passed validation in the same session. The receiver validated in memory,
+so this does not check filesystem cleanup in the Windows guest agent.
 
 ## Remaining integration work
 
 - Check mobile window following, direct PVE login on mobile and
   reconnect after expiry on a live PVE server. The one-retry rule has GUI unit tests.
 - Track SSH, drag and clipboard file workflows in the [file transfer roadmap](../docs/ROADMAP.md).
-- Validate GUI monitor selection and input across independent channels,
-  audible output on mobile, cancellation and large file uploads on devices.
-- Extend drawing compatibility, video codecs and accelerated decoding.
-  Review native dependencies and redistribution before packaging.
+- Check audible output on mobile and guest-specific partial file cleanup.
+- Check live H.264 server selection, hardware usage and latency, and
+  evaluate Android video decoding on representative devices.
