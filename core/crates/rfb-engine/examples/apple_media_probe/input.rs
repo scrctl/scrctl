@@ -1,5 +1,5 @@
-//! Input for the explicitly interactive, authenticated viewer. Only fixed-size
-//! records on the launcher's private stdin after the account handshake.
+//! Input for the explicitly interactive, authenticated viewer. Eight-byte
+//! headers with bounded UTF-8 text on the launcher's private stdin after the account handshake.
 use rfb_engine::apple_input::keysym_to_apple_keycode;
 use rfb_engine::session::{Session, SessionError};
 use std::io::Read;
@@ -20,6 +20,11 @@ pub enum Input {
     },
     Release,
     PictureLoss,
+    Sharing(u32),
+    Clipboard {
+        generation: u32,
+        text: String,
+    },
     Ignore,
 }
 
@@ -63,6 +68,36 @@ fn parse(record: [u8; 8], width: u16, height: u16) -> Option<Input> {
     }
 }
 
+// Private pipe protocol. Generation zero disables sharing. Nonzero
+// generations are issued only by a foreground controlling window.
+pub const MAX_TEXT: usize = 4088;
+
+fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Input> {
+    let mut record = [0; 8];
+    source.read_exact(&mut record).ok()?;
+    let Some((width, height)) = control else {
+        return (record == [4, 0, 0, 0, 0, 0, 0, 0]).then_some(Input::PictureLoss);
+    };
+    if record[0] == 5 && record[1] == 0 {
+        let generation = u32::from_be_bytes(record[2..6].try_into().ok()?);
+        let len = usize::from(u16::from_be_bytes([record[6], record[7]]));
+        if len == 0 {
+            return Some(Input::Sharing(generation));
+        }
+        if len > MAX_TEXT || generation == 0 {
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        source.read_exact(&mut bytes).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        if text.contains('\0') {
+            return None;
+        }
+        return Some(Input::Clipboard { generation, text });
+    }
+    parse(record, width, height)
+}
+
 pub fn listen(
     mut source: impl Read + Send + 'static,
     control: Option<(u16, u16)>,
@@ -70,15 +105,7 @@ pub fn listen(
     let (tx, rx) = mpsc::channel(64);
     // An OS thread keeps partial reads intact across tokio::select! cancellation.
     std::thread::spawn(move || {
-        let (width, height) = control.unwrap_or_default();
-        let mut record = [0; 8];
-        while source.read_exact(&mut record).is_ok() {
-            let Some(event) = parse(record, width, height) else {
-                break;
-            };
-            if control.is_none() && event != Input::PictureLoss {
-                break;
-            }
+        while let Some(event) = read_event(&mut source, control) {
             if tx.blocking_send(event).is_err() {
                 break;
             }
@@ -91,6 +118,7 @@ pub fn listen(
 pub struct Held {
     keys: Vec<u32>,
     pointer: Option<(u16, u16)>,
+    pub sharing: u32,
 }
 
 impl Held {
@@ -124,6 +152,20 @@ impl Held {
                 }
                 session.send_key(down, symbol).await?;
             }
+            Input::Sharing(generation) => {
+                if self.sharing != generation {
+                    session.set_clipboard_sharing(generation != 0).await?;
+                    self.sharing = generation;
+                }
+            }
+            Input::Clipboard { generation, text } => {
+                if generation != 0 && generation == self.sharing {
+                    match session.send_clipboard(&text, true).await {
+                        Ok(()) | Err(SessionError::InvalidInput(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             Input::Release => self.release(session).await?,
             Input::Ignore | Input::PictureLoss => {}
         }
@@ -144,6 +186,36 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_requires_control_and_a_complete_bounded_utf8_record() {
+        let text = "文本🍎";
+        let mut msg = vec![5, 0, 0, 0, 0, 9, 0, text.len() as u8];
+        msg.extend_from_slice(text.as_bytes());
+        let control = Some((1280, 720));
+        assert!(read_event(&mut msg.as_slice(), None).is_none());
+        assert_eq!(
+            read_event(&mut msg.as_slice(), control),
+            Some(Input::Clipboard {
+                generation: 9,
+                text: text.into()
+            })
+        );
+        for end in 0..msg.len() {
+            assert!(read_event(&mut &msg[..end], control).is_none());
+        }
+        for data in [
+            vec![5, 0, 0, 0, 0, 0, 0, 1, 65],
+            vec![5, 0, 0, 0, 0, 9, 0, 1, 255],
+            vec![5, 0, 0, 0, 0, 9, 0, 1, 0],
+            vec![5, 0, 0, 0, 0, 9, 255, 255],
+        ] {
+            assert!(read_event(&mut data.as_slice(), control).is_none());
+        }
+        let mut wire = &b"\x05\0\0\0\0\x09\0\0\x05\0\0\0\0\0\0\0"[..];
+        assert_eq!(read_event(&mut wire, control), Some(Input::Sharing(9)));
+        assert_eq!(read_event(&mut wire, control), Some(Input::Sharing(0)));
+    }
+
     #[test]
     fn feedback_only_pipe_never_delivers_input() {
         let data = [[4, 0, 0, 0, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0, 0, 0]].concat();

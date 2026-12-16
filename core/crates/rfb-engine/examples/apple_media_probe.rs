@@ -141,6 +141,19 @@ async fn reference_sdr(
     configured.map_err(|e| format!("configuration: {e:?}").into())
 }
 
+// A zero RTP length introduces a clipboard event on the private pipe.
+// Older viewers never enable clipboard sharing and only receive RTP.
+fn clipboard_event(out: &mut impl Write, generation: u32, text: &str) -> std::io::Result<()> {
+    if generation == 0 || text.len() > input::MAX_TEXT || text.contains(char::from(0)) {
+        return Ok(());
+    }
+    out.write_all(&[0, 0])?;
+    out.write_all(&generation.to_be_bytes())?;
+    out.write_all(&(text.len() as u16).to_be_bytes())?;
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
 async fn exchange(
     ready: AppleMediaReady<PathMedia>,
     tiled: bool,
@@ -311,7 +324,14 @@ async fn exchange(
                 }
             },
             event = conn.session.next_event() => {
-                if matches!(event, None | Some(Event::Disconnected { .. })) { break; }
+                match event {
+                    None | Some(Event::Disconnected { .. }) => break,
+                    Some(Event::Clipboard { text }) if !text.is_empty() => {
+                        clipboard_event(&mut output, held.sharing, &text)?;
+                    }
+                    Some(Event::ClipboardRequest) => clipboard_event(&mut output, held.sharing, "")?,
+                    _ => {}
+                }
             }
         }
     }
@@ -578,6 +598,22 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_pipe_uses_a_separate_frame_type_and_drops_disabled_updates() {
+        let mut wire = Vec::new();
+        clipboard_event(&mut wire, 0, "off").unwrap();
+        clipboard_event(&mut wire, 1, &"x".repeat(input::MAX_TEXT + 1)).unwrap();
+        assert!(wire.is_empty());
+        clipboard_event(&mut wire, 12, "中").unwrap();
+        assert_eq!(
+            wire,
+            [&[0, 0, 0, 0, 0, 12, 0, 3][..], "中".as_bytes()].concat()
+        );
+        wire.clear();
+        clipboard_event(&mut wire, 13, "").unwrap();
+        assert_eq!(wire, [0, 0, 0, 0, 0, 13, 0, 0]);
+    }
+
     #[test]
     fn second_loss_inside_cooldown_is_coalesced_not_dropped() {
         let start = Instant::now();
