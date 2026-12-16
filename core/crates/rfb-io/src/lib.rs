@@ -1,5 +1,6 @@
 //! Transports for the RFB protocol.
 
+pub mod route;
 pub mod ssh;
 pub mod tcp;
 pub mod tunnel;

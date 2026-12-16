@@ -14,10 +14,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x509_cert::{Certificate, der::Decode};
 use zeroize::Zeroizing;
 
@@ -139,6 +136,16 @@ impl Viewer {
         })
     }
 
+    pub(crate) fn with_route(mut self, route: crate::Route) -> Result<Self> {
+        self.endpoint
+            .get_mut()
+            .map_err(|_| Error::Closed)?
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .route = route;
+        Ok(self)
+    }
+
     pub async fn connect(&self, view_only: bool) -> Result<Session> {
         let ep = self
             .endpoint
@@ -151,9 +158,8 @@ impl Viewer {
 }
 
 impl Proxy {
-    pub(crate) async fn open(&self) -> Result<TcpStream> {
-        let mut tcp = TcpStream::connect((self.address.as_str(), self.port)).await?;
-        tcp.set_nodelay(true)?;
+    pub(crate) async fn open(&self, route: &crate::Route) -> Result<crate::BoxedTransport> {
+        let mut tcp = crate::dial(route, &self.address, self.port).await?;
         let t = self.target.as_str();
         let req = Zeroizing::new(format!("CONNECT {t} HTTP/1.1\r\nHost: {t}\r\n\r\n"));
         tcp.write_all(req.as_bytes()).await?;
@@ -368,7 +374,7 @@ mod tests {
             port: listener.local_addr().unwrap().port(),
             target: Zeroizing::new("pvespiceproxy:sample:5901".into()),
         };
-        let (result, ()) = tokio::join!(proxy.open(), async {
+        let (result, ()) = tokio::join!(proxy.open(&crate::Route::Direct), async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut req = [0; 512];
             assert!(stream.read(&mut req).await.unwrap() > 0);

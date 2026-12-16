@@ -14,6 +14,11 @@ use rfb_engine::session::{
 };
 
 mod frame_pixels;
+mod tunnel;
+pub use tunnel::{
+    NetworkCapability, NetworkRoute, NetworkTunnelKind, TunnelSpec, network_tunnel_capabilities,
+    open_network_tunnel,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -647,6 +652,25 @@ impl ConnectionAttempt {
             biased;
             _=cancelled.wait_for(|value| *value)=>Err(spice::failure(spice_engine::Error::Closed)),
             session=spice_engine::Session::connect(host,port,ticket,ca_pem.as_deref(),view_only)=>{
+                Ok(Arc::new(RemoteSession{session:Backend::Spice(session.map_err(spice::failure)?)}))
+            }
+        }
+    }
+
+    pub async fn connect_spice_via(
+        &self,
+        route: Arc<NetworkRoute>,
+        host: String,
+        port: u16,
+        ticket: String,
+        ca_pem: Option<String>,
+        view_only: bool,
+    ) -> Result<Arc<RemoteSession>, SessionFailure> {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            _=cancelled.wait_for(|value| *value)=>Err(spice::failure(spice_engine::Error::Closed)),
+            session=spice_engine::Session::connect_via(host,port,ticket,ca_pem.as_deref(),view_only,route.0.clone())=>{
                 Ok(Arc::new(RemoteSession{session:Backend::Spice(session.map_err(spice::failure)?)}))
             }
         }

@@ -3,7 +3,7 @@ use spice_engine::proxmox;
 use std::sync::Arc;
 
 #[derive(uniffi::Object)]
-pub struct ProxmoxClient(proxmox::Client);
+pub struct ProxmoxClient(pub(crate) proxmox::Client);
 
 #[derive(uniffi::Record)]
 pub struct ProxmoxMachine {

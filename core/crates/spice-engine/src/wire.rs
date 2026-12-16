@@ -4,10 +4,7 @@ use crate::{Error, Result};
 use rsa::{Oaep, RsaPublicKey, pkcs8::DecodePublicKey};
 use rustls::{RootCertStore, pki_types::ServerName};
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use zeroize::Zeroizing;
 
@@ -24,6 +21,7 @@ fn avc_is_optional_and_mjpeg_always_available() {
 }
 
 pub(crate) struct Endpoint {
+    pub(crate) route: crate::Route,
     host: String,
     port: u16,
     ticket: Zeroizing<Vec<u8>>,
@@ -66,6 +64,7 @@ impl Endpoint {
         }
         let cfg = crate::viewer::tls(roots, subject)?;
         Ok(Self {
+            route: crate::Route::Direct,
             proxy,
             host,
             port,
@@ -83,10 +82,10 @@ impl Endpoint {
     async fn open(&self, session: u32, kind: u8, id: u8) -> Result<Channel> {
         let name = ServerName::try_from(self.host.clone()).map_err(|_| Error::Configuration)?;
         let tcp = match &self.proxy {
-            Some(proxy) => proxy.open().await?,
-            None => TcpStream::connect((self.host.as_str(), self.port)).await?,
+            Some(proxy) => proxy.open(&self.route).await?,
+            None => crate::dial(&self.route, &self.host, self.port).await?,
         };
-        tcp.set_nodelay(true)?;
+
         let mut io = self.tls.connect(name, tcp).await.map_err(|_| Error::Tls)?;
         let mut req = b"REDQ".to_vec();
         for value in [2u32, 2, 26, session] {
@@ -176,7 +175,7 @@ impl Endpoint {
 }
 
 pub(crate) struct Channel {
-    io: tokio::io::ReadHalf<TlsStream<TcpStream>>,
+    io: tokio::io::ReadHalf<TlsStream<crate::BoxedTransport>>,
     pub writer: Writer,
     pub peer_caps: u32,
     pub avc: bool,
@@ -186,7 +185,9 @@ pub(crate) struct Channel {
 }
 
 #[derive(Clone)]
-pub(crate) struct Writer(Arc<tokio::sync::Mutex<tokio::io::WriteHalf<TlsStream<TcpStream>>>>);
+pub(crate) struct Writer(
+    Arc<tokio::sync::Mutex<tokio::io::WriteHalf<TlsStream<crate::BoxedTransport>>>>,
+);
 impl Writer {
     pub async fn send(&self, id: u16, body: &[u8]) -> Result<()> {
         let mut data = Vec::with_capacity(body.len() + 6);
@@ -198,8 +199,13 @@ impl Writer {
     }
 }
 impl Channel {
-    pub async fn send(&self, id: u16, body: &[u8]) -> Result<()> {
-        self.writer.send(id, body).await
+    // A pending write borrows just the synchronized writer, never the read half.
+    pub fn send<'a>(
+        &'a self,
+        id: u16,
+        body: &'a [u8],
+    ) -> impl Future<Output = Result<()>> + Send + 'a {
+        self.writer.send(id, body)
     }
     pub async fn next(&mut self) -> Result<(u16, Vec<u8>)> {
         loop {

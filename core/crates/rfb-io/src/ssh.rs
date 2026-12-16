@@ -156,56 +156,73 @@ impl From<russh::Error> for SshError {
 /// SSH channel and releases the underlying connection once no other channels
 /// are open.
 pub async fn connect_ssh(config: &SshConfig) -> Result<BoxedTransport, SshError> {
-    let handler = ClientHandler {
-        host_key: config.host_key.clone(),
-    };
-    let ssh_config = client::Config {
-        nodelay: true,
-        ..Default::default()
-    };
-
-    let mut handle = client::connect(
-        Arc::new(ssh_config),
-        (config.host.as_str(), config.port),
-        handler,
+    SshConnection::start(
+        &config.host,
+        config.port,
+        &config.username,
+        &config.auth,
+        &config.host_key,
     )
-    .await?;
-
-    match &config.auth {
-        SshAuth::Password(password) => {
-            let result = handle
-                .authenticate_password(config.username.as_str(), password.as_str())
-                .await?;
-            if !result.success() {
-                return Err(SshError::Auth(
-                    "password authentication was rejected by the server".to_owned(),
-                ));
-            }
-        }
-        SshAuth::PrivateKey { path, passphrase } => {
-            let key = load_private_key(path, passphrase.as_deref()).await?;
-            authenticate_private_key(&mut handle, config.username.as_str(), key).await?;
-        }
-        SshAuth::PrivateKeyData { pem, passphrase } => {
-            let key = decode_secret_key(pem, passphrase.as_deref())
-                .map_err(|error| SshError::KeyLoad(format!("private key: {error}")))?;
-            authenticate_private_key(&mut handle, config.username.as_str(), key).await?;
-        }
-    }
-
-    let channel = handle
-        .channel_open_direct_tcpip(
-            config.target_host.as_str(),
-            u32::from(config.target_port),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .map_err(|error| SshError::Channel(error.to_string()))?;
-
-    Ok(Box::new(channel.into_stream()))
+    .await?
+    .open(&config.target_host, config.target_port)
+    .await
 }
 
+/// One authenticated jump host can carry multiple independent TCP streams.
+pub struct SshConnection(client::Handle<ClientHandler>);
+
+impl SshConnection {
+    pub async fn start(
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &SshAuth,
+        host_key: &HostKeyPolicy,
+    ) -> Result<Self, SshError> {
+        let handler = ClientHandler {
+            host_key: host_key.clone(),
+        };
+        let ssh_config = client::Config {
+            nodelay: true,
+            ..Default::default()
+        };
+
+        let mut handle = client::connect(Arc::new(ssh_config), (host, port), handler).await?;
+
+        match auth {
+            SshAuth::Password(password) => {
+                let result = handle
+                    .authenticate_password(username, password.as_str())
+                    .await?;
+                if !result.success() {
+                    return Err(SshError::Auth(
+                        "password authentication was rejected by the server".to_owned(),
+                    ));
+                }
+            }
+            SshAuth::PrivateKey { path, passphrase } => {
+                let key = load_private_key(path, passphrase.as_deref()).await?;
+                authenticate_private_key(&mut handle, username, key).await?;
+            }
+            SshAuth::PrivateKeyData { pem, passphrase } => {
+                let key = decode_secret_key(pem, passphrase.as_deref())
+                    .map_err(|error| SshError::KeyLoad(format!("private key: {error}")))?;
+                authenticate_private_key(&mut handle, username, key).await?;
+            }
+        }
+
+        Ok(Self(handle))
+    }
+    pub async fn open(&self, host: &str, port: u16) -> Result<BoxedTransport, SshError> {
+        let channel = self
+            .0
+            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+            .await
+            .map_err(|error| SshError::Channel(error.to_string()))?;
+
+        Ok(Box::new(channel.into_stream()))
+    }
+}
 async fn authenticate_private_key(
     handle: &mut russh::client::Handle<ClientHandler>,
     username: &str,
@@ -447,6 +464,48 @@ mod tests {
         let debug = format!("{private_key:?}");
         assert!(!debug.contains("open sesame"));
         assert!(debug.contains("redacted"));
+    }
+
+    #[tokio::test]
+    async fn one_route_carries_independent_channels_and_rejects_an_unreachable_target() {
+        let (address, fingerprint) = start_server().await;
+        use crate::route::{Capability, SshAuthSettings, SshSettings, TunnelKind, open_tunnel};
+        let config = SshSettings {
+            host: "127.0.0.1".to_owned(),
+            port: address.port(),
+            username: USER.to_owned(),
+            auth: SshAuthSettings::Password(PASSWORD.to_owned()),
+            host_key_fingerprint: Some(fingerprint.replace(':', "").to_uppercase()),
+        };
+        let route = open_tunnel(None, None, Some(&config))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.capabilities(), TunnelKind::Ssh.capabilities());
+        assert_eq!(route.capabilities(), &[Capability::TcpStream]);
+        let (a, b) = tokio::join!(
+            route.tcp(TARGET_HOST, TARGET_PORT),
+            route.tcp(TARGET_HOST, TARGET_PORT)
+        );
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        tokio::time::timeout(IO_TIMEOUT, async {
+            a.write_all(b"api").await.unwrap();
+            b.write_all(b"vm!").await.unwrap();
+            let mut buf = [0; 3];
+            b.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"vm!");
+            a.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"api");
+            let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            assert!(
+                route
+                    .tcp("127.0.0.1", local.local_addr().unwrap().port())
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

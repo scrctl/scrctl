@@ -12,6 +12,8 @@ use wire::{Channel, Endpoint, u16_at, u32_at};
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("SPICE tunnel connection failed")]
+    Tunnel,
     #[error("SPICE input is disabled or unsupported")]
     Input,
     #[error("Invalid SPICE endpoint or ticket")]
@@ -39,6 +41,20 @@ pub enum Error {
     #[error("SPICE network error: {0}")]
     Network(#[from] std::io::Error),
 }
+use rfb_io::{
+    BoxedTransport,
+    route::{Capability, Route, RouteError},
+};
+
+async fn dial(route: &Route, host: &str, port: u16) -> Result<BoxedTransport> {
+    if !route.capabilities().contains(&Capability::TcpStream) {
+        return Err(Error::Tunnel);
+    }
+    route.tcp(host, port).await.map_err(|e| match e {
+        RouteError::Io(e) => Error::Network(e),
+        RouteError::Conflict | RouteError::Tunnel(_) | RouteError::Ssh(_) => Error::Tunnel,
+    })
+}
 pub type Result<T> = std::result::Result<T, Error>;
 mod agent;
 mod control;
@@ -58,7 +74,7 @@ async fn attach(
     }
     let session = u32_at(&init, 0)?;
     let mut mouse = MouseNegotiation::new(view_only);
-    mouse.handle(&main, id, &init).await?;
+    mouse.handle(&main.writer, id, &init).await?;
     main.send(104, &[]).await?;
     let channels = loop {
         let (id, list) = main.next().await?;
@@ -75,7 +91,7 @@ async fn attach(
                     .map(|c| (c[0], c[1]))
                     .collect::<Vec<_>>();
             }
-            _ => mouse.handle(&main, id, &list).await?,
+            _ => mouse.handle(&main.writer, id, &list).await?,
         }
     };
     if !channels.contains(&(2, 0)) {
@@ -168,7 +184,20 @@ impl Session {
         ca: Option<&str>,
         view_only: bool,
     ) -> Result<Self> {
-        Self::connect_endpoint(Endpoint::new(host, port, ticket, ca)?, view_only).await
+        Self::connect_via(host, port, ticket, ca, view_only, Route::Direct).await
+    }
+
+    pub async fn connect_via(
+        host: String,
+        port: u16,
+        ticket: String,
+        ca: Option<&str>,
+        view_only: bool,
+        route: Route,
+    ) -> Result<Self> {
+        let mut ep = Endpoint::new(host, port, ticket, ca)?;
+        ep.route = route;
+        Self::connect_endpoint(ep, view_only).await
     }
     async fn connect_endpoint(ep: Endpoint, view_only: bool) -> Result<Self> {
         tokio::time::timeout(
@@ -270,7 +299,7 @@ impl Session {
                 };
                 let old = mouse.agent.status();
                 bridge.prune_resize(&mut mouse.agent)?;
-                mouse.handle(&main, kind, &b).await?;
+                mouse.handle(&main.writer, kind, &b).await?;
                 if interactive {
                     bridge.update(&mut mouse.agent)?;
                     let status = mouse.agent.status();

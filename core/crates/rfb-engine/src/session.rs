@@ -12,7 +12,8 @@ use std::task::{Context, Poll};
 use bytes::{Buf, BytesMut};
 pub use rfb_codec::{CursorShape, Rect};
 use rfb_codec::{DecodeError, Decoder, Framebuffer};
-use rfb_io::{HostKeyPolicy, SshAuth, SshConfig as IoSshConfig};
+use rfb_io::route::open_tunnel;
+pub use rfb_io::route::{OpenVpnSettings, SshAuthSettings, SshSettings, WireGuardSettings};
 use rfb_proto::apple_media::{MediaControl, SingleVideoConfiguration};
 use rfb_proto::encoding::Encoding;
 use rfb_proto::messages::{
@@ -156,46 +157,6 @@ pub struct SessionConfig {
     /// Mutually exclusive with `wireguard` and `ssh`.
     pub openvpn: Option<OpenVpnSettings>,
     pub ssh: Option<SshSettings>,
-}
-
-/// Userspace WireGuard settings for reaching the RFB target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireGuardSettings {
-    /// Full wg-quick style configuration text (`[Interface]`/`[Peer]`).
-    pub wg_quick: String,
-    /// Fall back to the system resolver when the tunnel DNS fails.
-    pub dns_fallback: bool,
-    /// TCP handshake timeout for inner connections, in seconds.
-    pub connect_timeout_secs: u64,
-}
-
-/// Userspace OpenVPN settings for reaching the RFB target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenVpnSettings {
-    /// Full `.ovpn` client profile text with inline certificates and keys.
-    pub profile: String,
-    /// TCP handshake timeout for the inner connection, in seconds.
-    pub connect_timeout_secs: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SshSettings {
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub auth: SshAuthSettings,
-    /// Optional SHA-256 host-key fingerprint; when empty the first key is
-    /// accepted (TOFU pinning is surfaced by the frontend later).
-    pub host_key_fingerprint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SshAuthSettings {
-    Password(String),
-    PrivateKey {
-        pem: String,
-        passphrase: Option<String>,
-    },
 }
 
 impl SessionConfig {
@@ -1029,6 +990,20 @@ impl crate::apple_media::AppleMediaStartup {
     }
 }
 
+impl From<rfb_io::route::RouteError> for SessionError {
+    fn from(error: rfb_io::route::RouteError) -> Self {
+        use rfb_io::route::RouteError;
+        match error {
+            RouteError::Conflict => {
+                Self::Protocol("WireGuard, OpenVPN and SSH tunnels cannot be combined")
+            }
+            RouteError::Io(e) => Self::Io(e),
+            RouteError::Tunnel(e) => Self::Tunnel(e),
+            RouteError::Ssh(e) => Self::Ssh(e),
+        }
+    }
+}
+
 impl Session {
     pub fn set_dct_backend(&self, provider: Option<Box<dyn rfb_codec::dct_backend::DctBackend>>) {
         *self.dct_selection.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1043,77 +1018,22 @@ impl Session {
         config: SessionConfig,
         media: Option<broadcast::Sender<Vec<u8>>>,
     ) -> Result<Self, SessionError> {
-        let tunnel_count = [
-            config.wireguard.is_some(),
-            config.openvpn.is_some(),
-            config.ssh.is_some(),
-        ]
-        .into_iter()
-        .filter(|active| *active)
-        .count();
-        if tunnel_count > 1 {
-            return Err(SessionError::Protocol(
-                "WireGuard, OpenVPN and SSH tunnels cannot be combined",
-            ));
-        }
         let diagnostics = Arc::new(DiagnosticCounters::default());
         let mut direct_endpoints = None;
-        let stream: rfb_io::BoxedTransport = if let Some(wireguard) = &config.wireguard {
-            let options = rfb_io::TunnelOptions {
-                dns_fallback: wireguard.dns_fallback,
-                connect_timeout: std::time::Duration::from_secs(
-                    wireguard.connect_timeout_secs.max(1),
-                ),
-            };
-            let dialer = rfb_io::TunnelDialer::start(&wireguard.wg_quick, options)
-                .await
-                .map_err(|error| SessionError::Tunnel(error.to_string()))?;
-            dialer
-                .dial_tcp(&config.host, config.port)
-                .await
-                .map_err(|error| SessionError::Tunnel(error.to_string()))?
-        } else if let Some(openvpn) = &config.openvpn {
-            let profile = rfb_openvpn::OvpnConfig::parse(&openvpn.profile).map_err(|error| {
-                SessionError::Tunnel(format!("invalid OpenVPN profile: {error}"))
-            })?;
-            let options = rfb_openvpn::TunnelOptions {
-                connect_timeout: std::time::Duration::from_secs(
-                    openvpn.connect_timeout_secs.max(1),
-                ),
-                ..rfb_openvpn::TunnelOptions::default()
-            };
-            let tunnel = rfb_openvpn::Tunnel::connect(profile, options)
-                .await
-                .map_err(|error| SessionError::Tunnel(error.to_string()))?;
-            let stream = tunnel
-                .connect_tcp(&config.host, config.port)
-                .await
-                .map_err(|error| SessionError::Tunnel(error.to_string()))?;
-            Box::new(stream)
-        } else if let Some(ssh) = &config.ssh {
-            let host_key = match ssh.host_key_fingerprint.as_deref() {
-                Some(fingerprint) if !fingerprint.trim().is_empty() => {
-                    HostKeyPolicy::PinSha256(fingerprint.trim().to_owned())
-                }
-                _ => HostKeyPolicy::AcceptAny,
-            };
-            let auth = match &ssh.auth {
-                SshAuthSettings::Password(password) => SshAuth::Password(password.clone()),
-                SshAuthSettings::PrivateKey { pem, passphrase } => SshAuth::PrivateKeyData {
-                    pem: pem.clone(),
-                    passphrase: passphrase.clone(),
-                },
-            };
-            let ssh_config = IoSshConfig {
-                host: ssh.host.clone(),
-                port: ssh.port,
-                username: ssh.username.clone(),
-                auth,
-                host_key,
-                target_host: config.host.clone(),
-                target_port: config.port,
-            };
-            rfb_io::connect_ssh(&ssh_config).await?
+        let stream: rfb_io::BoxedTransport = if let Some(route) = open_tunnel(
+            config.wireguard.as_ref(),
+            config.openvpn.as_ref(),
+            config.ssh.as_ref(),
+        )
+        .await?
+        {
+            if !route
+                .capabilities()
+                .contains(&rfb_io::route::Capability::TcpStream)
+            {
+                return Err(SessionError::Protocol("VNC requires TCP"));
+            }
+            route.tcp(&config.host, config.port).await?
         } else {
             let stream = rfb_io::connect_tcp(&config.host, config.port).await?;
             direct_endpoints = stream

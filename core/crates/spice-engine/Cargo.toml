@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rfb-io = { path = "../rfb-io" }
 form_urlencoded = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
