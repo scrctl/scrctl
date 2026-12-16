@@ -136,6 +136,31 @@ static inline void pixels8(uint8_t *out, const uint8_t *yp, int16x8_t u,
   bgra.val[3] = vdup_n_u8(255);
   vst4_u8(out, bgra);
 }
+
+// 4:2:0 shares chroma across a 2x2 block. Compute the three signed
+// corrections once, then add luminance for both rows before rounding.
+static inline void pair8(uint8_t *out, const uint8_t *yp, int stride, int pitch,
+                         int16x4_t u, int16x4_t v, int bias, int cy, int rv,
+                         int gu, int gv, int bu) {
+  int32x4_t b = vmull_n_s16(u, bu);
+  int32x4_t g = vmlsl_n_s16(vmull_n_s16(u, -gu), v, gv);
+  int32x4_t r = vmull_n_s16(v, rv);
+  for (int i = 0; i < 2; ++i) {
+    int16x8_t y = vreinterpretq_s16_u16(
+        vsubl_u8(vld1_u8(yp + i * stride), vdup_n_u8(bias)));
+    int32x4_t lo = vmull_n_s16(vget_low_s16(y), cy);
+    int32x4_t hi = vmull_high_n_s16(y, cy);
+    uint8x8x4_t pixels;
+    pixels.val[0] = pack8(vaddq_s32(lo, vzip1q_s32(b, b)),
+                          vaddq_s32(hi, vzip2q_s32(b, b)));
+    pixels.val[1] = pack8(vaddq_s32(lo, vzip1q_s32(g, g)),
+                          vaddq_s32(hi, vzip2q_s32(g, g)));
+    pixels.val[2] = pack8(vaddq_s32(lo, vzip1q_s32(r, r)),
+                          vaddq_s32(hi, vzip2q_s32(r, r)));
+    pixels.val[3] = vdup_n_u8(255);
+    vst4_u8(out + i * pitch, pixels);
+  }
+}
 #endif
 
 static uint8_t clamp(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
@@ -160,6 +185,8 @@ static bool convert(const Avc *d, const uint8_t *src, size_t bytes,
     const uint8_t *vp = v + (row / 2) * chroma_stride;
     int x = d->left;
 #if defined(__aarch64__)
+    bool pair = !(row & 1) && row + 1 < d->top + d->height &&
+                !(x & 1) && d->width % 16 == 0;
     if (!(x & 1)) {
       for (; x + 16 <= d->left + d->width; x += 16) {
         uint8x8x2_t uv;
@@ -173,12 +200,23 @@ static bool convert(const Avc *d, const uint8_t *src, size_t bytes,
             vreinterpretq_s16_u16(vsubl_u8(uv.val[0], vdup_n_u8(128)));
         int16x8_t cr =
             vreinterpretq_s16_u16(vsubl_u8(uv.val[1], vdup_n_u8(128)));
-        pixels8(out, yp + x, vzip1q_s16(cb, cb), vzip1q_s16(cr, cr),
-                full ? 0 : 16, cy, rv, gu, gv, bu);
-        pixels8(out + 32, yp + x + 8, vzip2q_s16(cb, cb), vzip2q_s16(cr, cr),
-                full ? 0 : 16, cy, rv, gu, gv, bu);
+        if (pair) {
+          pair8(out, yp + x, d->stride, d->width * 4, vget_low_s16(cb),
+                vget_low_s16(cr), full ? 0 : 16, cy, rv, gu, gv, bu);
+          pair8(out + 32, yp + x + 8, d->stride, d->width * 4, vget_high_s16(cb),
+                vget_high_s16(cr), full ? 0 : 16, cy, rv, gu, gv, bu);
+        } else {
+          pixels8(out, yp + x, vzip1q_s16(cb, cb), vzip1q_s16(cr, cr),
+                  full ? 0 : 16, cy, rv, gu, gv, bu);
+          pixels8(out + 32, yp + x + 8, vzip2q_s16(cb, cb), vzip2q_s16(cr, cr),
+                  full ? 0 : 16, cy, rv, gu, gv, bu);
+        }
         out += 64;
       }
+    }
+    if (pair) {
+      ++row;
+      out += d->width * 4;
     }
 #endif
     for (; x < d->left + d->width; x++) {
@@ -193,11 +231,12 @@ static bool convert(const Avc *d, const uint8_t *src, size_t bytes,
   return true;
 }
 
-// One low-latency access unit in display order. Return 0 when the codec is
-// still priming. Bound every dequeue so a stalled stream cannot block forever.
+// One low-latency access unit in display order. Return 0 while priming,
+// 1 for BGRA output, 2 for a consumed hidden picture, or a negative error.
+// Bound every dequeue so a stalled stream cannot block forever.
 int scr_avc_frame(Avc *d, const uint8_t *data, size_t len, uint8_t *out,
                   size_t capacity) {
-  if (!d || !data || !len || !out ||
+  if (!d || !data || !len ||
       capacity != (size_t)d->width * d->height * 4)
     return -1;
   ssize_t in = AMediaCodec_dequeueInputBuffer(d->codec, 40000);
@@ -231,6 +270,11 @@ int scr_avc_frame(Avc *d, const uint8_t *data, size_t len, uint8_t *out,
       return 0;
     if (idx < 0)
       return -7;
+    // Consume hidden reference pictures without a linear YUV readback.
+    if (!out)
+      return AMediaCodec_releaseOutputBuffer(d->codec, idx, false) == AMEDIA_OK
+                 ? 2
+                 : -8;
     size_t size = 0;
     const uint8_t *base = AMediaCodec_getOutputBuffer(d->codec, idx, &size);
     bool ok = base && info.offset >= 0 && info.size > 0 &&

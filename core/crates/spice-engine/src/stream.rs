@@ -16,7 +16,11 @@ const MJPEG: u8 = 1;
 const MAX_STREAMS: usize = 64;
 
 #[derive(Default)]
-pub(crate) struct Streams(HashMap<u32, Stream>);
+pub(crate) struct Streams {
+    entries: HashMap<u32, Stream>,
+    // At most one prior surface per channel, never one per stream.
+    spare: Vec<u8>,
+}
 
 struct Stream {
     top_down: bool,
@@ -38,6 +42,7 @@ impl Decoder {
         width: u16,
         height: u16,
         visible: bool,
+        _spare: &mut Vec<u8>,
     ) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Mjpeg(tables) => {
@@ -49,9 +54,12 @@ impl Decoder {
             }
             // Decode occluded reference pictures too. Only presentation is skipped.
             #[cfg(any(target_vendor = "apple", target_os = "android"))]
-            Self::H264(decoder) => decoder
-                .decode(data, width, height)
-                .map_err(|_| Error::Protocol),
+            Self::H264(decoder) => {
+                let ready = decoder
+                    .decode_into(data, width, height, visible.then_some(&mut *_spare))
+                    .map_err(|_| Error::Protocol)?;
+                Ok(ready.then(|| std::mem::take(_spare)))
+            }
         }
     }
 }
@@ -81,21 +89,23 @@ fn clip(b: &[u8], at: usize, f: &Framebuffer) -> Result<Clip> {
 
 impl Streams {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.entries.clear();
+        self.spare = Vec::new();
     }
 
     pub(super) fn destroy(&mut self, b: &[u8]) -> Result<()> {
         if b.len() != 4 {
             return Err(Error::Protocol);
         }
-        self.0.remove(&u32_at(b, 0)?);
+        self.entries.remove(&u32_at(b, 0)?);
+        self.spare = Vec::new();
         Ok(())
     }
 
     pub(super) fn handle(&mut self, f: &mut Framebuffer, id: u16, b: &[u8]) -> Result<Vec<Rect>> {
         if id == 122 {
             let key = u32_at(b, 4)?;
-            if self.0.len() >= MAX_STREAMS || self.0.contains_key(&key) {
+            if self.entries.len() >= MAX_STREAMS || self.entries.contains_key(&key) {
                 return Err(Error::Protocol);
             }
             let flags = *b.get(8).ok_or(Error::Protocol)?;
@@ -135,7 +145,7 @@ impl Streams {
                         }
                         // Limit concurrent native sessions separately from lightweight MJPEG.
                         if self
-                            .0
+                            .entries
                             .values()
                             .filter(|s| matches!(s.decoder, Decoder::H264(_)))
                             .count()
@@ -148,22 +158,28 @@ impl Streams {
                     _ => return Err(Error::Unsupported(id)),
                 },
             };
-            self.0.insert(key, stream);
+            self.entries.insert(key, stream);
             return Ok(Vec::new());
         }
         if id == 124 {
-            let stream = self.0.get_mut(&u32_at(b, 0)?).ok_or(Error::Protocol)?;
+            let stream = self
+                .entries
+                .get_mut(&u32_at(b, 0)?)
+                .ok_or(Error::Protocol)?;
             stream.clip = clip(b, 4, f)?;
             return Ok(Vec::new());
         }
-        Ok(self.decode(id, b, (f.width(), f.height()))?.paint(f))
+        Ok(self.decode(id, b, (f.width(), f.height()))?.paint(f, self))
     }
 
     // No surface references cross the codec boundary. The session can lend
     // the channel's decoder state to a blocking worker while readers continue
     // to use the last complete framebuffer.
     pub(crate) fn decode(&mut self, id: u16, b: &[u8], (w, h): (u16, u16)) -> Result<Decoded> {
-        let stream = self.0.get_mut(&u32_at(b, 0)?).ok_or(Error::Protocol)?;
+        let stream = self
+            .entries
+            .get_mut(&u32_at(b, 0)?)
+            .ok_or(Error::Protocol)?;
         // DATA_SIZED overrides geometry for this frame alone.
         let (geometry, offset) = match id {
             123 => (stream.base, 8),
@@ -197,14 +213,16 @@ impl Streams {
             width, height, dst, ..
         } = geometry;
         let clips = stream.clip.visible(dst, w, h)?;
-        let pixels = stream
-            .decoder
-            .frame(data, width, height, !clips.is_empty())?;
+        let pixels =
+            stream
+                .decoder
+                .frame(data, width, height, !clips.is_empty(), &mut self.spare)?;
         Ok(Decoded {
             geometry,
             clips,
             pixels,
             flip: !stream.top_down,
+            recycle: !matches!(stream.decoder, Decoder::Mjpeg(_)),
         })
     }
 }
@@ -214,11 +232,12 @@ pub(crate) struct Decoded {
     clips: Vec<Rect>,
     pixels: Option<Vec<u8>>,
     flip: bool,
+    recycle: bool,
 }
 
 impl Decoded {
-    pub(crate) fn paint(self, f: &mut Framebuffer) -> Vec<Rect> {
-        let Some(pixels) = self.pixels else {
+    pub(crate) fn paint(self, f: &mut Framebuffer, streams: &mut Streams) -> Vec<Rect> {
+        let Some(mut pixels) = self.pixels else {
             // A parameter-only access unit must not publish stale damage.
             return Vec::new();
         };
@@ -228,7 +247,25 @@ impl Decoded {
             src,
             dst,
         } = self.geometry;
-        if !self.clips.is_empty() {
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: f.width(),
+            height: f.height(),
+        };
+        // An unscaled top-down surface can become the framebuffer itself.
+        // Padded, flipped, clipped and partially covered images still blit.
+        if !self.flip
+            && (width, height) == (full.width, full.height)
+            && src == full
+            && dst == full
+            && self.clips.as_slice() == [full]
+            && f.swap_pixels(&mut pixels)
+        {
+            if self.recycle {
+                streams.spare = pixels;
+            }
+        } else if !self.clips.is_empty() {
             let image = Image {
                 width,
                 height,
@@ -278,6 +315,55 @@ mod tests {
         assert_eq!(damage.len(), 1);
         damage[0]
     }
+    #[test]
+    fn only_complete_top_down_pictures_exchange_the_surface() {
+        let mut f = Framebuffer::new(2, 2);
+        let mut streams = Streams::default();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let picture = |pixels, flip, clip| Decoded {
+            geometry: Geometry {
+                width: 2,
+                height: 2,
+                src: full,
+                dst: full,
+            },
+            pixels: Some(pixels),
+            clips: vec![clip],
+            flip,
+            recycle: true,
+        };
+        let mut too_short = vec![1; 15];
+        assert!(!f.swap_pixels(&mut too_short));
+        assert_eq!(too_short, [1; 15]);
+        let first = f.pixels().as_ptr();
+        let pixels = vec![17; 16];
+        let second = pixels.as_ptr();
+        assert_eq!(
+            picture(pixels, false, full).paint(&mut f, &mut streams),
+            [full]
+        );
+        assert_eq!(f.pixels().as_ptr(), second);
+        assert_eq!(streams.spare.as_ptr(), first);
+        assert_eq!(f.pixels(), [17; 16]);
+
+        let top = Rect { height: 1, ..full };
+        picture(vec![13; 16], false, top).paint(&mut f, &mut streams);
+        assert_eq!(f.pixels().as_ptr(), second);
+        assert_eq!(&f.pixels()[..8], &[13; 8]);
+        assert_eq!(&f.pixels()[8..], &[17; 8]);
+        picture((0..16).collect(), true, full).paint(&mut f, &mut streams);
+        assert_eq!(f.pixels().as_ptr(), second);
+        assert_eq!(f.pixels()[0], 8);
+        assert_eq!(f.pixels()[8], 0);
+        streams.clear();
+        assert_eq!(streams.spare.capacity(), 0);
+    }
+
     #[test]
     fn sized_frames_intersect_current_clip_without_replacing_geometry() {
         let mut d = display();
@@ -483,7 +569,18 @@ mod tests {
                 .chunks_exact(4)
                 .all(|p| p[2] > 215 && p[1] < 40 && p[0] < 40 && p[3] == 255)
         );
+        let first = d.frame.as_ref().unwrap().pixels().as_ptr();
+        let spare = d.streams.spare.as_ptr();
+        // A hidden reference consumes codec output but cannot change the visible picture.
+        d.message(124, &[3, 0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
+        assert!(d.message(123, &data(3, frame)).unwrap().is_none());
+        assert_eq!(d.frame.as_ref().unwrap().pixels().as_ptr(), first);
+        d.message(124, &[3, 0, 0, 0, 0]).unwrap();
+        area(d.message(123, &data(3, frame)).unwrap(), 2);
+        assert_eq!(d.frame.as_ref().unwrap().pixels().as_ptr(), spare);
+        assert_eq!(d.streams.spare.as_ptr(), first);
         d.message(125, &3u32.to_le_bytes()).unwrap();
+        assert_eq!(d.streams.spare.capacity(), 0);
         assert!(d.message(123, &data(3, frame)).is_err());
     }
 

@@ -119,10 +119,17 @@ colour. If it fails, the client only offers MJPEG. A failure after stream
 selection does not renegotiate the codec mid-session. On API 28 and later
 the Android log tag `ScrctlSpice` reports the codec component when available.
 Linear planar and semiplanar YUV420 are converted to BGRA on the CPU, using
-NEON on arm64. Vendor-specific tiled layouts are rejected.
+NEON on arm64. Aligned pairs of rows share the 4:2:0 chroma calculation.
+Other crops and tails keep the single-row path. Vendor-specific tiled
+layouts are rejected.
 
-The decoded BGRA frame still passes through host memory. Unscaled video
-copies only visible row spans. There is no audio/video clock synchronization.
+The decoded BGRA frame still passes through host memory. A complete
+top-down picture covering the entire surface can exchange its buffer with
+the framebuffer. AVC keeps at most one previous surface per display channel
+for reuse. Partial or flipped unscaled pictures copy visible row spans.
+Fully clipped AVC pictures still update codec references, with no BGRA
+readback. This does not drop visible packets based on their timestamps.
+There is no audio/video clock synchronization.
 
 Video packets are decoded in order outside the framebuffer lock. Readers
 can copy the last complete picture while the decoder works. When several

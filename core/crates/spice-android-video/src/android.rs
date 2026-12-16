@@ -56,6 +56,21 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> Result<Option<Vec<u8>>, i32> {
+        let mut out = Vec::new();
+        Ok(self
+            .decode_into(data, width, height, Some(&mut out))?
+            .then_some(out))
+    }
+
+    /// Decode every reference picture. With no target, release the codec
+    /// output immediately without mapping or converting it.
+    pub fn decode_into(
+        &mut self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        mut target: Option<&mut Vec<u8>>,
+    ) -> Result<bool, i32> {
         let pixels = usize::from(width) * usize::from(height);
         if pixels == 0 || pixels > 16_777_216 {
             return Err(-11);
@@ -68,7 +83,7 @@ impl Decoder {
             self.pending = 0;
         }
         let Some(frame) = unit.slices else {
-            return Ok(None);
+            return Ok(false);
         };
         if self.codec.is_none() {
             if self.sps.is_empty() || self.pps.is_empty() {
@@ -89,28 +104,31 @@ impl Decoder {
         }
         let codec = self.codec.as_ref().ok_or(-14)?;
         let len = pixels * 4;
-        let mut out = Vec::<u8>::new();
-        out.try_reserve_exact(len).map_err(|_| -15)?;
+        let output = if let Some(out) = target.as_deref_mut() {
+            out.clear();
+            out.try_reserve_exact(len).map_err(|_| -15)?;
+            out.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
         // The native function only returns 1 after writing every BGRA byte,
         // and retains neither the input nor the output pointer.
-        let status = unsafe {
-            scr_avc_frame(
-                codec.0.as_ptr(),
-                frame.as_ptr(),
-                frame.len(),
-                out.as_mut_ptr(),
-                len,
-            )
-        };
+        let status =
+            unsafe { scr_avc_frame(codec.0.as_ptr(), frame.as_ptr(), frame.len(), output, len) };
         match status {
             1 => {
+                let out = target.ok_or(-15)?;
                 unsafe { out.set_len(len) };
                 self.pending = 0;
-                Ok(Some(out))
+                Ok(true)
+            }
+            2 => {
+                self.pending = 0;
+                Ok(false)
             }
             0 if self.pending < 4 => {
                 self.pending += 1;
-                Ok(None)
+                Ok(false)
             }
             _ => {
                 self.codec = None;

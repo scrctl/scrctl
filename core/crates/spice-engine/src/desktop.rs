@@ -236,7 +236,7 @@ impl Desktop {
         if (frame.width(), frame.height()) != size {
             return Err(Error::Protocol);
         }
-        let rects = decoded?.paint(frame);
+        let rects = decoded?.paint(frame, &mut display.streams);
         desktop.damage(channel, rects)
     }
 

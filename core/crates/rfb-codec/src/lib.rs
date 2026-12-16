@@ -125,6 +125,16 @@ impl Framebuffer {
         &mut self.pixels
     }
 
+    /// Exchange a complete tightly packed BGRA image without copying its rows.
+    /// A size mismatch leaves both buffers intact.
+    pub fn swap_pixels(&mut self, other: &mut Vec<u8>) -> bool {
+        if self.pixels.len() != other.len() {
+            return false;
+        }
+        std::mem::swap(&mut self.pixels, other);
+        true
+    }
+
     fn contains(&self, rect: Rect) -> bool {
         let x = usize::from(rect.x);
         let y = usize::from(rect.y);

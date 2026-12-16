@@ -55,6 +55,20 @@ mod apple {
             width: u16,
             height: u16,
         ) -> Result<Option<Vec<u8>>, DecodeError> {
+            let mut out = Vec::new();
+            Ok(self
+                .decode_into(annex_b, width, height, Some(&mut out))?
+                .then_some(out))
+        }
+
+        /// A hidden picture updates VideoToolbox references without a BGRA readback.
+        pub fn decode_into(
+            &mut self,
+            annex_b: &[u8],
+            width: u16,
+            height: u16,
+            mut target: Option<&mut Vec<u8>>,
+        ) -> Result<bool, DecodeError> {
             let expected = usize::from(width)
                 .checked_mul(usize::from(height))
                 .and_then(|x| x.checked_mul(4))
@@ -68,9 +82,14 @@ mod apple {
             }
             // Reserve without initializing: C writes every byte before reporting a frame.
             // The allocation stays live until the synchronous FFI call and all callbacks finish.
-            let mut out = Vec::<u8>::new();
-            out.try_reserve_exact(expected)
-                .map_err(|_| DecodeError(-3))?;
+            let output = if let Some(out) = target.as_deref_mut() {
+                out.clear();
+                out.try_reserve_exact(expected)
+                    .map_err(|_| DecodeError(-3))?;
+                out.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
             let mut len = 0;
             let status = unsafe {
                 sav_decode(
@@ -79,7 +98,7 @@ mod apple {
                     annex_b.len(),
                     width,
                     height,
-                    out.as_mut_ptr(),
+                    output,
                     expected,
                     &mut len,
                 )
@@ -88,15 +107,16 @@ mod apple {
                 return Err(DecodeError(status));
             }
             if len == 0 {
-                return Ok(None);
+                return Ok(false);
             }
             if len != expected {
                 return Err(DecodeError(-2));
             }
             // SAFETY: the native callback initialized exactly `expected` bytes and
             // completed before sav_decode returned, with at least that capacity.
+            let out = target.ok_or(DecodeError(-2))?;
             unsafe { out.set_len(expected) };
-            Ok(Some(out))
+            Ok(true)
         }
         /// Returns None before a session is created or when the property is unavailable.
         pub fn is_hardware_accelerated(&self) -> Option<bool> {

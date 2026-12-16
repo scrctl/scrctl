@@ -182,7 +182,7 @@ int sav_decode(void *ptr, const uint8_t *data, size_t len, uint16_t width,
                uint16_t height, uint8_t *out, size_t capacity, size_t *outlen) {
   Decoder *d = ptr;
   *outlen = 0;
-  if (!d || !data || !out || !len || len > SAV_MAX_INPUT || !width || !height ||
+  if (!d || !data || !len || len > SAV_MAX_INPUT || !width || !height ||
       (size_t)width * height * 4 > SAV_MAX_OUTPUT ||
       capacity < (size_t)width * height * 4)
     return SAV_BAD_INPUT;
@@ -255,7 +255,8 @@ int sav_decode(void *ptr, const uint8_t *data, size_t len, uint16_t width,
   d->output_capacity = capacity;
   d->output_len = 0;
   if (!s) {
-    s = VTDecompressionSessionDecodeFrame(d->session, sample, 0, NULL, NULL);
+    VTDecodeFrameFlags flags = out ? 0 : kVTDecodeFrame_DoNotOutputFrame;
+    s = VTDecompressionSessionDecodeFrame(d->session, sample, flags, NULL, NULL);
     OSStatus wait_status =
         VTDecompressionSessionWaitForAsynchronousFrames(d->session);
     if (!s)
