@@ -11,12 +11,130 @@ const PRESSURE_WINDOW: Duration = Duration::from_millis(350);
 const INITIAL_HOLD: Duration = Duration::from_secs(2);
 const LIVE_HOLD: Duration = Duration::from_secs(1);
 const RETRY_HOLD: Duration = Duration::from_secs(12);
+const TRANSFER_PRESSURE_WINDOW: Duration = Duration::from_secs(1);
+const TRANSFER_RETRY_HOLD: Duration = Duration::from_secs(30);
+
+// Sample independently of framebuffer boundaries: a busy DCT stream may
+// consist almost entirely of small refinements. Ignore short network bursts.
+pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_millis(100);
+const HIGH_WATER: u64 = 256 * 1024;
+const LOW_WATER: u64 = HIGH_WATER / 4;
+const MIN_HIGH_WATER: u64 = 96 * 1024;
+const MAX_HIGH_WATER: u64 = 512 * 1024;
+
+// Amount the single read/decode loop actually consumed in 80 ms, not the
+// link capacity. Keep a hard byte limit even for very fast local links.
+#[derive(Default)]
+struct DrainBudget {
+    last: Option<(Instant, u64)>,
+    smoothed: u64,
+    samples: u8,
+}
+
+impl DrainBudget {
+    fn update(&mut self, now: Instant, total: u64, queued: u64) {
+        let Some((then, before)) = self.last.replace((now, total)) else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(then);
+        let bytes = total.saturating_sub(before);
+        if elapsed > MAX_ACTIVE_GAP || total < before || (queued == 0 && bytes < 1024) {
+            // A static desktop or a new stream provides no rate evidence.
+            self.samples = 0;
+            return;
+        }
+        if elapsed < BACKLOG_INTERVAL / 2 {
+            // A late tick can leave a very short sample. Accumulate it.
+            self.last = Some((then, before));
+            return;
+        }
+        let budget = bytes.saturating_mul(80) / elapsed.as_millis() as u64;
+        let budget = budget.min(MAX_HIGH_WATER * 2);
+        self.smoothed = if self.samples == 0 {
+            budget
+        } else {
+            (3 * self.smoothed + budget) / 4
+        };
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn high_water(&self) -> u64 {
+        if self.samples < 3 {
+            HIGH_WATER
+        } else {
+            self.smoothed.clamp(MIN_HIGH_WATER, MAX_HIGH_WATER)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AppleBacklog {
+    budget: DrainBudget,
+    previous: u64,
+    high_samples: u8,
+    low_samples: u8,
+}
+
+impl AppleBacklog {
+    pub(crate) fn observe(
+        &mut self,
+        now: Instant,
+        total: u64,
+        queued: u64,
+        waiting_events: usize,
+        paused: bool,
+    ) -> bool {
+        if paused {
+            // Do not learn a lower rate from our own stop command.
+            self.budget.last = None;
+        } else {
+            self.budget.update(now, total, queued);
+        }
+        self.sample(queued, waiting_events, paused)
+    }
+
+    fn sample(&mut self, queued: u64, waiting_events: usize, paused: bool) -> bool {
+        let high = self.budget.high_water();
+        if paused {
+            self.high_samples = 0;
+            self.low_samples = if queued <= LOW_WATER.min(high / 4) && waiting_events <= 1 {
+                self.low_samples.saturating_add(1)
+            } else {
+                0
+            };
+            return self.low_samples >= 2;
+        }
+
+        self.low_samples = 0;
+        self.high_samples = if queued >= high || waiting_events >= 4 {
+            self.high_samples.saturating_add(1)
+        } else {
+            0
+        };
+        // Give a shrinking queue longer to clear on its own.
+        let required = if queued < self.previous && waiting_events < 4 {
+            6
+        } else if self.previous >= high
+            && queued >= (2 * high).min(MAX_HIGH_WATER)
+            && queued > self.previous
+        {
+            // Already growing through half a MiB. A further 100 ms of live
+            // traffic would be added to everything still in flight.
+            2
+        } else {
+            3
+        };
+        self.previous = queued;
+        self.high_samples >= required
+    }
+}
 
 pub(crate) struct AutomaticFrames {
     enabled: bool,
     next_change: Instant,
     last_sample: Option<Instant>,
     window: Option<(Instant, u32)>,
+    transfer_pressure_since: Option<Instant>,
 }
 
 impl AutomaticFrames {
@@ -26,7 +144,50 @@ impl AutomaticFrames {
             next_change: now + INITIAL_HOLD,
             last_sample: None,
             window: None,
+            transfer_pressure_since: None,
         }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The Apple live subscription is still delivering a large pixel update
+    /// while no complete image can be published.
+    pub(crate) fn observe_transfer_pressure(
+        &mut self,
+        now: Instant,
+        pressured: bool,
+    ) -> Option<AppleFrameUpdateMode> {
+        if !self.enabled || !pressured {
+            self.transfer_pressure_since = None;
+            return None;
+        }
+        let start = *self.transfer_pressure_since.get_or_insert(now);
+        if now < self.next_change || now.duration_since(start) < TRANSFER_PRESSURE_WINDOW {
+            return None;
+        }
+        self.change(now, TRANSFER_RETRY_HOLD);
+        Some(OnDemand)
+    }
+
+    pub(crate) fn demote_for_backlog(&mut self, now: Instant) -> Option<AppleFrameUpdateMode> {
+        if !self.enabled || now < self.next_change {
+            return None;
+        }
+        self.change(now, TRANSFER_RETRY_HOLD);
+        Some(OnDemand)
+    }
+
+    pub(crate) fn clear_transfer_pressure(&mut self) {
+        self.transfer_pressure_since = None;
+    }
+
+    fn change(&mut self, now: Instant, hold: Duration) {
+        self.clear_transfer_pressure();
+        self.window = None;
+        self.last_sample = None;
+        self.next_change = now + hold;
     }
 
     /// Accept only samples that carry new pixels and appreciable traffic.
@@ -63,9 +224,7 @@ impl AutomaticFrames {
             return None;
         }
 
-        self.window = None;
-        self.last_sample = None;
-        self.next_change = now + hold;
+        self.change(now, hold);
         Some(target)
     }
 }
@@ -73,6 +232,135 @@ impl AutomaticFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_backlog_ignores_bursts_and_waits_for_drain() {
+        let mut queue = AppleBacklog::default();
+        assert!(!queue.sample(HIGH_WATER * 3, 0, false));
+        assert!(!queue.sample(HIGH_WATER * 2, 0, false));
+        assert!(!queue.sample(HIGH_WATER, 0, false));
+        assert!(!queue.sample(0, 0, false));
+        for i in 1..=3 {
+            assert_eq!(queue.sample(HIGH_WATER, 0, false), i == 3);
+        }
+        assert!(!queue.sample(LOW_WATER, 0, true));
+        assert!(!queue.sample(LOW_WATER + 1, 0, true));
+        assert!(!queue.sample(0, 3, true));
+        assert!(!queue.sample(0, 0, true));
+        assert!(queue.sample(0, 0, true));
+        assert!(!queue.sample(HIGH_WATER, 0, false));
+    }
+
+    #[test]
+    fn growing_large_backlog_reacts_on_second_sample_only() {
+        let mut queue = AppleBacklog::default();
+        assert!(!queue.sample(HIGH_WATER * 4, 0, false));
+        assert!(!queue.sample(0, 0, false));
+        assert!(!queue.sample(HIGH_WATER, 0, false));
+        assert!(queue.sample(HIGH_WATER * 2, 0, false));
+        assert!(!queue.sample(0, 0, true));
+        assert!(queue.sample(0, 0, true));
+        assert!(!queue.sample(HIGH_WATER * 4, 0, false));
+    }
+
+    #[test]
+    fn same_unread_bytes_only_pause_a_slow_consumer() {
+        let now = Instant::now();
+        for (step, expected, pressure) in [
+            (100 * 1024, MIN_HIGH_WATER, true),
+            (400 * 1024, 320 * 1024, false),
+            (900 * 1024, MAX_HIGH_WATER, false),
+        ] {
+            let mut queue = AppleBacklog::default();
+            for n in 0..=3 {
+                assert!(!queue.observe(
+                    now + BACKLOG_INTERVAL * n,
+                    u64::from(n) * step,
+                    0,
+                    0,
+                    false
+                ));
+            }
+            assert_eq!(queue.budget.high_water(), expected);
+            for n in 4..=6 {
+                assert_eq!(
+                    queue.observe(
+                        now + BACKLOG_INTERVAL * n,
+                        u64::from(n) * step,
+                        160 * 1024,
+                        0,
+                        false
+                    ),
+                    n == 6 && pressure
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drain_budget_ignores_jitter_and_expires_idle_windows() {
+        let start = Instant::now();
+        let mut b = DrainBudget::default();
+        b.update(start, 0, 0);
+        b.update(start + Duration::from_millis(10), 300_000, 0);
+        for n in 1..=3 {
+            b.update(start + BACKLOG_INTERVAL * n, u64::from(n) * 500_000, 0);
+        }
+        assert_eq!(b.high_water(), 400_000);
+        b.update(start + BACKLOG_INTERVAL * 4, 1_500_000, 0);
+        assert_eq!(b.high_water(), HIGH_WATER);
+        for n in 5..=7 {
+            b.update(start + BACKLOG_INTERVAL * n, 1_500_000, HIGH_WATER);
+        }
+        assert_eq!(b.high_water(), MIN_HIGH_WATER);
+        b.update(start + Duration::from_secs(2), 2_000_000, HIGH_WATER);
+        assert_eq!(b.high_water(), HIGH_WATER);
+    }
+
+    #[test]
+    fn adaptive_watermarks_keep_event_pressure_and_resume_hysteresis() {
+        let now = Instant::now();
+        let mut q = AppleBacklog::default();
+        for n in 0..=3 {
+            q.observe(
+                now + BACKLOG_INTERVAL * n,
+                u64::from(n) * 20_000,
+                0,
+                0,
+                false,
+            );
+        }
+        for i in 1..=3 {
+            assert_eq!(q.sample(0, 4, false), i == 3);
+        }
+        for n in 4..=6 {
+            assert!(!q.observe(now + BACKLOG_INTERVAL * n, 60_000, 32 * 1024, 0, true));
+        }
+        assert!(!q.sample(0, 0, true));
+        assert!(q.sample(0, 0, true));
+        assert_eq!(q.budget.high_water(), MIN_HIGH_WATER);
+    }
+
+    #[test]
+    fn backlog_respects_auto_hold_and_does_not_change_manual_mode() {
+        let start = Instant::now();
+        let mut manual = AutomaticFrames::new(false, start);
+        let mut auto = AutomaticFrames::new(true, start);
+        let busy = start + INITIAL_HOLD;
+        assert_eq!(manual.demote_for_backlog(busy), None);
+        assert_eq!(auto.demote_for_backlog(start), None);
+        assert_eq!(auto.demote_for_backlog(busy), Some(OnDemand));
+        for step in 1..300 {
+            assert_eq!(
+                auto.observe(busy + Duration::from_millis(step * 100), OnDemand, false),
+                None
+            );
+        }
+        assert_eq!(
+            auto.observe(busy + TRANSFER_RETRY_HOLD, OnDemand, false),
+            Some(ServerDriven)
+        );
+    }
 
     #[test]
     fn active_clean_samples_promote_and_sustained_pressure_demotes() {
@@ -91,6 +379,39 @@ mod tests {
         assert_eq!(
             changes,
             [(20, ServerDriven), (30, OnDemand), (150, ServerDriven)]
+        );
+    }
+
+    #[test]
+    fn sustained_transfer_pressure_delays_the_next_live_probe() {
+        let start = Instant::now();
+        let mut controller = AutomaticFrames::new(true, start);
+        let live = start + Duration::from_secs(3);
+        assert_eq!(controller.observe_transfer_pressure(live, true), None);
+        assert_eq!(
+            controller.observe_transfer_pressure(live + Duration::from_millis(500), false),
+            None
+        );
+        let busy = live + Duration::from_secs(1);
+        assert_eq!(controller.observe_transfer_pressure(busy, true), None);
+        let demotion = busy + TRANSFER_PRESSURE_WINDOW;
+        assert_eq!(
+            controller.observe_transfer_pressure(demotion, true),
+            Some(OnDemand)
+        );
+        for step in 1..300 {
+            assert_eq!(
+                controller.observe(
+                    demotion + Duration::from_millis(step * 100),
+                    OnDemand,
+                    false
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            controller.observe(demotion + TRANSFER_RETRY_HOLD, OnDemand, false),
+            Some(ServerDriven)
         );
     }
 

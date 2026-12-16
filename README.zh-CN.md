@@ -134,7 +134,8 @@ scrctl --target-type mac HOST --probe
 scrctl --target-type mac HOST --request-permission --view-only
 ```
 
-桌面窗口默认转发鼠标、滚轮和键盘。`--view-only` 只看画面，`--probe` 检测首帧后退出。
+桌面窗口默认转发鼠标、滚轮和键盘。`--view-only` 只看画面，`--probe` 检测首帧后退出。用 `--frame-update auto|live|on-demand` 显式选择画面更新方式，实时推流需要服务端支持。
+`--stats` 将诊断信息输出到标准错误。探测结束时输出一次，会话窗口中约每秒输出一次。
 连接需要认证时，通过环境变量设置 `SCRCTL_USERNAME` 和 `SCRCTL_PASSWORD`。
 
 如果目标 Mac 允许访客请求，使用 `--request-permission` 请远端用户批准连接，无需提供 Mac 账号密码。CLI 最多等待两分钟完成连接和授权。

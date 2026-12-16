@@ -14,3 +14,9 @@ recipes are recorded by the platform packaging tools.
 Device protocols, OpenSSL, libcurl, plist, lwIP, mDNS, DDI and live media decoding
 belong to the separately installed XDeviceBridge Server. Their notices and source
 materials are maintained by that project. DDI payloads are downloaded separately.
+
+The experimental Linux CLI feature `spice` dynamically links the system
+[spice-gtk](https://www.spice-space.org/) and GTK 3 libraries. They are
+not bundled by the default build. See the
+[spice-gtk 0.42 component notices](https://metadata.ftp-master.debian.org/changelogs/main/s/spice-gtk/spice-gtk_0.42-3_copyright)
+for LGPL-2.1+ terms and component-specific licenses.

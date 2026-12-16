@@ -24,6 +24,7 @@ pub enum Encoding {
     AppleAdaptiveDct,
     Fence,
     ContinuousUpdates,
+    ExtendedClipboard,
     Other(i32),
 }
 
@@ -50,6 +51,7 @@ impl Encoding {
             1011 => Self::AppleAdaptiveDct,
             -312 => Self::Fence,
             -313 => Self::ContinuousUpdates,
+            -1_063_131_698 => Self::ExtendedClipboard, // 0xc0a1e5ce
             other => Self::Other(other),
         }
     }
@@ -76,6 +78,7 @@ impl Encoding {
             Self::AppleAdaptiveDct => 1011,
             Self::Fence => -312,
             Self::ContinuousUpdates => -313,
+            Self::ExtendedClipboard => 0xc0a1_e5ceu32 as i32,
             Self::Other(id) => id,
         }
     }
@@ -105,6 +108,10 @@ mod tests {
         assert_eq!(Encoding::from_id(-239), Encoding::Cursor);
         assert_eq!(Encoding::from_id(1010), Encoding::AppleMediaControl);
         assert_eq!(Encoding::AppleMediaControl.to_id(), 1010);
+        assert_eq!(
+            Encoding::from_id(0xc0a1_e5ceu32 as i32),
+            Encoding::ExtendedClipboard
+        );
         assert_eq!(Encoding::from_id(99), Encoding::Other(99));
     }
 }

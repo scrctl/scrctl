@@ -153,7 +153,10 @@ scrctl --target-type mac HOST --request-permission --view-only
 
 The desktop window forwards mouse, wheel, and keyboard input by default.
 If authentication is required, set `SCRCTL_USERNAME` and `SCRCTL_PASSWORD`.
-`--probe` checks the first frame and exits.
+`--probe` checks the first frame and exits. Use `--frame-update auto|live|on-demand`
+to opt into an update policy. Explicit `live` requires server support.
+`--stats` prints desktop diagnostics to stderr, once at the end of a probe or
+approximately every second in a desktop window.
 
 On Macs configured to accept permission requests, use `--request-permission` to ask the person at the remote Mac to approve the connection without providing account credentials. The CLI allows up to two minutes to connect and receive approval.
 

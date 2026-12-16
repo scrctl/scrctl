@@ -111,11 +111,9 @@ fn desktop_layout_message(
     update.push(0);
     update.push(0);
     update.extend_from_slice(&1u16.to_be_bytes());
-    // For -308 the rect header x and y fields carry the new framebuffer size.
+    update.extend_from_slice(&[0; 4]); // server initiated, success
     update.extend_from_slice(&width.to_be_bytes());
     update.extend_from_slice(&height.to_be_bytes());
-    update.extend_from_slice(&0u16.to_be_bytes());
-    update.extend_from_slice(&0u16.to_be_bytes());
     update.extend_from_slice(&(-308i32).to_be_bytes());
     update.push(declared_screens);
     update.extend_from_slice(&[0, 0, 0]); // padding before the screen records
@@ -432,6 +430,150 @@ async fn extended_desktop_size_resizes_framebuffer() {
 
     assert_eq!(session.size(), Some((4, 3)));
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn resize_rejection_and_forwarding_do_not_replace_the_framebuffer() {
+    let (client, mut server) = duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    read_setup(&mut server).await;
+    let session = task.await.unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::Connected { .. })
+    ));
+    assert!(!session.supports_desktop_resize());
+    assert!(session.set_desktop_size(800, 600).await.is_err());
+    server
+        .write_all(&desktop_layout_message(1, 2, 2, &[(7, 0, 0, 2, 2, 9)]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::DesktopLayout { .. })
+    ));
+    assert!(session.supports_desktop_resize());
+    assert!(session.set_desktop_size(8192, 8192).await.is_err());
+    let mut update_request = [0; 10];
+    server.read_exact(&mut update_request).await.unwrap();
+    for status in [3u16, 4, 0] {
+        let peer = async {
+            let mut bytes = [0; 24];
+            server.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(
+                bytes,
+                [
+                    251, 0, 3, 32, 2, 88, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 3, 32, 2, 88, 0, 0, 0, 9
+                ]
+            );
+            let mut response = desktop_layout_message(1, 800, 600, &[(7, 0, 0, 800, 600, 9)]);
+            response[5] = 1;
+            response[6..8].copy_from_slice(&status.to_be_bytes());
+            server.write_all(&response).await.unwrap();
+            server.read_exact(&mut update_request).await.unwrap();
+            if status != 0 {
+                assert_eq!(session.size(), Some((2, 2)));
+                if status == 4 {
+                    assert!(!session.set_desktop_size(1024, 768).await.unwrap());
+                    response[5] = 0;
+                    response[7] = 0;
+                    server.write_all(&response).await.unwrap();
+                    server.read_exact(&mut update_request).await.unwrap();
+                }
+            }
+        };
+        let (accepted, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(session.set_desktop_size(800, 600), peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.unwrap(), status != 3);
+        if status != 3 {
+            assert_eq!(session.size(), Some((800, 600)));
+            assert_eq!(update_request, [3, 0, 0, 0, 0, 0, 3, 32, 2, 88]);
+            assert!(matches!(
+                session.next_event().await,
+                Some(Event::DesktopLayout {
+                    width: 800,
+                    height: 600,
+                    ..
+                })
+            ));
+            server
+                .write_all(&desktop_layout_message(1, 2, 2, &[(7, 0, 0, 2, 2, 9)]))
+                .await
+                .unwrap();
+            assert!(matches!(
+                session.next_event().await,
+                Some(Event::DesktopLayout { .. })
+            ));
+            server.read_exact(&mut update_request).await.unwrap();
+        }
+    }
+    server
+        .write_all(&desktop_layout_message(
+            2,
+            4,
+            2,
+            &[(7, 0, 0, 2, 2, 9), (8, 2, 0, 2, 2, 0)],
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::DesktopLayout { .. })
+    ));
+    assert!(!session.supports_desktop_resize());
+    assert!(session.set_desktop_size(800, 600).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_resize_timeout_allows_manual_retry() {
+    let (client, mut server) = duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    read_setup(&mut server).await;
+    let session = task.await.unwrap();
+    session.next_event().await.unwrap();
+    let mut layout = desktop_layout_message(1, 2, 2, &[(7, 0, 0, 2, 2, 9)]);
+    server.write_all(&layout).await.unwrap();
+    session.next_event().await.unwrap();
+    let mut update = [0; 10];
+    server.read_exact(&mut update).await.unwrap();
+    let wait = async {
+        let mut bytes = [0; 24];
+        server.read_exact(&mut bytes).await.unwrap();
+        layout[5] = 1;
+        layout[7] = 4;
+        server.write_all(&layout).await.unwrap();
+        server.read_exact(&mut update).await.unwrap();
+    };
+    let (first, ()) = tokio::join!(session.set_desktop_size(800, 600), wait);
+    assert!(!first.unwrap());
+    assert_eq!(session.size(), Some((2, 2)));
+    let retry = async {
+        let mut bytes = [0; 24];
+        server.read_exact(&mut bytes).await.unwrap();
+        let mut applied = desktop_layout_message(1, 1024, 768, &[(7, 0, 0, 1024, 768, 9)]);
+        applied[5] = 1;
+        server.write_all(&applied).await.unwrap();
+    };
+    let (second, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(session.set_desktop_size(1024, 768), retry)
+    })
+    .await
+    .unwrap();
+    assert!(second.unwrap());
+    assert_eq!(session.size(), Some((1024, 768)));
 }
 
 #[tokio::test]
@@ -1716,32 +1858,182 @@ async fn missing_adaptive_dct_cache_entry_falls_back_to_standard_encodings() {
 }
 
 #[tokio::test]
-async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
-    let (client, mut server) = duplex(64 * 1024);
-    let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
+async fn missing_first_adaptive_dct_frame_retries_after_standard_frame() {
+    timeout(Duration::from_secs(8), async {
+        let (client, mut server) = duplex(4096);
+        let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            assert!(read_setup(&mut server).await.contains(&1011));
 
-    let task = tokio::spawn(async move {
-        perform_apple_handshake(&mut server).await;
-        assert!(read_setup(&mut server).await.contains(&1011));
+            let frame = raw_update();
+            // A partial header alone must not defer fallback.
+            server.write_all(&frame[..2]).await.unwrap();
+            let fallback = read_encodings(&mut server).await;
+            assert!(!fallback.contains(&1011));
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
 
-        let frame = raw_update();
-        server.write_all(&frame[..2]).await.unwrap();
-        let fallback = timeout(Duration::from_secs(6), read_encodings(&mut server))
-            .await
-            .expect("the client should replace the stalled DCT encoding");
-        assert!(!fallback.contains(&1011));
-        let mut request = [0u8; 10];
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
+            fallback_sent.send(()).unwrap();
+            // A manual High selection does not withdraw the fallback before it
+            // has produced pixels.
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+            server.write_all(&frame[2..]).await.unwrap();
+            let retry = read_encodings(&mut server).await;
+            assert_eq!(retry.first(), Some(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
 
-        fallback_sent.send(()).unwrap();
-        let encodings = read_encodings(&mut server).await;
-        assert!(!encodings.contains(&1011));
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
-        server.write_all(&frame[2..]).await.unwrap();
-    });
+            let mut subscription = [0; 16];
+            server.read_exact(&mut subscription).await.unwrap();
+            assert_eq!(
+                subscription,
+                [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
 
+            server.write_all(&small_adaptive_dct_base()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
+        config.local_cursor = true;
+        let session = Session::connect_stream(client, config).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+        fallback_ready.await.unwrap();
+        session.set_quality(9).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 2, .. })
+        ));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn slow_adaptive_dct_base_payload_keeps_its_encoding() {
+    timeout(Duration::from_secs(8), async {
+        let (client, mut server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            assert!(read_setup(&mut server).await.contains(&1011));
+
+            let frame = small_adaptive_dct_base();
+            // The first payload byte identifies a base rectangle, but the
+            // remaining bytes are still in transit at the startup deadline.
+            server.write_all(&frame[..22]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            server.write_all(&frame[22..25]).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(1500), server.read_u8())
+                    .await
+                    .is_err()
+            );
+            server.write_all(&frame[25..]).await.unwrap();
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let session = connect_adaptive_dct_test(client).await;
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ignored_adaptive_dct_retry_returns_to_standard_encodings_once() {
+    timeout(Duration::from_secs(10), async {
+        let (client, mut server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            read_setup(&mut server).await;
+
+            let mut request = [0; 10];
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            server.write_all(&raw_update()).await.unwrap();
+            assert_eq!(read_encodings(&mut server).await.first(), Some(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+
+            // Standard pixels may already be in flight and don't prove DCT works.
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let session = connect_adaptive_dct_test(client).await;
+        for expected in 1..=3 {
+            assert!(matches!(session.next_event().await, Some(Event::Frame { sequence, .. }) if sequence == expected));
+        }
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn lower_quality_during_adaptive_dct_fallback_stays_selected() {
+    timeout(Duration::from_secs(8), async {
+        let (client, mut server) = duplex(4096);
+        let (fallback_sent, fallback_ready) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            perform_apple_handshake(&mut server).await;
+            read_setup(&mut server).await;
+
+            let mut request = [0; 10];
+            assert!(!read_encodings(&mut server).await.contains(&1011));
+            server.read_exact(&mut request).await.unwrap();
+            fallback_sent.send(()).unwrap();
+            let preset = read_encodings(&mut server).await;
+            assert!(!preset.contains(&1011));
+            assert!(preset.contains(&-28));
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 0]);
+
+            server.write_all(&raw_update()).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+        let session = connect_adaptive_dct_test(client).await;
+        fallback_ready.await.unwrap();
+        session.set_quality(4).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn connect_adaptive_dct_test(client: DuplexStream) -> Session {
     let mut config = SessionConfig::new("mock", 5900);
     config.apple_session = true;
     config.adaptive_dct = true;
@@ -1750,13 +2042,13 @@ async fn missing_first_adaptive_dct_frame_retries_with_standard_encodings() {
         session.next_event().await,
         Some(Event::Connected { .. })
     ));
-    fallback_ready.await.unwrap();
-    session.set_quality(9).await.unwrap();
-    let frame = timeout(Duration::from_secs(7), session.next_event())
-        .await
-        .unwrap();
-    assert!(matches!(frame, Some(Event::Frame { sequence: 1, .. })));
-    task.await.unwrap();
+    session
+}
+
+fn small_adaptive_dct_base() -> Vec<u8> {
+    let mut base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
+    base[8..12].copy_from_slice(&[0, 2, 0, 2]);
+    base
 }
 
 #[tokio::test]
@@ -1951,6 +2243,89 @@ async fn apple_on_demand_applies_refinements_without_requesting_another_frame() 
 }
 
 #[tokio::test]
+async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.adaptive_dct = true;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..2].copy_from_slice(&16u16.to_be_bytes());
+        init[2..4].copy_from_slice(&8u16.to_be_bytes());
+        apple_handshake_with_init(&mut peer, init).await;
+        read_setup(&mut peer).await;
+        let session = task.await.unwrap().unwrap();
+        session.set_frame_diagnostics_enabled(true);
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Connected { .. })
+        ));
+
+        let mut raw = vec![0, 0, 0, 1, 0, 8, 0, 0, 0, 8, 0, 8];
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        for _ in 0..64 {
+            raw.extend_from_slice(&[40, 50, 60, 255]);
+        }
+        let base = adaptive_dct_update(&[0, 15, 25, 0, 0, 7, 0x50, 0, 0x10, 0, 0]);
+        peer.write_all(&base).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 1, .. })
+        ));
+
+        peer.write_all(&raw).await.unwrap();
+        assert!(matches!(
+            session.next_event().await,
+            Some(Event::Frame { sequence: 2, .. })
+        ));
+
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Adaptive DCT", "Raw"]
+        );
+
+        let mut refinement = adaptive_dct_update(&[1, 1, 1, 0x41, 0x84, 0, 0, 0]);
+        refinement[9] = 16;
+        for sequence in 3..=4 {
+            peer.write_all(&refinement).await.unwrap();
+            assert_eq!(
+                session.next_event().await,
+                Some(Event::Frame {
+                    sequence,
+                    rects: vec![Rect {
+                        x: 0,
+                        y: 0,
+                        width: 8,
+                        height: 8
+                    }],
+                })
+            );
+            let all = session
+                .copy_region(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 8,
+                })
+                .unwrap();
+            assert_eq!(&all[..4], &[125, 129, 134, 255]);
+            for row in all.as_chunks::<{ 16 * 4 }>().0 {
+                assert!(
+                    row[8 * 4..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| *pixel == [40, 50, 60, 255])
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn apple_switches_frame_delivery_on_the_same_stream() {
     timeout(Duration::from_secs(3), async {
         let (client, mut server) = duplex(4096);
@@ -2003,6 +2378,244 @@ async fn apple_switches_frame_delivery_on_the_same_stream() {
         server.write_all(&pixels).await.unwrap();
         server.read_exact(&mut request).await.unwrap();
         assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 2, 0, 2]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn apple_automatic_leaves_live_while_large_update_is_still_arriving() {
+    const WIDTH: u16 = 640;
+    const HEIGHT: u16 = 480;
+    const CURSOR_ONLY: [u8; 16] = [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    const LIVE: [u8; 16] = [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 128, 1, 224];
+    const FULL: [u8; 10] = [3, 0, 0, 0, 0, 0, 2, 128, 1, 224];
+
+    timeout(Duration::from_secs(10), async {
+        let (client, mut server) = duplex(256 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut init = server_init();
+            init[..2].copy_from_slice(&WIDTH.to_be_bytes());
+            init[2..4].copy_from_slice(&HEIGHT.to_be_bytes());
+            apple_handshake_with_init(&mut server, init).await;
+            read_setup(&mut server).await;
+
+            let mut small = raw_update();
+            small[8..12].copy_from_slice(&[0, 32, 0, 32]);
+            small.resize(16 + 32 * 32 * 4, 0x48);
+            server.write_all(&small).await.unwrap();
+
+            let mut request = [0; 10];
+            let mut subscription = [0; 16];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, FULL);
+            server.read_exact(&mut subscription).await.unwrap();
+            assert_eq!(subscription, CURSOR_ONLY);
+
+            // Supply enough clean pull updates for Auto to try live.
+            loop {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                server.write_all(&small).await.unwrap();
+                let kind = server.read_u8().await.unwrap();
+                if kind == 9 {
+                    subscription[0] = kind;
+                    server.read_exact(&mut subscription[1..]).await.unwrap();
+                    assert_eq!(subscription, LIVE);
+                    server.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, FULL);
+                    break;
+                }
+                assert_eq!(kind, 3);
+                server.read_exact(&mut request[1..]).await.unwrap();
+                assert_eq!(request[1], 1);
+            }
+
+            // An idle subscription is not under transfer pressure.
+            assert!(
+                timeout(Duration::from_millis(1250), server.read_u8())
+                    .await
+                    .is_err()
+            );
+
+            let mut large = raw_update();
+            large[8..10].copy_from_slice(&WIDTH.to_be_bytes());
+            large[10..12].copy_from_slice(&HEIGHT.to_be_bytes());
+            large.resize(16 + usize::from(WIDTH) * usize::from(HEIGHT) * 4, 0x80);
+
+            let mut sent = 0;
+            loop {
+                let next = sent + 96 * 1024;
+                assert!(next < large.len(), "the client waited for the full update");
+                server.write_all(&large[sent..next]).await.unwrap();
+                sent = next;
+                if let Ok(kind) = timeout(Duration::from_millis(180), server.read_u8()).await {
+                    assert_eq!(kind.unwrap(), 9);
+                    subscription[0] = 9;
+                    server.read_exact(&mut subscription[1..]).await.unwrap();
+                    assert_eq!(subscription, CURSOR_ONLY);
+                    break;
+                }
+            }
+            assert!(
+                timeout(Duration::from_millis(60), server.read_u8())
+                    .await
+                    .is_err()
+            );
+
+            // A downgrade keeps reading the in-flight frame in protocol order
+            // and does not queue a second full image ahead of it.
+            server.write_all(&large[sent..]).await.unwrap();
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..2], [3, 1]);
+        });
+
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.automatic_frame_updates = true;
+        let session = Session::connect_stream(client, config).await.unwrap();
+        while let Some(event) = session.next_event().await {
+            if let Event::Disconnected { .. } = event {
+                break;
+            }
+        }
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn diagnostics_reports_recent_pixel_encodings_without_cursor_or_stale_data() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut server) = duplex(1024);
+        let task = tokio::spawn(Session::connect_stream(
+            client,
+            SessionConfig::new("mock", 5900),
+        ));
+        perform_handshake(&mut server).await;
+        read_setup(&mut server).await;
+        let session = task.await.unwrap().unwrap();
+        session.set_frame_diagnostics_enabled(true);
+        assert!(
+            session
+                .frame_diagnostics()
+                .unwrap()
+                .recent_pixel_encodings
+                .is_empty()
+        );
+
+        let mut mixed = raw_update();
+        mixed[3] = 2;
+        // CopyRect at (1,1), size 1 × 1, from (0,0).
+        mixed.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+        server.write_all(&mixed).await.unwrap();
+        while !matches!(
+            session
+                .next_event()
+                .await
+                .expect("session closed before mixed update"),
+            Event::Frame { sequence: 1, .. }
+        ) {}
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Raw", "CopyRect"]
+        );
+
+        // Pointer position is a pseudo-encoding and must not replace the pixel encodings.
+        server
+            .write_all(&[0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 255, 255, 255, 24])
+            .await
+            .unwrap();
+        while session.frame_diagnostics().unwrap().received_updates < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Raw", "CopyRect"]
+        );
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        assert!(
+            session
+                .frame_diagnostics()
+                .unwrap()
+                .recent_pixel_encodings
+                .is_empty()
+        );
+
+        server.write_all(&raw_update()).await.unwrap();
+        while !matches!(
+            session
+                .next_event()
+                .await
+                .expect("session closed before raw update"),
+            Event::Frame { sequence: 2, .. }
+        ) {}
+        assert_eq!(
+            session.frame_diagnostics().unwrap().recent_pixel_encodings,
+            ["Raw"]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manual_continuous_updates_resume_after_sustained_backpressure() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut server) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let mut config = SessionConfig::new("mock", 5900);
+            config.continuous_updates = true;
+            config.apple_frame_updates = AppleFrameUpdateMode::ServerDriven;
+            Session::connect_stream(client, config).await.unwrap()
+        });
+        perform_handshake(&mut server).await;
+        read_setup(&mut server).await;
+        let session = task.await.unwrap();
+        assert!(session.frame_diagnostics().is_none());
+        server.write_all(&[150]).await.unwrap();
+        server.write_all(&raw_update()).await.unwrap();
+        let mut command = [0; 10];
+        server.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command[..2], &[150, 1]);
+
+        // Let display events pile up in the consumer queue.
+        for _ in 0..12 {
+            server.write_all(&raw_update()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        server.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command[..2], &[150, 0]);
+
+        // Keep consuming bytes in wire order. Re-enabling must follow the
+        // acknowledgement so old compressed updates can finish decoding.
+        server.write_all(&raw_update()).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(35), server.read_u8())
+                .await
+                .is_err()
+        );
+        session.set_frame_diagnostics_enabled(true);
+        let draining = session.frame_diagnostics().unwrap();
+        assert_eq!(draining.live_paused, Some(true));
+        assert_eq!(draining.live_pause_count, 1);
+        server.write_all(&[150]).await.unwrap();
+        server.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command[..2], &[150, 1]);
+
+        let mut modes = Vec::new();
+        loop {
+            match timeout(Duration::from_millis(35), session.next_event()).await {
+                Ok(Some(Event::ContinuousUpdates { live })) => modes.push(live),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(modes, [false, true]);
+        let resumed = session.frame_diagnostics().unwrap();
+        assert_eq!(resumed.live_paused, Some(false));
+        assert_eq!(resumed.live_pause_count, 1);
     })
     .await
     .unwrap();
@@ -2382,4 +2995,209 @@ async fn apple_startup_reports_timeout_rejection_bad_order_and_eof() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn apple_on_demand_drains_a_burst_before_one_more_pull() {
+    timeout(Duration::from_secs(3), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::OnDemand;
+        config.frame_interval_ms = 16;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..4].copy_from_slice(&[0,8,0,8]);
+        apple_handshake_with_init(&mut peer, init).await;
+        read_setup(&mut peer).await;
+        let session = task.await.unwrap().unwrap();
+        assert!(matches!(session.next_event().await, Some(Event::Connected{..})));
+        let pixels = adaptive_dct_update(&[0,15,25,0,0,7,0x50,0,0x10,0,0]);
+        peer.write_all(&pixels).await.unwrap();
+        peer.read_exact(&mut [0;26]).await.unwrap();
+        let mut burst = pixels.repeat(12);
+        burst.extend_from_slice(&adaptive_dct_update(&[1,1,1,0x41,0x84,0,0,0]));
+        peer.write_all(&burst).await.unwrap();
+        for expected in 1..=14 {
+            assert!(matches!(session.next_event().await, Some(Event::Frame{sequence,..}) if sequence == expected));
+        }
+        let mut request = [0;10];
+        timeout(Duration::from_millis(100), peer.read_exact(&mut request)).await.unwrap().unwrap();
+        assert_eq!(request,[3,1,0,0,0,0,0,8,0,8]);
+        assert!(timeout(Duration::from_millis(70), peer.read_u8()).await.is_err());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
+    timeout(Duration::from_secs(4), async {
+        let (client, mut peer) = duplex(4096);
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.adaptive_dct = true;
+        config.apple_frame_updates = AppleFrameUpdateMode::ServerDriven;
+        let task = tokio::spawn(Session::connect_stream(client, config));
+        let mut init = server_init();
+        init[..4].copy_from_slice(&[0,16,0,8]);
+        apple_handshake_with_init(&mut peer, init).await;
+        read_setup(&mut peer).await;
+        let session = task.await.unwrap().unwrap();
+        assert!(matches!(session.next_event().await,Some(Event::Connected{..})));
+        assert!(session.frame_diagnostics().is_none());
+        let pixels=adaptive_dct_update(&[0,15,25,0,0,7,0x50,0,0x10,0,0]);
+        peer.write_all(&pixels.repeat(7)).await.unwrap();
+        let mut auto=[0;16];
+        let mut request=[0;10];
+        peer.read_exact(&mut request).await.unwrap();
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,[9,0,0,1,0,0,0,0,0,0,0,0,0,16,0,8]);
+        let cursor=[9,0,0,1,0,0x98,0x96,0x80,0,0,0,0,0,0,0,0];
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,cursor);
+        session.set_frame_diagnostics_enabled(true);
+        assert_eq!(session.frame_diagnostics().unwrap().live_paused,Some(true));
+        session.set_viewport(Some(Rect{x:8,y:0,width:8,height:8})).await.unwrap();
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request,[3,0,0,8,0,0,0,8,0,8]);
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,cursor);
+        for expected in 1..=7 {
+            assert!(matches!(session.next_event().await, Some(Event::Frame{sequence,..}) if sequence == expected));
+        }
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,[9,0,0,1,0,0,0,0,0,8,0,0,0,8,0,8]);
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request,[3,1,0,8,0,0,0,8,0,8]);
+        let stats=session.frame_diagnostics().unwrap();
+        assert_eq!(stats.live_paused,Some(false));
+        assert_eq!(stats.live_pause_count,1);
+        session.request_refresh().await.unwrap();
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request,[3,0,0,8,0,0,0,8,0,8]);
+    }).await.unwrap();
+}
+
+async fn write_extended(server: &mut DuplexStream, flags: u32, data: &[u8]) {
+    server.write_all(&[3, 0, 0, 0]).await.unwrap();
+    server.write_i32(-((4 + data.len()) as i32)).await.unwrap();
+    server.write_u32(flags).await.unwrap();
+    server.write_all(data).await.unwrap();
+}
+
+async fn read_extended(server: &mut DuplexStream, expected_flags: u32) -> Vec<u8> {
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(server.read_u32().await.unwrap(), 6 << 24);
+        let len = server.read_i32().await.unwrap();
+        assert!((-1048576..=-4).contains(&len));
+        assert_eq!(server.read_u32().await.unwrap(), expected_flags);
+        let mut data = vec![0; (-len - 4) as usize];
+        server.read_exact(&mut data).await.unwrap();
+        data
+    })
+    .await
+    .expect("clipboard response")
+}
+
+#[tokio::test]
+async fn extended_clipboard_qemu_notify_request_and_privacy() {
+    let (client, mut server) = duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    assert!(
+        read_setup(&mut server)
+            .await
+            .contains(&(0xc0a1_e5ceu32 as i32))
+    );
+    let session = task.await.unwrap();
+    assert!(matches!(
+        session.next_event().await.unwrap(),
+        Event::Connected { .. }
+    ));
+    const CAPS: u32 = 0x1b00_0001; // QEMU: zero unsolicited bytes, no PEEK.
+    const REQUEST: u32 = 0x0200_0001;
+    const NOTIFY: u32 = 0x0800_0001;
+    const PROVIDE: u32 = 0x1000_0001;
+    write_extended(&mut server, CAPS, &[0; 4]).await;
+    assert_eq!(read_extended(&mut server, 0x1f00_0001).await, [0; 4]);
+    assert!(!session.request_clipboard().await.unwrap());
+    session.set_clipboard_sharing(true).await.unwrap();
+    session
+        .send_clipboard("汉字🙂\r\nCafé", true)
+        .await
+        .unwrap();
+    assert!(read_extended(&mut server, NOTIFY).await.is_empty());
+    // A repeated capability handshake must not lose an in-flight offer.
+    write_extended(&mut server, CAPS, &[0; 4]).await;
+    read_extended(&mut server, 0x1f00_0001).await;
+    write_extended(&mut server, REQUEST, &[]).await;
+    let compressed = read_extended(&mut server, PROVIDE).await;
+    write_extended(&mut server, NOTIFY, &[]).await;
+    read_extended(&mut server, REQUEST).await;
+    write_extended(&mut server, PROVIDE, &compressed).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Clipboard {
+            text: "汉字🙂\nCafé".into()
+        }
+    );
+    session.send_clipboard("汉字🙂\nCafé", true).await.unwrap();
+    // Disable before the peer asks. No reflected update, stale offer or
+    // spontaneous OS pasteboard read may be sent in response to REQUEST.
+    session.send_clipboard("revoked", true).await.unwrap();
+    read_extended(&mut server, NOTIFY).await;
+    session.set_clipboard_sharing(false).await.unwrap();
+    write_extended(&mut server, REQUEST, &[]).await;
+    write_extended(&mut server, NOTIFY, &[]).await;
+    write_extended(&mut server, CAPS, &[0; 4]).await;
+    read_extended(&mut server, 0x1f00_0001).await;
+    assert!(session.request_clipboard().await.unwrap());
+    read_extended(&mut server, REQUEST).await;
+    session.send_clipboard("manual", false).await.unwrap();
+    read_extended(&mut server, NOTIFY).await;
+    write_extended(&mut server, REQUEST, &[]).await;
+    assert_ne!(read_extended(&mut server, PROVIDE).await, compressed);
+}
+
+#[tokio::test]
+async fn extended_clipboard_peek_and_direct_provide() {
+    let (client, mut server) = duplex(65536);
+    let task = tokio::spawn(async move {
+        Session::connect_stream(client, SessionConfig::new("mock", 5900))
+            .await
+            .unwrap()
+    });
+    perform_handshake(&mut server).await;
+    read_setup(&mut server).await;
+    let session = task.await.unwrap();
+    session.next_event().await.unwrap();
+    write_extended(&mut server, 0x1f00_0001, &64u32.to_be_bytes()).await;
+    read_extended(&mut server, 0x1f00_0001).await;
+    assert!(session.request_clipboard().await.unwrap());
+    read_extended(&mut server, 0x0400_0000).await;
+    write_extended(&mut server, 0x0800_0001, &[]).await;
+    read_extended(&mut server, 0x0200_0001).await;
+    session.send_clipboard("直接发送", false).await.unwrap();
+    assert!(!read_extended(&mut server, 0x1000_0001).await.is_empty());
+    write_extended(&mut server, 0x0400_0000, &[]).await;
+    read_extended(&mut server, 0x0800_0001).await;
+    // Malformed compressed data cannot poison the next standard message.
+    write_extended(&mut server, 0x1000_0001, &[1, 2, 3]).await;
+    server.write_all(&[2]).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Bell
+    );
 }

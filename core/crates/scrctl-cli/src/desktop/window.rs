@@ -3,23 +3,29 @@ use std::error::Error;
 use std::io;
 use std::time::Duration;
 
-use rfb_engine::session::{Event, Rect, Session, SessionError};
+use rfb_engine::session::{CursorShape, Event, Rect, Session, SessionError};
 use sdl3::event::{Event as SdlEvent, WindowEvent};
 use sdl3::keyboard::{Keycode, Mod, Scancode};
-use sdl3::mouse::{MouseButton, MouseWheelDirection};
+use sdl3::mouse::{Cursor, MouseButton, MouseWheelDirection, SystemCursor};
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::FRect;
+use sdl3::surface::Surface;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::sdl_frontend::WindowOptions;
 
 type Size = (u16, u16);
 
-pub(super) async fn run(session: &Session, view_only: bool) -> Result<(), Box<dyn Error>> {
+pub(super) async fn run(
+    session: &Session,
+    view_only: bool,
+    monitor: &mut super::DesktopMonitor,
+) -> Result<(), Box<dyn Error>> {
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
     let mut events = sdl.event_pump()?;
-    let mut size = time::timeout(Duration::from_secs(15), super::first_frame(session)).await??;
+    let first = monitor.ready(session).await?;
+    let mut size = first.size;
     let initial = Viewport::fit((1200, 800), size);
     let title = session.name().replace('\0', "");
     let mut window = video
@@ -36,6 +42,11 @@ pub(super) async fn run(session: &Session, view_only: bool) -> Result<(), Box<dy
     let creator = canvas.texture_creator();
     let mut texture = None;
     let mut texture_size = (0, 0);
+    let mut cursor = None;
+    let use_remote_cursor = monitor.requested.is_some() && session.is_apple_remote();
+    if use_remote_cursor && let Some(shape) = first.cursor {
+        apply_cursor(&mut cursor, shape);
+    }
     let mut dirty = true;
     let mut redraw = true;
     let mut input = Input {
@@ -54,6 +65,8 @@ pub(super) async fn run(session: &Session, view_only: bool) -> Result<(), Box<dy
                 signal = &mut interrupt => return signal.map_err(Into::into),
                 event = session.next_event() => match event {
                     Some(Event::Frame { .. } | Event::Resized { .. } | Event::DesktopLayout { .. }) => dirty = true,
+                    Some(Event::ContinuousUpdates { live }) => monitor.report_mode(live),
+                    Some(Event::Cursor(shape)) if use_remote_cursor => apply_cursor(&mut cursor, shape),
                     Some(Event::Disconnected { reason, .. }) => return Err(io::Error::other(reason).into()),
                     None => return Err(io::Error::other("Desktop session ended").into()),
                     _ => {}
@@ -99,6 +112,7 @@ pub(super) async fn run(session: &Session, view_only: bool) -> Result<(), Box<dy
                         canvas.present();
                         redraw = false;
                     }
+                    monitor.report_stats(session, super::StatsReport::Interval).await;
                 }
             }
         }
@@ -107,6 +121,31 @@ pub(super) async fn run(session: &Session, view_only: bool) -> Result<(), Box<dy
     result?;
     cleanup??;
     Ok(())
+}
+
+fn apply_cursor(current: &mut Option<Cursor>, mut shape: CursorShape) {
+    let cursor = if shape.is_empty() {
+        Cursor::from_system(SystemCursor::Arrow)
+    } else {
+        Surface::from_data(
+            &mut shape.pixels,
+            u32::from(shape.width),
+            u32::from(shape.height),
+            u32::from(shape.width) * 4,
+            PixelFormat::BGRA32,
+        )
+        .and_then(|surface| {
+            Cursor::from_surface(
+                surface,
+                i32::from(shape.hotspot_x.min(shape.width - 1)),
+                i32::from(shape.hotspot_y.min(shape.height - 1)),
+            )
+        })
+    };
+    if let Ok(cursor) = cursor {
+        cursor.set();
+        *current = Some(cursor);
+    }
 }
 
 #[derive(Clone, Copy)]

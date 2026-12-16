@@ -7,6 +7,7 @@
 pub mod apple_dct;
 mod compression;
 mod cursor;
+pub mod dct_backend;
 mod hextile;
 mod pixel;
 mod rre;
@@ -21,12 +22,73 @@ use crate::pixel::{Cursor, store_pixel};
 use crate::tight::TightDecoder;
 
 pub use crate::cursor::{CursorShape, decode_cursor};
+pub use crate::hextile::HextileProgress;
 
 /// A tightly packed BGRA8888 framebuffer.
 pub struct Framebuffer {
     width: u16,
     height: u16,
     pixels: Vec<u8>,
+}
+
+pub fn copy_region_from(framebuffer: &Framebuffer, rect: Rect) -> Option<Vec<u8>> {
+    let width = usize::from(framebuffer.width());
+    let height = usize::from(framebuffer.height());
+    let x = usize::from(rect.x);
+    let y = usize::from(rect.y);
+    let rect_width = usize::from(rect.width);
+    let rect_height = usize::from(rect.height);
+    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
+        return None;
+    }
+
+    let stride = width * 4;
+    let row_bytes = rect_width * 4;
+    let mut out = Vec::with_capacity(row_bytes * rect_height);
+    for row in 0..rect_height {
+        let start = (y + row) * stride + x * 4;
+        out.extend_from_slice(&framebuffer.pixels()[start..start + row_bytes]);
+    }
+    Some(out)
+}
+
+pub fn copy_region_scaled_from(
+    framebuffer: &Framebuffer,
+    rect: Rect,
+    scale: u16,
+) -> Option<Vec<u8>> {
+    if scale <= 1 {
+        return copy_region_from(framebuffer, rect);
+    }
+
+    let width = usize::from(framebuffer.width());
+    let height = usize::from(framebuffer.height());
+    let x = usize::from(rect.x);
+    let y = usize::from(rect.y);
+    let rect_width = usize::from(rect.width);
+    let rect_height = usize::from(rect.height);
+    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
+        return None;
+    }
+
+    let scale = usize::from(scale);
+    let start_x = x / scale;
+    let start_y = y / scale;
+    let end_x = (x + rect_width - 1) / scale;
+    let end_y = (y + rect_height - 1) / scale;
+    let out_width = end_x - start_x + 1;
+    let out_height = end_y - start_y + 1;
+
+    let stride = width * 4;
+    let mut out = Vec::with_capacity(out_width * out_height * 4);
+    for row in start_y..=end_y {
+        let source_row = row * scale * stride;
+        for column in start_x..=end_x {
+            let start = source_row + column * scale * 4;
+            out.extend_from_slice(&framebuffer.pixels()[start..start + 4]);
+        }
+    }
+    Some(out)
 }
 
 impl Framebuffer {
@@ -61,6 +123,16 @@ impl Framebuffer {
 
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         &mut self.pixels
+    }
+
+    /// Exchange a complete tightly packed BGRA image without copying its rows.
+    /// A size mismatch leaves both buffers intact.
+    pub fn swap_pixels(&mut self, other: &mut Vec<u8>) -> bool {
+        if self.pixels.len() != other.len() {
+            return false;
+        }
+        std::mem::swap(&mut self.pixels, other);
+        true
     }
 
     fn contains(&self, rect: Rect) -> bool {
@@ -138,15 +210,13 @@ impl Decoder {
                 self.blit(framebuffer, rect);
                 Ok(consumed)
             }
-            Encoding::Hextile => {
-                let width = usize::from(rect.width);
-                let height = usize::from(rect.height);
-                self.prepare_scratch(width, height);
-                let consumed =
-                    hextile::decode(data, pixel_format, width, height, &mut self.scratch)?;
-                self.blit(framebuffer, rect);
-                Ok(consumed)
-            }
+            Encoding::Hextile => self.decode_hextile(
+                framebuffer,
+                rect,
+                data,
+                pixel_format,
+                &mut HextileProgress::default(),
+            ),
             Encoding::Zrle => self.decode_zrle(framebuffer, rect, data, pixel_format),
             Encoding::Zlib => self.decode_zlib(framebuffer, rect, data, pixel_format),
             Encoding::Tight => self.tight.decode(framebuffer, rect, data, pixel_format),
@@ -154,11 +224,40 @@ impl Decoder {
         }
     }
 
+    /// On Incomplete, retry with the same rectangle, decoder and extended input prefix.
+    /// Other decoder calls may reuse scratch and must wait until this rectangle finishes.
+    pub fn decode_hextile(
+        &mut self,
+        framebuffer: &mut Framebuffer,
+        rect: Rect,
+        data: &[u8],
+        format: PixelFormat,
+        progress: &mut HextileProgress,
+    ) -> Result<usize, DecodeError> {
+        if !framebuffer.contains(rect) {
+            return Err(DecodeError::InvalidData("rectangle out of bounds"));
+        }
+        let width = usize::from(rect.width);
+        let height = usize::from(rect.height);
+        self.prepare_scratch(width, height);
+        let consumed = hextile::decode(data, format, width, height, &mut self.scratch, progress)?;
+        self.blit(framebuffer, rect);
+        Ok(consumed)
+    }
+
     fn prepare_scratch(&mut self, width: usize, height: usize) {
         self.scratch.resize(width * height * 4, 0);
     }
 
-    fn blit(&self, framebuffer: &mut Framebuffer, rect: Rect) {
+    fn blit(&mut self, framebuffer: &mut Framebuffer, rect: Rect) {
+        if rect.x == 0
+            && rect.y == 0
+            && rect.width == framebuffer.width
+            && rect.height == framebuffer.height
+        {
+            std::mem::swap(&mut framebuffer.pixels, &mut self.scratch);
+            return;
+        }
         let stride = usize::from(framebuffer.width()) * 4;
         let row_bytes = usize::from(rect.width) * 4;
         let x = usize::from(rect.x);
@@ -497,6 +596,39 @@ mod tests {
                 .iter()
                 .all(|p| *p == red())
         );
+    }
+
+    #[test]
+    fn fragmented_hextile_preserves_colours_and_publishes_only_complete_rectangles() {
+        // The first tile establishes both colours, the next inherits them,
+        // and the clipped final column contains raw pixels.
+        let mut data = vec![2 | 4];
+        data.extend(blue());
+        data.extend(red());
+        data.extend([8, 1, 0, 0, 1]);
+        data.extend(green());
+        data.extend(white());
+        let mut framebuffer = Framebuffer::new(33, 2);
+        let area = rect(0, 0, 33, 2);
+        let format = PixelFormat::bgra8888();
+        let mut decoder = Decoder::new();
+        let mut tiles = HextileProgress::default();
+        for end in 0..data.len() {
+            assert_eq!(
+                decoder.decode_hextile(&mut framebuffer, area, &data[..end], format, &mut tiles),
+                Err(DecodeError::Incomplete)
+            );
+            assert!(framebuffer.pixels().iter().all(|b| *b == 0));
+        }
+        assert_eq!(
+            decoder.decode_hextile(&mut framebuffer, area, &data, format, &mut tiles),
+            Ok(data.len())
+        );
+        let pixels = framebuffer.pixels().as_chunks::<4>().0;
+        assert_eq!(pixels[16], red());
+        assert_eq!(pixels[17], blue());
+        assert_eq!(pixels[32], green());
+        assert_eq!(pixels[65], white());
     }
 
     #[test]

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, BytesMut};
-pub use rfb_codec::Rect;
-use rfb_codec::{CursorShape, DecodeError, Decoder, Framebuffer};
+pub use rfb_codec::{CursorShape, Rect};
+use rfb_codec::{DecodeError, Decoder, Framebuffer};
 use rfb_io::{HostKeyPolicy, SshAuth, SshConfig as IoSshConfig};
 use rfb_proto::apple_media::{MediaControl, SingleVideoConfiguration};
 use rfb_proto::encoding::Encoding;
@@ -31,16 +31,24 @@ use crate::apple_download::{DownloadEvent as AppleDownloadEvent, DownloadTransfe
 use crate::apple_file_transfer::{self, MAX_TRANSFER_PAYLOAD, RemoteFile};
 use crate::apple_input;
 use crate::apple_media::{AppleMediaSockets, DirectEndpoints};
-use crate::frame_policy::AutomaticFrames;
+use crate::extended_clipboard as ext;
+use crate::frame_policy::{AppleBacklog, AutomaticFrames, BACKLOG_INTERVAL};
 use crate::handshake::{self, ClientConfig, HandshakeError};
 use crate::quality::AdaptiveQuality;
 
 const EVENT_CHANNEL_CAPACITY: usize = 32;
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
+const APPLE_DCT_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const APPLE_UPDATE_REARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 // Apple may consume an incremental request without returning a frame when
 // the only dirty area lies outside the viewport.
 const APPLE_PULL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const APPLE_PULL_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const APPLE_AUTO_TRANSFER_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+const APPLE_AUTO_TRANSFER_MIN_BYTES: u64 = 64 * 1024;
+const CONTINUOUS_PRESSURE_WINDOW: std::time::Duration = std::time::Duration::from_millis(180);
+const CONTINUOUS_MAX_SAMPLE_GAP: std::time::Duration = std::time::Duration::from_millis(300);
+const CONTINUOUS_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const READ_CHUNK: usize = 64 * 1024;
 const MAX_CUT_TEXT_LEN: usize = 16 * 1024 * 1024;
 
@@ -94,6 +102,8 @@ fn encodings(local_cursor: bool, quality: u8, apple: bool, adaptive_dct: bool) -
         // display records only when they are advertised.
         ids.push(Encoding::AppleDesktopInfo.to_id());
         ids.push(Encoding::AppleDesktopInfo2.to_id());
+    } else {
+        ids.push(Encoding::ExtendedClipboard.to_id());
     }
     if adaptive_dct {
         // Put DCT first so the server actually selects it; otherwise Tight is
@@ -224,20 +234,30 @@ pub struct DisplayScreen {
     pub flags: u32,
 }
 
-/// Pixel origin of a display in the server's desktop space. Apple's `0x451`
-/// records keep the origin even when a single display is being viewed, and the
-/// server expects pointer events in that same space.
+/// Pixel origin from Apple's `0x451` display layout. For a selected
+/// display with scaled backing pixels, the server applies its own transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisplayOrigin {
     id: u32,
     x: i32,
     y: i32,
+    scaled: bool,
 }
 
 #[derive(Debug, Default)]
-struct AppleDisplayState {
+struct DisplayState {
+    // Only populated by a standard ExtendedDesktopSize, never Apple DisplayInfo.
+    single: Option<DisplayScreen>,
+    pending: Option<PendingResize>,
     origins: Vec<DisplayOrigin>,
     selected: Option<u32>,
+}
+
+#[derive(Debug)]
+struct PendingResize {
+    size: (u16, u16),
+    result: oneshot::Sender<bool>,
+    forwarded: bool,
 }
 
 /// Machine-readable classification of a session failure. Frontends localize on
@@ -432,6 +452,77 @@ struct ClipboardState {
     sharing: bool,
     last_received: Option<String>,
     last_sent: Option<Vec<u8>>,
+    extended: ExtendedPeer,
+}
+
+// A server REQUEST can only obtain the exact text explicitly offered by the
+// client. It must never trigger a fresh read of the OS pasteboard.
+#[derive(Default)]
+struct ExtendedPeer {
+    flags: u32,
+    max_text: u32,
+    offer: Option<Vec<u8>>,
+    remote_text: bool,
+    waiting_for_notify: bool,
+}
+
+impl ExtendedPeer {
+    fn supports(&self, bits: u32) -> bool {
+        self.flags & bits == bits
+    }
+
+    fn request(&mut self) -> Option<Vec<u8>> {
+        if !self.supports(ext::TEXT | ext::PROVIDE) {
+            return None;
+        }
+        if self.remote_text {
+            return Some(ext::request());
+        }
+        if self.supports(ext::PEEK | ext::NOTIFY) {
+            self.waiting_for_notify = true;
+            return Some(ext::peek());
+        }
+        None
+    }
+}
+
+impl ClipboardState {
+    fn remote_changed(&mut self, text: bool) {
+        self.extended.offer = None;
+        self.extended.remote_text = text;
+        self.last_sent = None;
+    }
+
+    fn handle_extended(&mut self, msg: ext::Message) -> Option<Vec<u8>> {
+        use ext::Message;
+        match msg {
+            Message::Caps { flags, max_text } => {
+                // The server repeats CAPS after SetEncodings (e.g. quality
+                // changes). Preserve any pending transfer on renegotiation.
+                if self.extended.flags != flags {
+                    self.extended = ExtendedPeer {
+                        flags,
+                        ..Default::default()
+                    };
+                    self.last_sent = None;
+                }
+                self.extended.max_text = max_text;
+                Some(ext::caps())
+            }
+            _ if !self.extended.supports(ext::TEXT) => None,
+            Message::Notify { text } => {
+                self.remote_changed(text);
+                let manual = std::mem::take(&mut self.extended.waiting_for_notify);
+                (text && (self.sharing || manual) && self.extended.supports(ext::PROVIDE))
+                    .then(ext::request)
+            }
+            Message::Request { text: true } => self.extended.offer.clone(),
+            Message::Peek if self.extended.supports(ext::NOTIFY) => {
+                Some(ext::notify(self.extended.offer.is_some()))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum WriteCommand {
@@ -452,6 +543,7 @@ struct FrameRequests {
     offer_dct: bool,
     offer_media: bool,
     apple_auto_update: bool,
+    apple_draining: bool,
     offer_continuous: bool,
     continuous: ContinuousState,
 }
@@ -484,10 +576,22 @@ impl FrameRequests {
         framebuffer_update_request(incremental, rect.x, rect.y, rect.width, rect.height)
     }
 
+    fn resume_standard_updates(&mut self, live: bool, size: (u16, u16)) -> [u8; 10] {
+        if live {
+            self.continuous = ContinuousState::Live;
+            continuous_update_request(true, self.area(size))
+        } else {
+            self.continuous = ContinuousState::Pull;
+            self.request(true, size)
+        }
+    }
+
     fn apple_auto_request(&self, area: Rect) -> [u8; 16] {
         match self.apple_frame_updates {
-            AppleFrameUpdateMode::ServerDriven => apple_auto_update_request(area, 0),
-            AppleFrameUpdateMode::OnDemand => {
+            AppleFrameUpdateMode::ServerDriven if !self.apple_draining => {
+                apple_auto_update_request(area, 0)
+            }
+            _ => {
                 // An empty area keeps cursor messages enabled without subscribing
                 // to the viewport. Some Macs pad it to a small pixel tile, so
                 // put a lower bound on the interval between unsolicited tiles.
@@ -502,6 +606,84 @@ impl FrameRequests {
                 )
             }
         }
+    }
+}
+
+struct ApplePullRecovery {
+    area: Rect,
+    phase: ApplePullRecoveryPhase,
+}
+
+enum ApplePullRecoveryPhase {
+    Armed(tokio::time::Instant),
+    WaitingForChange(Vec<[u8; 3]>),
+}
+
+impl ApplePullRecovery {
+    fn track(pull: &mut Option<Self>, area: Rect, now: tokio::time::Instant) -> &mut Self {
+        if pull.as_ref().is_some_and(|state| state.area != area) {
+            *pull = None;
+        }
+        pull.get_or_insert_with(|| Self {
+            area,
+            phase: ApplePullRecoveryPhase::Armed(now + APPLE_PULL_REFRESH_AFTER),
+        })
+    }
+
+    fn observe_pixels(&mut self, now: tokio::time::Instant, framebuffer: &Mutex<Framebuffer>) {
+        if let ApplePullRecoveryPhase::WaitingForChange(before) = &self.phase {
+            // Re-encoding a static picture can vary slightly and can span
+            // multiple messages. Sample only while waiting for recovery.
+            let after = self.sample(framebuffer);
+            let changed = before
+                .iter()
+                .zip(&after)
+                .filter(|(old, new)| {
+                    old.iter()
+                        .zip(new.iter())
+                        .any(|(a, b)| a.abs_diff(*b) >= 24)
+                })
+                .take(2)
+                .count();
+            if changed < before.len().min(2) || before.is_empty() {
+                return;
+            }
+        }
+        self.phase = ApplePullRecoveryPhase::Armed(now + APPLE_PULL_REFRESH_AFTER);
+    }
+
+    fn incremental_retry(
+        &mut self,
+        now: tokio::time::Instant,
+        framebuffer: &Mutex<Framebuffer>,
+    ) -> bool {
+        if matches!(self.phase, ApplePullRecoveryPhase::Armed(deadline) if now >= deadline) {
+            self.phase = ApplePullRecoveryPhase::WaitingForChange(self.sample(framebuffer));
+            return false;
+        }
+        true
+    }
+
+    fn sample(&self, framebuffer: &Mutex<Framebuffer>) -> Vec<[u8; 3]> {
+        let framebuffer = framebuffer.lock().expect("framebuffer lock");
+        let Some(area) = clamp_rect(self.area, framebuffer.width(), framebuffer.height()) else {
+            return Vec::new();
+        };
+        let step = usize::from(area.width.max(area.height).div_ceil(128).max(1));
+        let stride = usize::from(framebuffer.width()) * 4;
+        let x = usize::from(area.x);
+        let y = usize::from(area.y);
+        let width = usize::from(area.width);
+        let height = usize::from(area.height);
+        let mut sample = Vec::with_capacity(width.div_ceil(step) * height.div_ceil(step));
+        for row in (y..y + height).step_by(step) {
+            for column in (x..x + width).step_by(step) {
+                let i = row * stride + column * 4;
+                let pixels = framebuffer.pixels();
+                sample.push([pixels[i], pixels[i + 1], pixels[i + 2]]);
+            }
+        }
+        sample
     }
 }
 
@@ -522,6 +704,7 @@ enum ContinuousState {
     Unconfirmed,
     Pull,
     Live,
+    Draining,
     Stopping,
 }
 
@@ -531,11 +714,39 @@ fn continuous_update_request(enable: bool, rect: Rect) -> [u8; 10] {
     packet
 }
 
-/// Cumulative session measurements. Rates are derived from two snapshots.
+const PIXEL_ENCODING_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+const PIXEL_ENCODINGS: [(Encoding, &str); 8] = [
+    (Encoding::AppleAdaptiveDct, "Adaptive DCT"),
+    (Encoding::Zrle, "ZRLE"),
+    (Encoding::Tight, "Tight"),
+    (Encoding::Hextile, "Hextile"),
+    (Encoding::Zlib, "Zlib"),
+    (Encoding::Rre, "RRE"),
+    (Encoding::Raw, "Raw"),
+    (Encoding::CopyRect, "CopyRect"),
+];
+
+fn pixel_encoding_bit(encoding: Encoding) -> u8 {
+    PIXEL_ENCODINGS
+        .iter()
+        .position(|&(candidate, _)| candidate == encoding)
+        .map_or(0, |index| 1 << index)
+}
+
+/// Session measurements. Rates are derived from two snapshots.
 pub struct FrameDiagnostics {
     pub received_updates: u64,
     pub published_updates: u64,
     pub pending_tcp_bytes: Option<u64>,
+    /// Bytes read from the RFB stream after the handshake.
+    pub received_bytes: u64,
+    pub coalesced_updates: u64,
+    /// Pause transitions since connection, including time with diagnostics off.
+    pub live_pause_count: u64,
+    /// Current pause state for an active live subscription.
+    pub live_paused: Option<bool>,
+    /// Encodings that wrote pixels in the most recent second.
+    pub recent_pixel_encodings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -543,28 +754,88 @@ struct DiagnosticCounters {
     enabled: AtomicBool,
     received: AtomicU64,
     published: AtomicU64,
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    socket: Mutex<Option<std::os::fd::OwnedFd>>,
+    received_bytes: Arc<AtomicU64>,
+    coalesced_updates: AtomicU64,
+    live_pause_count: AtomicU64,
+    pixel_encoding_times: Mutex<[Option<std::time::Instant>; PIXEL_ENCODINGS.len()]>,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "linux",
+        windows
+    ))]
+    socket: Mutex<Option<rustix::fd::OwnedFd>>,
 }
 
 impl DiagnosticCounters {
-    fn snapshot(&self) -> Option<FrameDiagnostics> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn pending_tcp_bytes(&self) -> Option<u64> {
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        ))]
         let pending_tcp_bytes = self
             .socket
             .lock()
             .ok()
             .and_then(|socket| rustix::io::ioctl_fionread(socket.as_ref()?).ok());
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        )))]
         let pending_tcp_bytes = None;
+        pending_tcp_bytes
+    }
+
+    fn snapshot(&self) -> Option<FrameDiagnostics> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
         Some(FrameDiagnostics {
             received_updates: self.received.load(Ordering::Relaxed),
             published_updates: self.published.load(Ordering::Relaxed),
-            pending_tcp_bytes,
+            pending_tcp_bytes: self.pending_tcp_bytes(),
+            received_bytes: self.received_bytes.load(Ordering::Relaxed),
+            coalesced_updates: self.coalesced_updates.load(Ordering::Relaxed),
+            live_pause_count: self.live_pause_count.load(Ordering::Relaxed),
+            live_paused: None,
+            recent_pixel_encodings: self.recent_pixel_encodings(),
         })
+    }
+
+    fn record_pixel_encodings(&self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        if let Ok(mut times) = self.pixel_encoding_times.lock() {
+            let now = std::time::Instant::now();
+            for (index, time) in times.iter_mut().enumerate() {
+                if mask & (1 << index) != 0 {
+                    *time = Some(now);
+                }
+            }
+        }
+    }
+
+    fn recent_pixel_encodings(&self) -> Vec<String> {
+        let Ok(times) = self.pixel_encoding_times.lock() else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        PIXEL_ENCODINGS
+            .iter()
+            .zip(times.iter())
+            .filter_map(|((_, name), time)| {
+                time.filter(|time| now.duration_since(*time) < PIXEL_ENCODING_WINDOW)
+                    .map(|_| (*name).to_owned())
+            })
+            .collect()
     }
 }
 
@@ -574,11 +845,110 @@ struct FrameUpdateChange {
     applied: Option<oneshot::Sender<()>>,
 }
 
+/// The decoder keeps a single current framebuffer. A display consumer that
+/// falls behind only needs the union of damage since its last delivery.
+struct EventReceiver {
+    queue: mpsc::Receiver<Event>,
+    deferred: Option<Event>,
+    last_delivery: Option<tokio::time::Instant>,
+}
+
+impl EventReceiver {
+    async fn next(&mut self) -> Option<Event> {
+        if let Some(event) = self.deferred.take() {
+            return Some(event);
+        }
+        self.queue.recv().await
+    }
+
+    async fn next_display(
+        &mut self,
+        diagnostics: &DiagnosticCounters,
+        pace: bool,
+    ) -> Option<Event> {
+        use tokio::time::{Instant, timeout_at};
+        let first = self.next().await?;
+        if !matches!(first, Event::Frame { .. }) {
+            self.last_delivery = None;
+            return Some(first);
+        }
+
+        // Only group rapid live bursts. A first frame, an idle refinement, or
+        // a consumer already paced by its own renderer never waits for a timer.
+        let deadline = self
+            .last_delivery
+            .filter(|last| pace && last.elapsed() < std::time::Duration::from_millis(6))
+            .map(|last| last + std::time::Duration::from_millis(8));
+        // Keep the accumulated damage in the receiver across awaits: cancelling
+        // a foreign-language poll must not consume a partial desktop update.
+        self.deferred = Some(first);
+        let mut following = None;
+        for _ in 1..EVENT_CHANNEL_CAPACITY {
+            let next = match self.queue.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    let Some(end) = deadline.filter(|end| *end > Instant::now()) else {
+                        break;
+                    };
+                    let Ok(Some(event)) = timeout_at(end, self.queue.recv()).await else {
+                        break;
+                    };
+                    event
+                }
+            };
+            let Some(Event::Frame { sequence, rects }) = &mut self.deferred else {
+                unreachable!()
+            };
+            match next {
+                Event::Frame {
+                    sequence: newer,
+                    rects: damage,
+                } if rects.len() + damage.len() <= 64 => {
+                    for rect in damage {
+                        if !rects.iter().any(|previous| contains_rect(*previous, rect)) {
+                            rects.retain(|previous| !contains_rect(rect, *previous));
+                            rects.push(rect);
+                        }
+                    }
+                    *sequence = newer;
+                    if diagnostics.enabled.load(Ordering::Relaxed) {
+                        diagnostics
+                            .coalesced_updates
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // Never cross a layout, cursor or other non-frame event, or
+                // grow the per-delivery list beyond the existing damage budget.
+                other => {
+                    following = Some(other);
+                    break;
+                }
+            }
+        }
+        self.last_delivery = pace.then(Instant::now);
+        std::mem::replace(&mut self.deferred, following)
+    }
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && u32::from(outer.x) + u32::from(outer.width)
+            >= u32::from(inner.x) + u32::from(inner.width)
+        && u32::from(outer.y) + u32::from(outer.height)
+            >= u32::from(inner.y) + u32::from(inner.height)
+}
+
+type DctProvider = Arc<Mutex<Box<dyn rfb_codec::dct_backend::DctBackend>>>;
+type DctSelection = Arc<Mutex<Option<DctProvider>>>;
+
 /// A connected RFB session.
 pub struct Session {
+    dct_selection: DctSelection,
     frame_update_changes: mpsc::Sender<FrameUpdateChange>,
     commands: mpsc::Sender<WriteCommand>,
-    events: AsyncMutex<mpsc::Receiver<Event>>,
+    events: AsyncMutex<EventReceiver>,
     apple_media_control: broadcast::WeakSender<Vec<u8>>,
     encrypted_media: bool,
     virtual_display_media: bool,
@@ -586,7 +956,7 @@ pub struct Session {
     diagnostics: Arc<DiagnosticCounters>,
     framebuffer: Arc<Mutex<Framebuffer>>,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
-    displays: Arc<Mutex<AppleDisplayState>>,
+    displays: Arc<Mutex<DisplayState>>,
     input_key: Option<[u8; 16]>,
     apple_session: bool,
     apple_keyboard: AsyncMutex<apple_input::AppleKeyboard>,
@@ -648,6 +1018,11 @@ impl crate::apple_media::AppleMediaStartup {
 }
 
 impl Session {
+    pub fn set_dct_backend(&self, provider: Option<Box<dyn rfb_codec::dct_backend::DctBackend>>) {
+        *self.dct_selection.lock().unwrap_or_else(|e| e.into_inner()) =
+            provider.map(|p| Arc::new(Mutex::new(p)));
+    }
+
     pub async fn connect(config: SessionConfig) -> Result<Self, SessionError> {
         Self::connect_inner(config, None).await
     }
@@ -734,10 +1109,16 @@ impl Session {
                 .ok()
                 .zip(stream.peer_addr().ok())
                 .map(|(local, peer)| DirectEndpoints { local, peer });
-            #[cfg(any(target_os = "android", target_os = "ios"))]
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "linux",
+                windows
+            ))]
             {
-                use std::os::fd::AsFd as _;
-                // The duplicate permits a once-per-snapshot FIONREAD without
+                use rustix::fd::AsFd as _;
+                // The duplicate permits a nonblocking FIONREAD without
                 // interrupting an in-progress read or the decoder.
                 *diagnostics.socket.lock().expect("new diagnostic socket") =
                     stream.as_fd().try_clone_to_owned().ok();
@@ -857,10 +1238,11 @@ impl Session {
             offer_dct: config.adaptive_dct && apple_session,
             offer_media: false,
             apple_auto_update: false,
+            apple_draining: false,
             offer_continuous: config.continuous_updates && !apple_session,
             continuous: ContinuousState::Unconfirmed,
         }));
-        let displays = Arc::new(Mutex::new(AppleDisplayState::default()));
+        let displays = Arc::new(Mutex::new(DisplayState::default()));
         let downloads = Arc::new(Mutex::new(HashMap::new()));
         let clipboard = Arc::new(Mutex::new(ClipboardState::default()));
 
@@ -888,7 +1270,7 @@ impl Session {
             }
             None => (MediaReader::Plain(read_half), None),
         };
-        let bytes_read = Arc::new(AtomicU64::new(0));
+        let bytes_read = diagnostics.received_bytes.clone();
         let ready_bytes = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -917,6 +1299,8 @@ impl Session {
                 .await
                 .map_err(|_| SessionError::Closed)?;
         }
+
+        let dct_selection = DctSelection::default();
         let reader = tokio::spawn(reader_task(
             CountingReader {
                 inner: read_half,
@@ -932,6 +1316,7 @@ impl Session {
             std::time::Duration::from_millis(u64::from(config.frame_interval_ms)),
             frame_requests.clone(),
             mode_changes,
+            dct_selection.clone(),
             displays.clone(),
             apple_session,
             config.adaptive_dct && apple_session,
@@ -945,9 +1330,14 @@ impl Session {
         ));
 
         let session = Self {
+            dct_selection,
             frame_update_changes,
             commands: command_tx,
-            events: AsyncMutex::new(event_rx),
+            events: AsyncMutex::new(EventReceiver {
+                queue: event_rx,
+                deferred: None,
+                last_delivery: None,
+            }),
             apple_media_control: apple_media_control.downgrade(),
             encrypted_media: encrypted,
             virtual_display_media: apple_session
@@ -1083,7 +1473,13 @@ impl Session {
     /// A stalled TCP peer must not keep the transport alive indefinitely.
     pub async fn disconnect(&self) {
         self.reader.abort();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        ))]
         if let Ok(mut socket) = self.diagnostics.socket.lock() {
             socket.take();
         }
@@ -1099,16 +1495,56 @@ impl Session {
         }
     }
 
+    /// Returns whether a live update subscription is active.
+    pub async fn frame_updates_live(&self) -> bool {
+        let requests = self.frame_requests.lock().await;
+        if requests.apple_session {
+            requests.apple_auto_update
+                && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven
+        } else {
+            matches!(requests.continuous, ContinuousState::Live)
+        }
+    }
+
     pub fn set_frame_diagnostics_enabled(&self, enabled: bool) {
         self.diagnostics.enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn frame_diagnostics(&self) -> Option<FrameDiagnostics> {
-        self.diagnostics.snapshot()
+        let mut snapshot = self.diagnostics.snapshot()?;
+        snapshot.live_paused =
+            self.frame_requests
+                .try_lock()
+                .ok()
+                .and_then(|requests| match requests.continuous {
+                    _ if requests.apple_auto_update
+                        && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven =>
+                    {
+                        Some(requests.apple_draining)
+                    }
+                    ContinuousState::Draining => Some(true),
+                    ContinuousState::Live => Some(false),
+                    _ => None,
+                });
+        Some(snapshot)
     }
 
     pub async fn next_event(&self) -> Option<Event> {
-        self.events.lock().await.recv().await
+        self.events.lock().await.next().await
+    }
+
+    /// Coalesces queued pixel updates for consumers drawing the latest desktop.
+    pub async fn next_display_event(&self) -> Option<Event> {
+        let pace = self.apple_session
+            && self.frame_requests.try_lock().is_ok_and(|requests| {
+                requests.apple_auto_update
+                    && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven
+            });
+        self.events
+            .lock()
+            .await
+            .next_display(&self.diagnostics, pace)
+            .await
     }
 
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionError> {
@@ -1212,14 +1648,23 @@ impl Session {
         self.send(message.to_vec()).await
     }
 
-    /// Turning off automatic sharing also revokes the Apple host's ability to
-    /// replay previously sent text (0x14 subtype 3).
+    /// Turning off automatic sharing also revokes any pending text offers.
     pub async fn set_clipboard_sharing(&self, enabled: bool) -> Result<(), SessionError> {
-        {
+        let request = {
             let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+            let request = enabled
+                && !clipboard.sharing
+                && clipboard.extended.remote_text
+                && clipboard.extended.supports(ext::PROVIDE);
             clipboard.sharing = enabled;
             clipboard.last_received = None;
             clipboard.last_sent = None;
+            clipboard.extended.offer = None;
+            clipboard.extended.waiting_for_notify = false;
+            request
+        };
+        if request {
+            self.send(ext::request()).await?;
         }
         if self.apple_clipboard_integration {
             // VNCKit configureAutomaticPasteboardEnabled: (1 = on, 2 = off).
@@ -1234,6 +1679,16 @@ impl Session {
     /// whole seconds since Apple's 2001 reference date in native little endian.
     pub async fn request_clipboard(&self) -> Result<bool, SessionError> {
         if !self.apple_session {
+            let packet = self
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .extended
+                .request();
+            if let Some(packet) = packet {
+                self.send(packet).await?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let seconds = std::time::SystemTime::now()
@@ -1249,7 +1704,7 @@ impl Session {
 
     /// Sends clipboard text. Apple servers that advertise
     /// `serverCanReceivePasteboard` receive message `0x1F` with a pasteboard
-    /// archive (matching VNCKit); other servers get a standard ClientCutText.
+    /// archive. Standard RFB uses Latin-1 until Extended Clipboard CAPS arrive.
     ///
     /// Explicit sends always reach the host, including when sharing is off.
     pub async fn send_clipboard(&self, text: &str, automatic: bool) -> Result<(), SessionError> {
@@ -1262,8 +1717,16 @@ impl Session {
         } else {
             text
         };
-        let message = if self.apple_pasteboard {
+        let extended = self
+            .clipboard
+            .lock()
+            .expect("clipboard lock")
+            .extended
+            .supports(ext::TEXT);
+        let mut message = if self.apple_pasteboard {
             apple_input::client_pasteboard_message(text)
+        } else if extended {
+            ext::provide(text).map_err(SessionError::InvalidInput)?
         } else {
             let bytes: Result<Vec<_>, _> =
                 text.chars().map(|c| u8::try_from(u32::from(c))).collect();
@@ -1276,13 +1739,34 @@ impl Session {
             if automatic
                 && (!clipboard.sharing
                     || clipboard.last_received.as_deref() == Some(text)
+                    || clipboard.extended.offer.as_ref() == Some(&message)
                     || clipboard.last_sent.as_ref() == Some(&message))
             {
                 return Ok(());
             }
+            if extended {
+                let peer = &mut clipboard.extended;
+                if peer.supports(ext::NOTIFY | ext::REQUEST) {
+                    // QEMU and TigerVNC advertise zero unsolicited bytes:
+                    // notify now and provide UTF-8 only on a later request.
+                    peer.offer = Some(message.clone());
+                    if !peer.supports(ext::PROVIDE) || ext::text_size(text) > peer.max_text as usize
+                    {
+                        message = ext::notify(true);
+                    }
+                } else if !(peer.supports(ext::PROVIDE)
+                    && ext::text_size(text) <= peer.max_text as usize)
+                {
+                    return Err(SessionError::InvalidInput(
+                        "Remote clipboard cannot receive this text.",
+                    ));
+                }
+                peer.remote_text = false;
+                peer.waiting_for_notify = false;
+            }
             if clipboard.sharing {
                 clipboard.last_received = None;
-                clipboard.last_sent = Some(message.clone());
+                clipboard.last_sent = clipboard.extended.offer.is_none().then(|| message.clone());
             }
         }
         self.send(message).await
@@ -1445,6 +1929,56 @@ impl Session {
         self.send(packet).await
     }
 
+    /// Only a confirmed, single-screen RFB layout can be resized without
+    /// removing other heads. Servers may still refuse individual requests.
+    pub fn supports_desktop_resize(&self) -> bool {
+        !self.apple_session && self.displays.lock().is_ok_and(|d| d.single.is_some())
+    }
+
+    /// Wait for the applied size. An asynchronous acknowledgement alone
+    /// (QEMU result 4) is not a confirmation.
+    pub async fn set_desktop_size(&self, width: u16, height: u16) -> Result<bool, SessionError> {
+        if self.apple_session
+            || !(320..=8192).contains(&width)
+            || !(200..=8192).contains(&height)
+            || u32::from(width) * u32::from(height) > 16_777_216
+        {
+            return Err(SessionError::InvalidInput("unsupported desktop size"));
+        }
+        let (reply, received) = oneshot::channel();
+        let packet = {
+            let mut state = self.displays.lock().map_err(|_| SessionError::Closed)?;
+            let screen = state
+                .single
+                .ok_or(SessionError::InvalidInput("single RFB screen required"))?;
+            // A timed-out caller has dropped its receiver. A forwarded
+            // request may never be applied, so allow an explicit retry.
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|p| !p.result.is_closed())
+            {
+                return Ok(false);
+            }
+            if (screen.width, screen.height) == (width, height) {
+                return Ok(true);
+            }
+            state.pending = Some(PendingResize {
+                size: (width, height),
+                result: reply,
+                forwarded: false,
+            });
+            rfb_proto::messages::set_desktop_size(width, height, screen.id, screen.flags)
+        };
+        self.send(packet.to_vec()).await?;
+        // No request IDs on the wire. A positive reply only confirms
+        // the exact dimensions requested; a timeout stops auto-fit.
+        Ok(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(6), received).await,
+            Ok(Ok(true))
+        ))
+    }
+
     /// Selects an Apple display (message 13). `None` selects all displays.
     pub async fn select_display(&self, display_id: Option<u32>) -> Result<(), SessionError> {
         if !self.apple_session {
@@ -1461,12 +1995,9 @@ impl Session {
     }
 
     pub async fn request_refresh(&self) -> Result<(), SessionError> {
-        let _requests = self.frame_requests.lock().await;
-        let Some((width, height)) = self.size() else {
-            return Err(SessionError::Closed);
-        };
-        self.send(framebuffer_update_request(false, 0, 0, width, height).to_vec())
-            .await
+        let requests = self.frame_requests.lock().await;
+        let size = self.size().ok_or(SessionError::Closed)?;
+        self.send(requests.request(false, size).to_vec()).await
     }
 
     /// Allocates the next Apple file transfer handle.
@@ -1688,14 +2219,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
 
 struct ReaderState {
     apple_session: bool,
+    dct_selection: DctSelection,
     apple_cursors: AppleCursorCache,
     buffer: BytesMut,
     decoder: Decoder,
     framebuffer: Arc<Mutex<Framebuffer>>,
-    displays: Arc<Mutex<AppleDisplayState>>,
+    displays: Arc<Mutex<DisplayState>>,
     pixel_format: PixelFormat,
     dct: Option<rfb_codec::apple_dct::AdaptiveDctDecoder>,
     dct_active: bool,
+    // Standard encodings can write pixels outside the DCT backing store.
+    dct_needs_seed: bool,
     dct_failed: bool,
     diagnostics: Arc<DiagnosticCounters>,
     full_refresh: bool,
@@ -1706,6 +2240,34 @@ struct ReaderState {
     commands: mpsc::Sender<WriteCommand>,
     clipboard: Arc<Mutex<ClipboardState>>,
     apple_media_control: broadcast::Sender<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DctStartup {
+    FirstFrame,
+    FallbackFrame,
+    Retry,
+    Done,
+}
+
+#[derive(Default)]
+struct DctPayloadProgress {
+    retry_deadline: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl DctPayloadProgress {
+    fn received_bytes(&self) {
+        *self.retry_deadline.lock().expect("DCT progress lock") =
+            Some(tokio::time::Instant::now() + APPLE_DCT_STARTUP_TIMEOUT);
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        *self.retry_deadline.lock().expect("DCT progress lock")
+    }
+
+    fn reset(&self) {
+        *self.retry_deadline.lock().expect("DCT progress lock") = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1720,7 +2282,8 @@ async fn reader_task<R>(
     frame_interval: std::time::Duration,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
     mut mode_changes: mpsc::Receiver<FrameUpdateChange>,
-    displays: Arc<Mutex<AppleDisplayState>>,
+    dct_selection: DctSelection,
+    displays: Arc<Mutex<DisplayState>>,
     apple_session: bool,
     adaptive_dct: bool,
     bytes_read: Arc<AtomicU64>,
@@ -1745,11 +2308,18 @@ async fn reader_task<R>(
         return;
     }
 
-    let initial_frame_deadline = tokio::time::sleep(std::time::Duration::from_secs(3));
-    tokio::pin!(initial_frame_deadline);
-    let mut initial_dct_pending = adaptive_dct;
+    let dct_startup_deadline = tokio::time::sleep(APPLE_DCT_STARTUP_TIMEOUT);
+    tokio::pin!(dct_startup_deadline);
+    let mut dct_startup = if adaptive_dct {
+        DctStartup::FirstFrame
+    } else {
+        DctStartup::Done
+    };
+    let dct_payload_progress = DctPayloadProgress::default();
+    let transport = diagnostics.clone();
     let mut state = ReaderState {
         apple_session,
+        dct_selection,
         apple_cursors: AppleCursorCache::default(),
         buffer: BytesMut::with_capacity(READ_CHUNK),
         decoder: Decoder::new(),
@@ -1758,6 +2328,7 @@ async fn reader_task<R>(
         pixel_format: PixelFormat::bgra8888(),
         dct: None,
         dct_active: adaptive_dct,
+        dct_needs_seed: false,
         dct_failed: false,
         diagnostics,
         full_refresh: false,
@@ -1773,9 +2344,22 @@ async fn reader_task<R>(
     let mut last_request: Option<std::time::Instant> = None;
     let mut last_request_size = (width, height);
     let mut pull_bootstrapped = false;
+    let mut deferred_pull = false;
+    let mut pull_recovery: Option<ApplePullRecovery> = None;
     let mut last_bytes = bytes_read.load(Ordering::Relaxed);
     let mut automatic = AutomaticFrames::new(automatic_frame_updates, tokio::time::Instant::now());
     let mut automatic_target = None;
+    let mut apple_backlog = AppleBacklog::default();
+    let mut backlog_tick = tokio::time::interval(BACKLOG_INTERVAL);
+    backlog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut continuous_pressure = None;
+    let mut continuous_stop_deadline = None;
+    let mut continuous_can_drain = true;
+
+    let pixel_update_in_flight = AtomicBool::new(false);
+    let mut transfer_sample_bytes = last_bytes;
+    let transfer_check_deadline = tokio::time::sleep(APPLE_AUTO_TRANSFER_CHECK);
+    tokio::pin!(transfer_check_deadline);
 
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
@@ -1790,13 +2374,29 @@ async fn reader_task<R>(
         let previous_sequence = sequence;
         let previous_bytes = bytes_read.load(Ordering::Relaxed);
         let message = {
-            let mut waiting_for_dct = initial_dct_pending && sequence == 0;
+            let dct_progress = matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry)
+                .then_some(&dct_payload_progress);
+            // Keep tracking across the read in which Auto switches to live.
+            let watch_transfer = apple_session && (automatic.is_enabled() || !pull);
+            if watch_transfer {
+                pixel_update_in_flight.store(false, Ordering::Relaxed);
+            }
             let has_frame = sequence > 0;
             let bytes_at_boundary = state
                 .buffer
                 .is_empty()
                 .then(|| bytes_read.load(Ordering::Relaxed));
-            let receive = read_message(&mut read, &mut state, &events, &mut sequence);
+            let buffered_at_boundary = state.buffer.len() as u64;
+            let progress_area = pull_recovery.as_ref().map(|recovery| recovery.area);
+            let receive = read_message(
+                &mut read,
+                &mut state,
+                &events,
+                &mut sequence,
+                progress_area,
+                dct_progress,
+                watch_transfer.then_some(&pixel_update_in_flight),
+            );
             tokio::pin!(receive);
             // Keep polling the same read after a timer fires. It may have
             // already consumed part of an update.
@@ -1815,6 +2415,7 @@ async fn reader_task<R>(
                         mode_changes.recv().await
                     } => {
                         let mut requests = frame_requests.lock().await;
+                        continuous_pressure = None;
                         if change.applied.is_some() {
                             automatic = AutomaticFrames::new(change.automatic, tokio::time::Instant::now());
                         }
@@ -1851,21 +2452,40 @@ async fn reader_task<R>(
                         }
                         let changed = change.mode != requests.apple_frame_updates;
                         if changed {
+                            apple_backlog = AppleBacklog::default();
+                            requests.apple_draining = false;
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
+                            automatic.clear_transfer_pressure();
+                            transfer_sample_bytes = bytes_read.load(Ordering::Relaxed);
+                            transfer_check_deadline.as_mut().reset(
+                                tokio::time::Instant::now() + APPLE_AUTO_TRANSFER_CHECK,
+                            );
                             pull_bootstrapped = pull && has_frame;
+                            deferred_pull = false;
+                            pull_recovery = None;
                             if auto_update_armed {
                                 let size = {
                                     let framebuffer = framebuffer.lock().expect("framebuffer lock");
                                     (framebuffer.width(), framebuffer.height())
                                 };
                                 let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
-                                packet.extend_from_slice(&requests.request(false, size));
+                                let drain_current_update = pull && (buffered_at_boundary > 0
+                                    || transport.pending_tcp_bytes().unwrap_or_default() > 0
+                                    || (watch_transfer
+                                        && pixel_update_in_flight.load(Ordering::Relaxed)));
+                                deferred_pull = drain_current_update;
+                                if !drain_current_update {
+                                    packet.extend_from_slice(&requests.request(false, size));
+                                    last_request = Some(std::time::Instant::now());
+                                    last_request_size = size;
+                                }
+                                // Disable pixel push immediately. For a pressure-driven
+                                // downgrade, the current read will request the next
+                                // incremental update after its in-flight pixels finish.
                                 if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                                     break 'read;
                                 }
-                                last_request = Some(std::time::Instant::now());
-                                last_request_size = size;
                                 auto_update_deadline.as_mut().reset(
                                     tokio::time::Instant::now() + APPLE_UPDATE_REARM_INTERVAL,
                                 );
@@ -1882,13 +2502,100 @@ async fn reader_task<R>(
                             break 'read;
                         }
                     }
-                    _ = &mut initial_frame_deadline, if waiting_for_dct => {
-                        waiting_for_dct = false;
-                        initial_dct_pending = false;
+                    _ = async {
+                        if let Some(deadline) = continuous_stop_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if continuous_stop_deadline.is_some() => {
                         let mut requests = frame_requests.lock().await;
-                        requests.adaptive_dct_available = false;
+                        // Some implementations advertise the extension yet omit the
+                        // stop acknowledgement. Resume once and avoid further drains.
+                        continuous_stop_deadline = None;
+                        continuous_can_drain = false;
+                        let size = {
+                            let framebuffer = framebuffer.lock().expect("framebuffer lock");
+                            (framebuffer.width(), framebuffer.height())
+                        };
+                        let live = requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
+                        let packet = requests.resume_standard_updates(live, size);
+                        if commands.send(WriteCommand::Bytes(packet.to_vec())).await.is_err() {
+                            break 'read;
+                        }
+                        drop(requests);
+                        if !live && events.send(Event::ContinuousUpdates { live: false }).await.is_err() {
+                            break 'read;
+                        }
+                    }
+                    _ = backlog_tick.tick(), if apple_session && auto_update_armed && !pull => {
+                        // A partial message already being read is not a backlog.
+                        // The decoder may have consumed its input buffer since the
+                        // last boundary. Never keep counting that stale snapshot.
+                        let queued = transport.pending_tcp_bytes().unwrap_or_default();
+                        let waiting = EVENT_CHANNEL_CAPACITY - events.capacity();
+                        let mut requests = frame_requests.lock().await;
+                        if !apple_backlog.observe(
+                            tokio::time::Instant::now(),
+                            bytes_read.load(Ordering::Relaxed),
+                            queued,
+                            waiting,
+                            requests.apple_draining,
+                        ) {
+                            continue;
+                        }
+                        if automatic.is_enabled() {
+                            if automatic_target.is_none() {
+                                automatic_target = automatic.demote_for_backlog(tokio::time::Instant::now());
+                            }
+                            continue;
+                        }
+                        // Keep the user's live preference and the cursor subscription.
+                        // Apple sends no stop acknowledgement. Resume only at low water.
+                        requests.apple_draining = !requests.apple_draining;
+                        let size = {
+                            let fb = framebuffer.lock().expect("framebuffer lock");
+                            (fb.width(), fb.height())
+                        };
+                        let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
+                        if requests.apple_draining {
+                            transport.live_pause_count.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            packet.extend_from_slice(&requests.request(true, size));
+                        }
+                        if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
+                            break 'read;
+                        }
+                    }
+                    _ = &mut transfer_check_deadline,
+                        if watch_transfer && auto_update_armed && !pull
+                            && automatic.is_enabled() && automatic_target.is_none() =>
+                    {
+                        let now = tokio::time::Instant::now();
+                        let received = bytes_read.load(Ordering::Relaxed);
+                        let pressured = pixel_update_in_flight.load(Ordering::Relaxed)
+                            && received.saturating_sub(transfer_sample_bytes) >= APPLE_AUTO_TRANSFER_MIN_BYTES;
+                        transfer_sample_bytes = received;
+                        automatic_target = automatic.observe_transfer_pressure(now, pressured);
+                        transfer_check_deadline.as_mut().reset(now + APPLE_AUTO_TRANSFER_CHECK);
+                    }
+                    _ = &mut dct_startup_deadline,
+                        if matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry) =>
+                    {
+                        if let Some(deadline) = dct_payload_progress.deadline()
+                            && deadline > tokio::time::Instant::now()
+                        {
+                            // Defer fallback while the first DCT base is arriving,
+                            // but keep a deadline for a payload that stops mid-rectangle.
+                            dct_startup_deadline.as_mut().reset(deadline);
+                            continue;
+                        }
+                        let mut requests = frame_requests.lock().await;
+                        let first_attempt = dct_startup == DctStartup::FirstFrame;
+                        dct_startup = DctStartup::Done;
                         if requests.offer_dct {
-                            // Some Macs accept Adaptive DCT but fail to encode initial pixels.
+                            if first_attempt {
+                                requests.adaptive_dct_available = false;
+                                dct_startup = DctStartup::FallbackFrame;
+                            }
                             requests.offer_dct = false;
                             let size = {
                                 let framebuffer = framebuffer.lock().expect("framebuffer lock");
@@ -1919,13 +2626,18 @@ async fn reader_task<R>(
                     _ = &mut pull_retry_deadline, if pull_bootstrapped => {
                         // Only renew a request while idle at the message boundary.
                         // Receiving a partial update must not build a queue of pulls.
-                        if bytes_at_boundary == Some(bytes_read.load(Ordering::Relaxed)) {
+                        if bytes_at_boundary == Some(bytes_read.load(Ordering::Relaxed))
+                            && transport.pending_tcp_bytes().unwrap_or_default() == 0 {
                             let requests = frame_requests.lock().await;
                             let size = {
                                 let framebuffer = framebuffer.lock().expect("framebuffer lock");
                                 (framebuffer.width(), framebuffer.height())
                             };
-                            let packet = requests.request(true, size).to_vec();
+                            let now = tokio::time::Instant::now();
+                            deferred_pull = false;
+                            let recovery =
+                                ApplePullRecovery::track(&mut pull_recovery, requests.area(size), now);
+                            let packet = requests.request(recovery.incremental_retry(now, &framebuffer), size).to_vec();
                             if commands.send(WriteCommand::Bytes(packet)).await.is_err() {
                                 break 'read;
                             }
@@ -1946,22 +2658,21 @@ async fn reader_task<R>(
                     continue;
                 }
                 let stopped = requests.continuous == ContinuousState::Stopping;
-                if !stopped && requests.continuous != ContinuousState::Unconfirmed {
+                let draining = requests.continuous == ContinuousState::Draining;
+                if !stopped && !draining && requests.continuous != ContinuousState::Unconfirmed {
                     continue;
                 }
                 let Some(size) = state.size() else { break };
                 let live = sequence > 0
                     && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
-                requests.continuous = if live {
-                    ContinuousState::Live
+                if draining {
+                    continuous_stop_deadline = None;
+                    ready_bytes.store(0, Ordering::Relaxed);
+                }
+                let packet = if live || stopped || draining {
+                    Some(requests.resume_standard_updates(live, size))
                 } else {
-                    ContinuousState::Pull
-                };
-                let packet = if live {
-                    Some(continuous_update_request(true, requests.area(size)))
-                } else if stopped {
-                    Some(requests.request(true, size))
-                } else {
+                    requests.continuous = ContinuousState::Pull;
                     None
                 };
                 if let Some(packet) = packet
@@ -1972,52 +2683,117 @@ async fn reader_task<R>(
                 {
                     break;
                 }
-                if events
-                    .send(Event::ContinuousUpdates { live })
-                    .await
-                    .is_err()
+                if (!draining || !live)
+                    && events
+                        .send(Event::ContinuousUpdates { live })
+                        .await
+                        .is_err()
                 {
                     break;
                 }
             }
             Ok(message) => {
-                if automatic_target.is_none()
-                    && message == ServerMessage::Framebuffer
-                    && sequence != previous_sequence
+                let first_frame = previous_sequence == 0 && sequence > 0;
+                if apple_session && automatic.is_enabled() && sequence != previous_sequence {
+                    automatic.clear_transfer_pressure();
+                }
+                if !state.dct_active
+                    || (dct_startup == DctStartup::FirstFrame && first_frame)
+                    || (dct_startup == DctStartup::Retry
+                        && matches!(message, ServerMessage::Framebuffer { dct_base: true, .. }))
                 {
-                    let received = bytes_read
+                    dct_startup = DctStartup::Done;
+                }
+                let unread = if pull {
+                    transport.pending_tcp_bytes().unwrap_or_default()
+                } else {
+                    0
+                };
+                let queued = pull && (!state.buffer.is_empty() || unread > 0);
+                if sequence != previous_sequence {
+                    if let ServerMessage::Framebuffer {
+                        pull_progress: true,
+                        ..
+                    } = message
+                        && let Some(recovery) = &mut pull_recovery
+                    {
+                        recovery.observe_pixels(tokio::time::Instant::now(), &framebuffer);
+                    }
+                    let bytes = bytes_read
                         .load(Ordering::Relaxed)
                         .saturating_sub(previous_bytes);
-                    if received >= 1_024 {
-                        let requests = frame_requests.lock().await;
-                        let mode = if auto_update_armed {
-                            Some(requests.apple_frame_updates)
-                        } else {
-                            match requests.continuous {
-                                ContinuousState::Pull => Some(AppleFrameUpdateMode::OnDemand),
-                                ContinuousState::Live => Some(AppleFrameUpdateMode::ServerDriven),
-                                _ => None,
+                    let ahead = ready_bytes.load(Ordering::Relaxed).saturating_sub(bytes);
+                    let pressured = unread >= READ_CHUNK as u64
+                        || state.buffer.len() >= READ_CHUNK
+                        || ahead >= (READ_CHUNK * 2) as u64
+                        || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
+                    let auto_sample = automatic.is_enabled()
+                        && (message != ServerMessage::CursorOrRefinementOnly || !pull)
+                        && automatic_target.is_none()
+                        && (!apple_session || !pull || dct_startup == DctStartup::Done)
+                        && bytes >= 1_024;
+                    let manual_standard =
+                        !automatic.is_enabled() && !apple_session && continuous_can_drain;
+                    if auto_sample || manual_standard {
+                        let mut requests = frame_requests.lock().await;
+                        if auto_sample {
+                            let mode = if auto_update_armed {
+                                Some(requests.apple_frame_updates)
+                            } else {
+                                match requests.continuous {
+                                    ContinuousState::Pull => Some(AppleFrameUpdateMode::OnDemand),
+                                    ContinuousState::Live => {
+                                        Some(AppleFrameUpdateMode::ServerDriven)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(mode) = mode {
+                                automatic_target =
+                                    automatic.observe(tokio::time::Instant::now(), mode, pressured);
                             }
-                        };
-                        if let Some(mode) = mode {
-                            // Surplus already-readable data and queued events
-                            // indicate distinct transport and consumer pressure.
-                            let ahead =
-                                ready_bytes.load(Ordering::Relaxed).saturating_sub(received);
-                            let pressured = state.buffer.len() >= READ_CHUNK
-                                || ahead >= (READ_CHUNK * 2) as u64
-                                || events.capacity() <= EVENT_CHANNEL_CAPACITY - 4;
-                            automatic_target =
-                                automatic.observe(tokio::time::Instant::now(), mode, pressured);
+                        } else if requests.continuous == ContinuousState::Live && pressured {
+                            let now = tokio::time::Instant::now();
+                            let (start, latest) = continuous_pressure.get_or_insert((now, now));
+                            if now.duration_since(*latest) > CONTINUOUS_MAX_SAMPLE_GAP {
+                                *start = now;
+                            }
+                            *latest = now;
+                            if now.duration_since(*start) >= CONTINUOUS_PRESSURE_WINDOW {
+                                let Some(size) = state.size() else { break };
+                                let pause = continuous_update_request(false, requests.area(size));
+                                if commands
+                                    .send(WriteCommand::Bytes(pause.to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                requests.continuous = ContinuousState::Draining;
+                                state
+                                    .diagnostics
+                                    .live_pause_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continuous_pressure = None;
+                                continuous_stop_deadline = Some(now + CONTINUOUS_STOP_TIMEOUT);
+                            }
+                        } else {
+                            continuous_pressure = None;
                         }
                     }
                 }
-                if message != ServerMessage::Other
-                    && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly)
+                // A bell, cursor or refinement can be the last buffered message.
+                if (deferred_pull && !queued)
+                    || (message != ServerMessage::Other
+                        && !(pull_bootstrapped && message == ServerMessage::CursorOrRefinementOnly))
                 {
                     let standard_pull =
                         frame_requests.lock().await.continuous != ContinuousState::Live;
-                    if (!auto_update_armed || pull)
+                    // Buffered updates are already in flight. Drain them at decoder
+                    // speed and issue one pull at the tail, not one per stale frame.
+                    let defer_pull = pull && pull_bootstrapped && queued;
+                    if !defer_pull
+                        && (!auto_update_armed || pull)
                         && standard_pull
                         && !frame_interval.is_zero()
                         && let Some(last) = last_request
@@ -2034,6 +2810,25 @@ async fn reader_task<R>(
                     let update_bytes = total_bytes.saturating_sub(last_bytes);
                     last_bytes = total_bytes;
                     let mut changed = false;
+                    // A timeout did not invalidate the decoder. Once the fallback
+                    // produces pixels, make one automatic retry at high quality.
+                    let mut retry_dct = false;
+                    if first_frame && state.dct_active {
+                        requests.adaptive_dct_available = true;
+                        if dct_startup == DctStartup::FallbackFrame {
+                            dct_startup = DctStartup::Done;
+                            if requests.level == 9 && !requests.offer_dct {
+                                requests.offer_dct = true;
+                                retry_dct = true;
+                                changed = true;
+                                dct_startup = DctStartup::Retry;
+                                dct_payload_progress.reset();
+                                dct_startup_deadline
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + APPLE_DCT_STARTUP_TIMEOUT);
+                            }
+                        }
+                    }
                     if std::mem::take(&mut state.dct_failed) {
                         requests.adaptive_dct_available = false;
                         changed = std::mem::replace(&mut requests.offer_dct, false);
@@ -2061,8 +2856,10 @@ async fn reader_task<R>(
                     let pull_refresh =
                         pull && ((!pull_bootstrapped && sequence > 0) || size != last_request_size);
                     pull_bootstrapped |= pull && sequence > 0;
-                    let full_refresh =
-                        std::mem::take(&mut state.full_refresh) || arm_auto || pull_refresh;
+                    let full_refresh = std::mem::take(&mut state.full_refresh)
+                        || arm_auto
+                        || pull_refresh
+                        || retry_dct;
                     let start_continuous = sequence > 0
                         && requests.continuous == ContinuousState::Pull
                         && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven;
@@ -2076,10 +2873,14 @@ async fn reader_task<R>(
                         last_request_size = size;
                     }
                     let request_pixels = full_refresh
-                        || pull
+                        || (pull && !defer_pull)
                         || (!auto_update_armed
                             && !standard_live
-                            && requests.continuous != ContinuousState::Stopping);
+                            && !matches!(
+                                requests.continuous,
+                                ContinuousState::Stopping | ContinuousState::Draining
+                            ));
+                    deferred_pull = defer_pull && !request_pixels;
                     if request_pixels {
                         packet.extend_from_slice(&requests.request(!full_refresh, size));
                     }
@@ -2095,9 +2896,19 @@ async fn reader_task<R>(
                         last_request = Some(std::time::Instant::now());
                         last_request_size = size;
                         if pull {
+                            let now = tokio::time::Instant::now();
+                            if full_refresh {
+                                pull_recovery = None;
+                            } else {
+                                ApplePullRecovery::track(
+                                    &mut pull_recovery,
+                                    requests.area(size),
+                                    now,
+                                );
+                            }
                             pull_retry_deadline
                                 .as_mut()
-                                .reset(tokio::time::Instant::now() + pull_retry_interval);
+                                .reset(now + pull_retry_interval);
                         }
                     }
                     if arm_auto {
@@ -2146,8 +2957,9 @@ async fn reader_task<R>(
 impl ReaderState {
     fn received_clipboard(&self, text: &str) {
         let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+        clipboard.remote_changed(false);
+        clipboard.extended.waiting_for_notify = false;
         if clipboard.sharing {
-            clipboard.last_sent = None;
             clipboard.last_received = Some(text.to_owned());
         }
     }
@@ -2160,7 +2972,7 @@ impl ReaderState {
 
 #[derive(PartialEq, Eq)]
 enum ServerMessage {
-    Framebuffer,
+    Framebuffer { pull_progress: bool, dct_base: bool },
     CursorOrRefinementOnly,
     EndOfContinuousUpdates,
     Other,
@@ -2171,6 +2983,9 @@ async fn read_message<R>(
     state: &mut ReaderState,
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
+    progress_area: Option<Rect>,
+    dct_progress: Option<&DctPayloadProgress>,
+    pixel_update_in_flight: Option<&AtomicBool>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2180,7 +2995,18 @@ where
     state.buffer.advance(1);
 
     match message_type {
-        0 => return handle_framebuffer_update(read, state, events, sequence).await,
+        0 => {
+            return handle_framebuffer_update(
+                read,
+                state,
+                events,
+                sequence,
+                progress_area,
+                dct_progress,
+                pixel_update_in_flight,
+            )
+            .await;
+        }
         1 => skip_colour_map(read, state).await?,
         2 => {
             events
@@ -2480,6 +3306,9 @@ async fn handle_framebuffer_update<R>(
     state: &mut ReaderState,
     events: &mpsc::Sender<Event>,
     sequence: &mut u64,
+    progress_area: Option<Rect>,
+    dct_progress: Option<&DctPayloadProgress>,
+    pixel_update_in_flight: Option<&AtomicBool>,
 ) -> Result<ServerMessage, SessionError>
 where
     R: AsyncRead + Unpin,
@@ -2489,9 +3318,14 @@ where
     state.buffer.advance(3);
 
     let mut damaged = Vec::with_capacity(usize::from(rect_count));
+    let mut completed_backend: Option<DctProvider> = None;
     let mut resized = None;
     let mut layout = None;
+    let collect_encodings = state.diagnostics.enabled.load(Ordering::Relaxed);
+    let mut pixel_encodings = 0;
     let mut received_dct_tables = false;
+    let mut dct_base = false;
+    let mut pull_progress = false;
     let mut cursor_or_refinement_only = rect_count != 0;
 
     for _ in 0..rect_count {
@@ -2549,14 +3383,26 @@ where
                 | Encoding::PointerPos
         );
 
+        // A later pixel write or layout change invalidates an earlier native frame.
+        if !matches!(
+            encoding,
+            Encoding::AppleCursor | Encoding::Cursor | Encoding::XCursor | Encoding::PointerPos
+        ) {
+            completed_backend = None;
+        }
         if encoding == Encoding::DesktopSize {
             {
                 let mut framebuffer = state
                     .framebuffer
                     .lock()
                     .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                state.dct_needs_seed |=
+                    (framebuffer.width(), framebuffer.height()) != (width, height);
                 framebuffer.resize(width, height);
             }
+            let mut displays = state.displays.lock().map_err(|_| SessionError::Closed)?;
+            displays.single = None;
+            displays.pending = None;
             resized = Some((width, height));
             continue;
         }
@@ -2570,36 +3416,72 @@ where
             fill_buffer(read, &mut state.buffer, payload_len).await?;
             let screens = parse_desktop_screens(&state.buffer[..payload_len], screen_count)?;
             state.buffer.advance(payload_len);
-            // TigerVNC puts the new framebuffer size in x/y. libvncserver
-            // (x11vnc, QEMU) leaves x/y zero and carries the size only in the
-            // screen records (or, for some versions, in w/h), so fall back to
-            // the screen bounds instead of resizing to 0x0.
-            let screen_width = screens
-                .iter()
-                .map(|screen| u32::from(screen.x) + u32::from(screen.width))
-                .max()
-                .unwrap_or(0);
-            let screen_height = screens
-                .iter()
-                .map(|screen| u32::from(screen.y) + u32::from(screen.height))
-                .max()
-                .unwrap_or(0);
-            let (new_width, new_height) = if x > 0 && y > 0 {
-                (x, y)
-            } else if screen_width > 0 && screen_height > 0 {
-                (
-                    u16::try_from(screen_width).unwrap_or(width),
-                    u16::try_from(screen_height).unwrap_or(height),
-                )
-            } else {
+            // RFB -308 uses x for the reason and y for the result. On
+            // failure the other fields are undefined. Consume, never apply.
+            if x == 1 && y != 0 {
+                let mut displays = state.displays.lock().map_err(|_| SessionError::Closed)?;
+                if y == 4 {
+                    if let Some(pending) = &mut displays.pending {
+                        pending.forwarded = true;
+                    }
+                } else if let Some(pending) = displays.pending.take() {
+                    let _ = pending.result.send(false);
+                }
+                continue;
+            }
+            let (new_width, new_height) = if width != 0 && height != 0 {
                 (width, height)
+            } else {
+                // Some servers only include dimensions in the screen records.
+                let mut bounds = (0, 0);
+                for screen in &screens {
+                    bounds.0 = bounds.0.max(
+                        screen
+                            .x
+                            .checked_add(screen.width)
+                            .ok_or(SessionError::Protocol("invalid screen width"))?,
+                    );
+                    bounds.1 = bounds.1.max(
+                        screen
+                            .y
+                            .checked_add(screen.height)
+                            .ok_or(SessionError::Protocol("invalid screen height"))?,
+                    );
+                }
+                if bounds.0 == 0 || bounds.1 == 0 {
+                    return Err(SessionError::Protocol("missing desktop dimensions"));
+                }
+                bounds
             };
             {
                 let mut framebuffer = state
                     .framebuffer
                     .lock()
                     .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                state.dct_needs_seed |=
+                    (framebuffer.width(), framebuffer.height()) != (new_width, new_height);
                 framebuffer.resize(new_width, new_height);
+            }
+            {
+                let mut displays = state.displays.lock().map_err(|_| SessionError::Closed)?;
+                displays.single = match screens.as_slice() {
+                    [screen]
+                        if (screen.x, screen.y, screen.width, screen.height)
+                            == (0, 0, new_width, new_height) =>
+                    {
+                        Some(*screen)
+                    }
+                    _ => None,
+                };
+                if let Some(pending) = &displays.pending
+                    && (x == 1 || (pending.forwarded && (new_width, new_height) == pending.size))
+                    && let Some(pending) = displays.pending.take()
+                {
+                    let accepted =
+                        displays.single.is_some() && (new_width, new_height) == pending.size;
+                    state.full_refresh |= accepted;
+                    let _ = pending.result.send(accepted);
+                }
             }
             layout = Some((new_width, new_height, screens));
             continue;
@@ -2619,6 +3501,8 @@ where
                         .framebuffer
                         .lock()
                         .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                    state.dct_needs_seed |=
+                        (framebuffer.width(), framebuffer.height()) != (info.width, info.height);
                     framebuffer.resize(info.width, info.height);
                 }
                 layout = Some((
@@ -2654,6 +3538,8 @@ where
                         .framebuffer
                         .lock()
                         .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
+                    state.dct_needs_seed |=
+                        (framebuffer.width(), framebuffer.height()) != (info.width, info.height);
                     framebuffer.resize(info.width, info.height);
                 }
                 if let Ok(mut displays) = state.displays.lock() {
@@ -2664,6 +3550,10 @@ where
                             id: display.id,
                             x: i32::from(display.pixel_rect.left),
                             y: i32::from(display.pixel_rect.top),
+                            scaled: (1..display.pixel_rect.width())
+                                .contains(&display.point_rect.width())
+                                || (1..display.pixel_rect.height())
+                                    .contains(&display.point_rect.height()),
                         })
                         .collect();
                     if let Some(selected) = displays.selected
@@ -2702,13 +3592,35 @@ where
             if length > MAX_TRANSFER_PAYLOAD {
                 return Err(SessionError::Protocol("adaptive DCT payload too large"));
             }
-            let mut data = Vec::with_capacity(4 + length);
-            data.extend_from_slice(&state.buffer[..4]);
             state.buffer.advance(4);
-            fill_buffer(read, &mut state.buffer, length).await?;
-            data.extend_from_slice(&state.buffer[..length]);
-            state.buffer.advance(length);
-            let refinement = data.get(4) == Some(&1);
+            let base_progress = if state.dct_active
+                && length != 0
+                && (dct_progress.is_some() || pixel_update_in_flight.is_some())
+            {
+                fill_buffer(read, &mut state.buffer, 1).await?;
+                if state.buffer[0] == 0 {
+                    if let Some(in_flight) = pixel_update_in_flight {
+                        in_flight.store(true, Ordering::Relaxed);
+                    }
+                    dct_progress
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(progress) = base_progress {
+                progress.received_bytes();
+                while state.buffer.len() < length {
+                    read_more(read, &mut state.buffer).await?;
+                    progress.received_bytes();
+                }
+            } else {
+                fill_buffer(read, &mut state.buffer, length).await?;
+            }
+            let payload = state.buffer.split_to(length);
+            let kind = payload.first().copied();
+            let refinement = kind == Some(1);
             cursor_or_refinement_only &= refinement && state.dct_active;
             if !state.dct_active {
                 continue;
@@ -2725,62 +3637,83 @@ where
                 )
             });
             decoder.resize(frame_width, frame_height);
-            let framebuffer = state.framebuffer.clone();
-            let mut failed = false;
-            if let Some(decoder) = state.dct.as_mut() {
-                let rect = Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                };
-                let prepared = if refinement {
-                    let visible = framebuffer.lock().map_err(|_| SessionError::Closed)?;
-                    decoder.prepare_refinement(rect, visible.pixels())
-                } else {
-                    Ok(())
-                };
-                match prepared.and_then(|()| decoder.decode_rect(&data, rect)) {
-                    // Type 2 only updates quantisation tables. Copying the DCT
-                    // backing store here would publish untouched pixels as damage.
-                    Ok(_) if data[4] == 2 => {
-                        received_dct_tables = true;
-                        continue;
-                    }
-                    Ok(_) => {
-                        let stride = usize::from(frame_width) * 4;
-                        let row_bytes = usize::from(width) * 4;
-                        let source = decoder.framebuffer();
-                        if let Ok(mut framebuffer) = framebuffer.lock() {
-                            let pixels = framebuffer.pixels_mut();
-                            for row in 0..usize::from(height) {
-                                let offset = (usize::from(y) + row) * stride + usize::from(x) * 4;
-                                if offset + row_bytes <= source.len()
-                                    && offset + row_bytes <= pixels.len()
-                                {
-                                    pixels[offset..offset + row_bytes]
-                                        .copy_from_slice(&source[offset..offset + row_bytes]);
-                                }
-                            }
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            let full_frame = rect
+                == (Rect {
+                    x: 0,
+                    y: 0,
+                    width: frame_width,
+                    height: frame_height,
+                });
+            let prepared = if refinement && state.dct_needs_seed {
+                let visible = state.framebuffer.lock().map_err(|_| SessionError::Closed)?;
+                decoder.prepare_refinement(rect, visible.pixels())
+            } else {
+                Ok(())
+            };
+            let result = prepared.and_then(|()| {
+                if full_frame && kind == Some(0) {
+                    let provider = state
+                        .dct_selection
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(provider) = provider {
+                        let (damage, ready) = {
+                            let mut b = provider.lock().unwrap_or_else(|e| e.into_inner());
+                            decoder.decode_with_backend(&payload, rect, b.as_mut())?
+                        };
+                        if ready {
+                            completed_backend = Some(provider);
                         }
-                        damaged.push(Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        });
-                    }
-                    Err(_) => {
-                        failed = true;
+                        return Ok(damage);
                     }
                 }
-            }
-            if failed {
-                cursor_or_refinement_only = false;
-                state.dct = None;
-                state.dct_active = false;
-                state.dct_failed = true;
-                state.full_refresh = true;
+                decoder.decode_message_damage(&payload, rect)
+            });
+            match result {
+                Ok(damage) => {
+                    received_dct_tables |= kind == Some(2);
+                    // A full base rectangle replaces both framebuffers. A full
+                    // refinement seeded them above before changing any tiles.
+                    if full_frame && kind != Some(2) {
+                        state.dct_needs_seed = false;
+                    }
+                    if let Some(damage) = damage {
+                        dct_base |= kind == Some(0);
+                        let stride = usize::from(frame_width) * 4;
+                        let row_bytes = usize::from(damage.width) * 4;
+                        let source = decoder.framebuffer();
+                        let mut framebuffer =
+                            state.framebuffer.lock().map_err(|_| SessionError::Closed)?;
+                        let pixels = framebuffer.pixels_mut();
+                        for row in 0..usize::from(damage.height) {
+                            let offset =
+                                (usize::from(damage.y) + row) * stride + usize::from(damage.x) * 4;
+                            pixels[offset..offset + row_bytes]
+                                .copy_from_slice(&source[offset..offset + row_bytes]);
+                        }
+                        if collect_encodings {
+                            pixel_encodings |= pixel_encoding_bit(encoding);
+                        }
+                        // Apple can keep refining an old image during a stall.
+                        pull_progress |= !refinement
+                            && progress_area.is_some_and(|area| rects_overlap(area, damage));
+                        damaged.push(damage);
+                    }
+                }
+                Err(_) => {
+                    cursor_or_refinement_only = false;
+                    state.dct = None;
+                    state.dct_active = false;
+                    state.dct_failed = true;
+                    state.full_refresh = true;
+                }
             }
             continue;
         }
@@ -2840,10 +3773,18 @@ where
             width,
             height,
         };
-        decode_rect(read, state, rect, encoding).await?;
-        if let Some(decoder) = &mut state.dct {
-            decoder.invalidate_refinement_bases();
+        if let Some(in_flight) = pixel_update_in_flight {
+            in_flight.store(true, Ordering::Relaxed);
         }
+        decode_rect(read, state, rect, encoding).await?;
+        state.dct_needs_seed = true;
+        if let Some(decoder) = &mut state.dct {
+            decoder.invalidate_region(rect);
+        }
+        if collect_encodings {
+            pixel_encodings |= pixel_encoding_bit(encoding);
+        }
+        pull_progress |= progress_area.is_some_and(|area| rects_overlap(area, rect));
         damaged.push(rect);
     }
 
@@ -2879,9 +3820,16 @@ where
     let diagnostics_enabled = state.diagnostics.enabled.load(Ordering::Relaxed);
     if diagnostics_enabled {
         state.diagnostics.received.fetch_add(1, Ordering::Relaxed);
+        state.diagnostics.record_pixel_encodings(pixel_encodings);
     }
     if !damaged.is_empty() {
         *sequence = sequence.wrapping_add(1);
+        if let Some(backend) = completed_backend {
+            backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish(*sequence);
+        }
         events
             .send(Event::Frame {
                 sequence: *sequence,
@@ -2897,7 +3845,10 @@ where
     Ok(if cursor_or_refinement_only {
         ServerMessage::CursorOrRefinementOnly
     } else {
-        ServerMessage::Framebuffer
+        ServerMessage::Framebuffer {
+            pull_progress,
+            dct_base,
+        }
     })
 }
 
@@ -2944,19 +3895,30 @@ async fn decode_rect<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let mut tiles = rfb_codec::HextileProgress::default();
     loop {
         let result = {
             let mut framebuffer = state
                 .framebuffer
                 .lock()
                 .map_err(|_| SessionError::Protocol("framebuffer lock poisoned"))?;
-            state.decoder.decode(
-                &mut framebuffer,
-                rect,
-                encoding,
-                &state.buffer,
-                state.pixel_format,
-            )
+            if encoding == Encoding::Hextile {
+                state.decoder.decode_hextile(
+                    &mut framebuffer,
+                    rect,
+                    &state.buffer,
+                    state.pixel_format,
+                    &mut tiles,
+                )
+            } else {
+                state.decoder.decode(
+                    &mut framebuffer,
+                    rect,
+                    encoding,
+                    &state.buffer,
+                    state.pixel_format,
+                )
+            }
         };
 
         match result {
@@ -3033,23 +3995,58 @@ where
     R: AsyncRead + Unpin,
 {
     fill_buffer(read, &mut state.buffer, 7).await?;
-    let length = u32::from_be_bytes([
-        state.buffer[3],
-        state.buffer[4],
-        state.buffer[5],
-        state.buffer[6],
-    ]) as usize;
+    let signed = i32::from_be_bytes(state.buffer[3..7].try_into().unwrap());
     state.buffer.advance(7);
-    if length > MAX_CUT_TEXT_LEN {
-        return Err(SessionError::Protocol("cut text too long"));
-    }
-    fill_buffer(read, &mut state.buffer, length).await?;
-    let text: String = state.buffer[..length]
-        .iter()
-        .copied()
-        .map(char::from)
-        .collect();
-    state.buffer.advance(length);
+    let length = signed.unsigned_abs() as usize;
+    let text = if signed < 0 {
+        if state.apple_session || length > ext::MAX_PAYLOAD {
+            return Err(SessionError::Protocol("invalid extended clipboard length"));
+        }
+        fill_buffer(read, &mut state.buffer, length).await?;
+        let decoded = ext::decode(&state.buffer.split_to(length));
+        let Ok(msg) = decoded else {
+            // A malformed but fully framed clipboard must not end a desktop session.
+            return Ok(());
+        };
+        if let ext::Message::Provide(Some(text)) = msg {
+            if !state
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .extended
+                .supports(ext::TEXT | ext::PROVIDE)
+            {
+                return Ok(());
+            }
+            text
+        } else {
+            let reply = state
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .handle_extended(msg);
+            if let Some(packet) = reply {
+                state
+                    .commands
+                    .send(WriteCommand::Bytes(packet))
+                    .await
+                    .map_err(|_| SessionError::Closed)?;
+            }
+            return Ok(());
+        }
+    } else {
+        if length > MAX_CUT_TEXT_LEN {
+            return Err(SessionError::Protocol("cut text too long"));
+        }
+        fill_buffer(read, &mut state.buffer, length).await?;
+        state
+            .buffer
+            .split_to(length)
+            .iter()
+            .copied()
+            .map(char::from)
+            .collect()
+    };
     state.received_clipboard(&text);
     events
         .send(Event::Clipboard { text })
@@ -3096,6 +4093,19 @@ where
     Ok(())
 }
 
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    let (ax, ay, bx, by) = (
+        u32::from(a.x),
+        u32::from(a.y),
+        u32::from(b.x),
+        u32::from(b.y),
+    );
+    ax < bx + u32::from(b.width)
+        && bx < ax + u32::from(a.width)
+        && ay < by + u32::from(b.height)
+        && by < ay + u32::from(a.height)
+}
+
 fn clamp_rect(rect: Rect, width: u16, height: u16) -> Option<Rect> {
     if rect.width == 0 || rect.height == 0 || rect.x >= width || rect.y >= height {
         return None;
@@ -3108,11 +4118,9 @@ fn clamp_rect(rect: Rect, width: u16, height: u16) -> Option<Rect> {
     })
 }
 
-/// Maps a framebuffer-local pointer position into the desktop space Apple's
-/// encrypted pointer events use while one display is selected. VNCKit sends the
-/// display's absolute pixel rect (`0x451` origin plus the in-display offset),
-/// so the origin has to be added back after the framebuffer shrank to that
-/// display.
+/// Maps a single-screen pointer event into the coordinate space required by
+/// Apple Screen Sharing. On a scaled display, the server expects local backing
+/// pixels and applies the display's scale and origin itself.
 fn apple_desktop_pointer(
     x: u16,
     y: u16,
@@ -3125,6 +4133,9 @@ fn apple_desktop_pointer(
     let Some(origin) = origins.iter().find(|origin| origin.id == selected) else {
         return (x, y);
     };
+    if origin.scaled {
+        return (x, y);
+    }
     // Apple's message stores each coordinate in 16 bits; displays left of or
     // above the primary one carry negative desktop coordinates, which VNCKit
     // also sends as wrapped 16-bit values.
@@ -3134,65 +4145,71 @@ fn apple_desktop_pointer(
     )
 }
 
-fn copy_region_from(framebuffer: &Framebuffer, rect: Rect) -> Option<Vec<u8>> {
-    let width = usize::from(framebuffer.width());
-    let height = usize::from(framebuffer.height());
-    let x = usize::from(rect.x);
-    let y = usize::from(rect.y);
-    let rect_width = usize::from(rect.width);
-    let rect_height = usize::from(rect.height);
-    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
-        return None;
-    }
-
-    let stride = width * 4;
-    let row_bytes = rect_width * 4;
-    let mut out = Vec::with_capacity(row_bytes * rect_height);
-    for row in 0..rect_height {
-        let start = (y + row) * stride + x * 4;
-        out.extend_from_slice(&framebuffer.pixels()[start..start + row_bytes]);
-    }
-    Some(out)
-}
-
-fn copy_region_scaled_from(framebuffer: &Framebuffer, rect: Rect, scale: u16) -> Option<Vec<u8>> {
-    if scale <= 1 {
-        return copy_region_from(framebuffer, rect);
-    }
-
-    let width = usize::from(framebuffer.width());
-    let height = usize::from(framebuffer.height());
-    let x = usize::from(rect.x);
-    let y = usize::from(rect.y);
-    let rect_width = usize::from(rect.width);
-    let rect_height = usize::from(rect.height);
-    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
-        return None;
-    }
-
-    let scale = usize::from(scale);
-    let start_x = x / scale;
-    let start_y = y / scale;
-    let end_x = (x + rect_width - 1) / scale;
-    let end_y = (y + rect_height - 1) / scale;
-    let out_width = end_x - start_x + 1;
-    let out_height = end_y - start_y + 1;
-
-    let stride = width * 4;
-    let mut out = Vec::with_capacity(out_width * out_height * 4);
-    for row in start_y..=end_y {
-        let source_row = row * scale * stride;
-        for column in start_x..=end_x {
-            let start = source_row + column * scale * 4;
-            out.extend_from_slice(&framebuffer.pixels()[start..start + 4]);
-        }
-    }
-    Some(out)
-}
+use rfb_codec::{copy_region_from, copy_region_scaled_from};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn backlog_observes_unread_bytes_without_consuming_them() {
+        use rustix::fd::AsFd as _;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        let counters = DiagnosticCounters::default();
+        *counters.socket.lock().unwrap() = Some(receiver.as_fd().try_clone_to_owned().unwrap());
+        sender.write_all(&[42]).unwrap();
+        let mut byte = [0];
+        assert_eq!(receiver.peek(&mut byte).unwrap(), 1);
+        assert_eq!(counters.pending_tcp_bytes(), Some(1));
+        receiver.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [42]);
+        assert_eq!(counters.pending_tcp_bytes(), Some(0));
+    }
+
+    #[test]
+    fn apple_pull_refreshes_once_until_viewport_pixels_change() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 6,
+        };
+        let framebuffer = Mutex::new(Framebuffer::new(16, 6));
+        let now = tokio::time::Instant::now();
+        let mut recovery = None;
+        let state = ApplePullRecovery::track(&mut recovery, area, now);
+        assert!(state.incremental_retry(now, &framebuffer));
+        let stalled = now + APPLE_PULL_REFRESH_AFTER;
+        assert!(!state.incremental_retry(stalled, &framebuffer));
+
+        // Neither an unchanged refresh response, minor recompression
+        // differences, nor noise outside the viewport should re-arm recovery.
+        let refreshed = stalled + APPLE_PULL_REFRESH_AFTER;
+        state.observe_pixels(refreshed, &framebuffer);
+        {
+            let mut frame = framebuffer.lock().unwrap();
+            frame.pixels_mut()[0..8].fill(3);
+            frame.pixels_mut()[32..40].fill(255);
+        }
+        state.observe_pixels(refreshed, &framebuffer);
+        assert!(state.incremental_retry(refreshed, &framebuffer));
+
+        framebuffer.lock().unwrap().pixels_mut()[0..8].fill(255);
+        state.observe_pixels(refreshed, &framebuffer);
+        assert!(!state.incremental_retry(refreshed + APPLE_PULL_REFRESH_AFTER, &framebuffer));
+
+        let changed = Rect { x: 8, ..area };
+        let changed_at = refreshed + APPLE_PULL_REFRESH_AFTER;
+        let state = ApplePullRecovery::track(&mut recovery, changed, changed_at);
+        assert!(state.incremental_retry(changed_at, &framebuffer));
+        assert!(!state.incremental_retry(changed_at + APPLE_PULL_REFRESH_AFTER, &framebuffer));
+    }
 
     #[tokio::test]
     async fn rejects_combined_tunnels() {
@@ -3233,6 +4250,125 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn display_delivery_keeps_latest_damage_without_crossing_a_resize() {
+        let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let diagnostics = DiagnosticCounters::default();
+        diagnostics.enabled.store(true, Ordering::Relaxed);
+        let mut receive = EventReceiver {
+            queue,
+            deferred: None,
+            last_delivery: None,
+        };
+        let left = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 20,
+        };
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        let distinct = Rect { x: 25, ..left };
+        let frame = |sequence, rects| Event::Frame { sequence, rects };
+        let resize = Event::Resized {
+            width: 100,
+            height: 100,
+        };
+
+        for event in [
+            frame(1, vec![left]),
+            frame(2, vec![whole]),
+            frame(3, vec![distinct]),
+            frame(4, vec![left]),
+            resize.clone(),
+            frame(5, vec![left]),
+            frame(6, vec![whole]),
+        ] {
+            send.try_send(event).unwrap();
+        }
+
+        assert_eq!(
+            receive.next_display(&diagnostics, false).await,
+            Some(frame(4, vec![whole, distinct]))
+        );
+        assert_eq!(diagnostics.snapshot().unwrap().coalesced_updates, 3);
+        assert_eq!(
+            receive.next_display(&diagnostics, false).await,
+            Some(resize)
+        );
+        assert_eq!(
+            receive.next_display(&diagnostics, false).await,
+            Some(frame(6, vec![whole]))
+        );
+        assert_eq!(diagnostics.snapshot().unwrap().coalesced_updates, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_delivery_groups_bursts_without_stranding_final_damage() {
+        use tokio::time::{Duration, Instant, timeout};
+        let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let diagnostics = DiagnosticCounters::default();
+        let mut rx = EventReceiver {
+            queue,
+            deferred: None,
+            last_delivery: None,
+        };
+        let rect = |x| Rect {
+            x,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let frame = |sequence, rects| Event::Frame { sequence, rects };
+        let start = Instant::now();
+        send.try_send(frame(1, vec![rect(1)])).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(1, vec![rect(1)]))
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        send.try_send(frame(2, vec![rect(2)])).unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(2),
+                rx.next_display(&diagnostics, true)
+            )
+            .await
+            .is_err()
+        );
+        send.try_send(frame(3, vec![rect(3)])).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(3, vec![rect(2), rect(3)]))
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(8));
+
+        // Non-pixel events end a burst immediately without reordering.
+        send.try_send(frame(4, vec![rect(4)])).unwrap();
+        send.try_send(Event::Bell).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(4, vec![rect(4)]))
+        );
+        assert_eq!(rx.next_display(&diagnostics, true).await, Some(Event::Bell));
+        assert_eq!(start.elapsed(), Duration::from_millis(8));
+        send.try_send(frame(5, vec![rect(5)])).unwrap();
+        rx.next_display(&diagnostics, true).await.unwrap();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let idle = Instant::now();
+        send.try_send(frame(6, vec![rect(6)])).unwrap();
+        assert_eq!(
+            rx.next_display(&diagnostics, true).await,
+            Some(frame(6, vec![rect(6)]))
+        );
+        assert_eq!(idle.elapsed(), Duration::ZERO);
+    }
+
     #[test]
     fn maps_quality_to_tight_pseudo_encoding() {
         assert_eq!(tight_quality_id(9), -23);
@@ -3244,18 +4380,20 @@ mod tests {
     #[test]
     fn advertises_quality_and_cursor_encodings() {
         let ids = encodings(false, 6, false, false);
-        assert_eq!(ids.len(), 10);
-        assert_eq!(*ids.last().unwrap(), -26);
+        assert_eq!(ids.len(), 11);
+        assert!(ids.contains(&-26));
+        assert!(ids.contains(&Encoding::ExtendedClipboard.to_id()));
         assert!(ids.contains(&Encoding::ExtendedDesktopSize.to_id()));
 
         let ids = encodings(true, 3, false, false);
-        assert_eq!(ids.len(), 12);
-        assert_eq!(ids[ids.len() - 3], -29);
+        assert_eq!(ids.len(), 13);
+        assert!(ids.contains(&-29));
         assert!(ids.contains(&Encoding::Cursor.to_id()));
         assert!(ids.contains(&Encoding::PointerPos.to_id()));
 
         let ids = encodings(false, 6, true, false);
         assert_eq!(ids.len(), 12);
+        assert!(!ids.contains(&Encoding::ExtendedClipboard.to_id()));
         assert!(ids.contains(&Encoding::AppleDesktopInfo.to_id()));
         assert!(ids.contains(&Encoding::AppleDesktopInfo2.to_id()));
     }
@@ -3263,16 +4401,23 @@ mod tests {
     #[test]
     fn maps_pointer_into_selected_display_space() {
         let origins = [
-            DisplayOrigin { id: 1, x: 0, y: 0 },
+            DisplayOrigin {
+                id: 1,
+                x: 0,
+                y: 0,
+                scaled: false,
+            },
             DisplayOrigin {
                 id: 2,
                 x: 6016,
                 y: 0,
+                scaled: false,
             },
             DisplayOrigin {
                 id: 3,
                 x: 0,
                 y: 3384,
+                scaled: false,
             },
         ];
 
@@ -3300,11 +4445,31 @@ mod tests {
     }
 
     #[test]
+    fn sends_single_scaled_display_pointer_in_local_pixels() {
+        let origins = [DisplayOrigin {
+            id: 1,
+            x: 1904,
+            y: 3384,
+            scaled: true,
+        }];
+
+        assert_eq!(
+            apple_desktop_pointer(1028, 642, Some(1), &origins),
+            (1028, 642)
+        );
+        assert_eq!(
+            apple_desktop_pointer(4111, 2569, Some(1), &origins),
+            (4111, 2569)
+        );
+    }
+
+    #[test]
     fn wraps_negative_display_origin() {
         let origins = [DisplayOrigin {
             id: 4,
             x: -1920,
             y: -1080,
+            scaled: false,
         }];
         assert_eq!(
             apple_desktop_pointer(5, 7, Some(4), &origins),

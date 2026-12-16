@@ -13,44 +13,55 @@ const SUBRECTS_COLOURED: u8 = 16;
 
 const TILE_SIZE: usize = 16;
 
+/// Resume position for a single Hextile rectangle. Only complete tiles commit.
+#[derive(Default)]
+pub struct HextileProgress {
+    x: usize,
+    y: usize,
+    consumed: usize,
+    background: u32,
+    foreground: u32,
+}
+
 pub(crate) fn decode(
     data: &[u8],
     format: PixelFormat,
     width: usize,
     height: usize,
     scratch: &mut [u8],
+    progress: &mut HextileProgress,
 ) -> Result<usize, DecodeError> {
     let stride = width * 4;
-    let mut cursor = Cursor::new(data);
-    let mut background = 0u32;
-    let mut foreground = 0u32;
+    let mut cursor = Cursor::new(
+        data.get(progress.consumed..)
+            .ok_or(DecodeError::Incomplete)?,
+    );
+    let previous_bytes = progress.consumed;
 
-    let mut tile_y = 0;
-    while tile_y < height {
+    while progress.y < height {
+        let tile_x = progress.x;
+        let tile_y = progress.y;
         let tile_height = (height - tile_y).min(TILE_SIZE);
-        let mut tile_x = 0;
-        while tile_x < width {
-            let tile_width = (width - tile_x).min(TILE_SIZE);
-            let subencoding = cursor.u8()?;
+        let tile_width = (width - tile_x).min(TILE_SIZE);
+        let mut background = progress.background;
+        let mut foreground = progress.foreground;
+        let subencoding = cursor.u8()?;
 
-            if subencoding & RAW != 0 {
-                for row in 0..tile_height {
-                    for column in 0..tile_width {
-                        let color = cursor.pixel(format)?;
-                        store_pixel(
-                            scratch,
-                            stride,
-                            tile_x + column,
-                            tile_y + row,
-                            color,
-                            format,
-                        )?;
-                    }
+        if subencoding & RAW != 0 {
+            for row in 0..tile_height {
+                for column in 0..tile_width {
+                    let color = cursor.pixel(format)?;
+                    store_pixel(
+                        scratch,
+                        stride,
+                        tile_x + column,
+                        tile_y + row,
+                        color,
+                        format,
+                    )?;
                 }
-                tile_x += tile_width;
-                continue;
             }
-
+        } else {
             if subencoding & BACKGROUND_SPECIFIED != 0 {
                 background = cursor.pixel(format)?;
             }
@@ -98,11 +109,15 @@ pub(crate) fn decode(
                     )?;
                 }
             }
-
-            tile_x += tile_width;
         }
-        tile_y += tile_height;
+        progress.consumed = previous_bytes + cursor.position();
+        progress.background = background;
+        progress.foreground = foreground;
+        progress.x += tile_width;
+        if progress.x == width {
+            progress.x = 0;
+            progress.y += tile_height;
+        }
     }
-
-    Ok(cursor.position())
+    Ok(progress.consumed)
 }

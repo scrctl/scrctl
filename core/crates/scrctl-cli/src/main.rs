@@ -8,6 +8,8 @@ mod diagnostics;
 mod help;
 #[cfg(feature = "sdl3")]
 mod sdl_frontend;
+#[cfg(all(feature = "spice", target_os = "linux"))]
+mod spice;
 
 #[cfg(feature = "xdb")]
 use std::io;
@@ -39,6 +41,10 @@ fn launch() -> Result<i32, Box<dyn Error>> {
         _ => None,
     };
     match target.as_ref().map(|arg| arg.to_str()) {
+        #[cfg(all(feature = "spice", target_os = "linux"))]
+        Some(Some("spice")) => spice::run(args),
+        #[cfg(not(all(feature = "spice", target_os = "linux")))]
+        Some(Some("spice")) => Err("SPICE requires a Linux build with --features spice".into()),
         Some(Some("vnc")) => desktop::run(false, args),
         Some(Some("mac")) => desktop::run(true, args),
         Some(Some("ios")) | None => {
@@ -57,6 +63,9 @@ fn launch() -> Result<i32, Box<dyn Error>> {
                 Err("iOS mirroring requires a build with SDL3".into())
             }
         }
+        #[cfg(all(feature = "spice", target_os = "linux"))]
+        _ => Err("expected --target-type ios, vnc, mac, or spice".into()),
+        #[cfg(not(all(feature = "spice", target_os = "linux")))]
         _ => Err("expected --target-type ios, vnc, or mac".into()),
     }
 }

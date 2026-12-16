@@ -24,6 +24,93 @@ This development CLI opens a device session and prints the first decoded BGRA
 frame's dimensions. The Rust session also exposes touch and keyboard methods.
 The iOS crate currently has no UniFFI exports.
 
+## Experimental Linux SPICE viewer
+
+See [SPICE.md](SPICE.md) for the optional Linux CLI, the local QEMU smoke
+test and the remaining guest and platform checks.
+
+## Remote resolution over RFB
+
+A non-Apple session can offer remote resolution once the server reports
+[ExtendedDesktopSize](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#extendeddesktopsize-pseudo-encoding)
+with one screen covering the entire framebuffer. Local scaling and viewport
+subscription are independent. The default keeps the server's current size.
+An explicit request uses SetDesktopSize (251), preserves the output ID and
+flags, and waits for the applied layout. The rectangle origin carries the
+reason and result, never the dimensions. A rejection leaves the previous
+framebuffer intact. Result 4 only acknowledges forwarding. Wait up to six
+seconds for a matching layout before stopping automatic requests. A timeout
+cannot revoke an already forwarded change.
+
+The initial UI limits are 320–8192 px wide, 200–8192 px tall and at most
+16,777,216 pixels. These limits apply to outgoing requests, not the RFB
+specification. The clients debounce window changes for 450 ms and limit
+automatic sizes to 4096 per axis. They do not persist automatic resizing.
+Multiple heads are read-only for layout changes until we can preserve their
+topology.
+
+### RFB resize checks
+
+On 2026-12-15, with a private, loopback-only TigerVNC desktop initially at 1024×768, call
+`Session::set_desktop_size` for 1280×720, 1920×1080 and 1024×768, waiting
+for each result. The Core framebuffer and the X server's `xrandr --current`
+matched each request. The temporary desktop was then stopped. This exercise
+used the Rust client directly. See the session tests for unsupported, refused,
+forwarded, timed-out and multi-screen cases.
+
+On 2026-12-16 the TigerVNC sequence passed again. A separate x11vnc
+desktop on Xvfb advertised the extension but prohibited resizing. On a
+real QEMU 10.0.13 Windows QXL guest with VNC clipboard support, open
+Display Settings → Remote Resolution in macOS build 440. Both 1280×720
+and 1920×1080 failed to obtain confirmation. The framebuffer stayed at
+1024×768. An isolated diskless QEMU QXL fixture returned ExtendedDesktopSize
+reason 1, result 3 and retained 720×400. Only the isolated run captured
+the numeric result. See [SPICE transport notes](SPICE.md#follow-up-verification-on-2026-12-16)
+for a successful resize on a different Windows guest over native SPICE.
+
+## RFB text clipboard
+
+Ordinary VNC sessions advertise Extended Clipboard (`0xc0a1e5ce`) in
+SetEncodings. Until the server advertises text in CAPS, the session uses
+Latin-1 ClientCutText and ServerCutText. Text that cannot be represented is
+rejected before sending. Apple pasteboard integration stays on its own path.
+
+When the peer advertises zero unsolicited bytes, the sender offers text with
+NOTIFY and supplies it on REQUEST. The extension transports UTF-8 text over
+the existing VNC connection. Compressed and expanded payloads are limited
+to 1 MiB each. Turning off automatic sharing revokes outstanding offers.
+Explicit user sends remain available. Images and files are out of scope.
+
+### Interoperability checks (2026-12-15)
+
+For a manual check, run a private loopback-only VNC server on an isolated
+X display. Enable clipboard sharing on a Core session. Send distinct ASCII,
+Latin-1 and Unicode samples in turn via `Session::send_clipboard`, reading
+each back from X11 CLIPBOARD. For the reverse direction, keep a selection
+owner alive until the session receives the matching `Event::Clipboard`.
+Use fresh text in each direction to avoid the echo guard.
+
+- TigerVNC 1.15.0. At `e2e64be`, ASCII and Latin-1 worked both ways and
+  sending Chinese failed locally. At `c446ed8`, the server sent CAPS
+  `0x1f000001` with a zero text limit. ASCII, Latin-1, Chinese and emoji
+  passed in both directions in one session.
+- x11vnc 0.9.17 on Xvfb. Standard CutText carried ASCII in both directions.
+  The first reverse check timed out. Waiting for the first framebuffer and
+  the server's `created selwin` log entry, then waiting another three seconds,
+  yielded two matching events for two successive X11 selections. This does
+  not establish a required delay. Sending Chinese and emoji failed locally
+  on this fallback path as expected.
+- QEMU. The in-memory test `extended_clipboard_qemu_notify_request_and_privacy`
+  exercises the QEMU-style zero limit without PEEK. Separately, macOS GUI
+  build 423 connected over VNC to QEMU 10.0.13 with a Windows guest. With
+  only the QEMU Guest Agent connected, the host received no test text.
+  After hot-adding the qemu-vdagent channel (clipboard enabled, virtio
+  target `com.redhat.spice.0`) and starting Windows SPICE VDAgent, the
+  channel opened without a reboot. ASCII copied from Windows to macOS.
+  Text containing Chinese, an emoji and an accented Latin letter pasted
+  into Notepad, and a Windows edit copied back with identical UTF-8 bytes.
+  This checks the live session only. Cold boot was not exercised.
+
 ## CLI structure
 
 The `scrctl-cli` crate owns the `scrctl` executable, target dispatch,
@@ -68,6 +155,402 @@ cargo build --manifest-path core/Cargo.toml -p scrctl-cli --bin scrctl --locked
 python3 core/tests/cli_targets.py core/target/debug/scrctl
 python3 core/tests/cli_contract.py /path/to/installed/scrctl
 ```
+
+## ContinuousUpdates backlog validation
+
+The 2026-11-30 loopback test used a synthetic 640 × 480 Hextile source sending
+approximately 20 updates/s and a consumer waiting 100 ms after each delivery.
+Both paths decoded the same numbered pixels. Across two runs per path, the
+P90 growth in the age of the visible marker after its initial sample was
+2.09–2.10 s with FIFO delivery and 36–38 ms when consecutive queued frame
+notifications were coalesced. The measured interval was seconds 2–8. A
+non-frame event remains a delivery boundary. Compressed data still decodes in
+wire order.
+
+A 3840 × 2160 numbered Hextile source exercised standard ContinuousUpdates on
+ROCK 5 with only one test client. Manual Live Streaming was selected. Seven
+screenshots per run bracketed the visible marker timestamp, with capture
+windows of about 0.5–0.9 s. The figures below are midpoint estimates, so use
+them to compare shifts on the order of seconds, not fine timing.
+
+| Test APK and source rate | Median marker age | Largest observed marker age |
+| --- | ---: | ---: |
+| 105, original FIFO, 60 updates/s target | 2.83 s | 3.12 s |
+| 106, coalesced display delivery, 60 updates/s target | 3.19 s | 3.27 s |
+| 106, coalesced display delivery, 20 updates/s target | 0.22 s | 0.27 s |
+| 107, prototype continuous drain and resume, 60 updates/s target | 0.49 s | 0.86 s |
+| 108, final continuous drain and resume, 60 updates/s target | 0.76 s | 1.42 s |
+
+Coalescing clears the display-consumer backlog in the isolated loopback test.
+It does not clear a receive backlog under the ROCK 5 load. Pausing and
+re-enabling the negotiated push subscription reduced the age of the frames
+under that load. The source observed disable/enable pairs on the same session.
+A 12-second follow-up with build 108 at 20 updates/s saw one enable and
+no automatic pauses. The GUI's displayed setting stayed on Live Streaming.
+This validation used a standard RFB fixture and does not measure the Mac
+Screen Sharing server's Apple-specific push or Adaptive DCT pacing.
+
+## Adaptive DCT sparse refinement replay
+
+A macOS arm64 release-mode replay compared `8c19bfb` with `b6fa101` through
+`Session::connect_stream` on a local in-memory Apple RFB stream. Each run
+seeded one 8 × 8 tile with a type-0 DCT update, then sent the same 120
+type-1 updates covering a 4112 × 2570 canvas. The first tile refined its
+base in each update. The other tiles carried the skip kind. The sender waited
+for each individual frame event before sending the next update. There were
+19,860,960 tile entries examined and no display event coalescing. Both runs
+produced the same final BGRA FNV-1a checksum, `9f4f84a928d3b025`.
+
+The median timed interval across three runs per revision was 241 ms before
+and 25 ms after. An additional timed run used 0.30 s and 0.08 s of process
+CPU time (user plus system), respectively. This process measurement includes
+setup and the final framebuffer read. The timed interval covers stream
+parsing, decoding, framebuffer writes, and event publication. It excludes
+GUI rendering. This workload isolates sparse refinements and leaves base
+frame, dense refinement and real-video throughput to separate tests.
+
+### Fragmented Hextile and ARM64 colour conversion
+
+The Core candidates are `f613c2f` (Hextile) and `b35cdc1` (Apple type-0 DCT).
+The Hextile fixture sent a 3840 × 2160 rectangle with 32,400 solid-colour
+tiles and a changing sequence marker. On M2 Max, a 24-update release replay
+through the engine with a 4 KiB in-memory transport took a median of 511 ms
+before and 56 ms after (three runs each). With a 64 KiB transport the same
+input took 82 and 51 ms. Both produced final BGRA checksum
+`1396f418e9f3c325`. A second replay scheduled 120 updates at 60/s over the
+4 KiB transport, with the client's request pacing disabled in both versions.
+It delivered every numbered event and checked the final framebuffer. On M2
+Max the median of three per-run P90s for scheduled time to Core publication
+fell from 433 to 4.7 ms. This includes producer scheduling and transport
+backpressure. The fixture excludes physical networking and GUI rendering.
+
+The Apple type-0 benchmark ran 327,680 inverse transforms and BGRA
+conversions with varying AC luma and per-tile constant chroma in each run.
+The final output block sequence hashed to `6e56973d9760b021` in every run.
+Five interleaved release runs per revision gave the following median times.
+
+| CPU target | Original | Updated |
+| --- | ---: | ---: |
+| M2 Max, native arm64 | 40.08 ms | 20.44 ms |
+| Xiaomi 13 Ultra, native arm64 | 95.02 ms | 45.97 ms |
+| ROCK5, native arm64 | 162.69 ms | 101.70 ms |
+| x86-64 macOS under Rosetta on M2 Max | 41.82 ms | 27.47 ms |
+
+ARM64 Android release code contained NEON saturating narrowing instructions.
+Both 32-bit x86 and x86-64 Android artifacts used XMM instructions. Native
+Intel hardware throughput was not measured. The DCT benchmark isolates
+reconstruction from coefficient parsing, protocol and rendering. A colour
+conversion-only probe on M2 Max (4,096 tiles, preallocated CPU-visible
+buffers) took 27 µs on the CPU and 177 µs with Metal including dispatch and
+wait for CPU-visible results. GPU-only rendering and asynchronous pipelines
+have a different transfer contract.
+
+The equivalent offscreen OpenGL ES 3.1 compute experiment on Android
+processed the same varying luma and chroma, waited for a CPU-readable
+mapped result, and verified every output pixel. At 4,096 tiles the
+Adreno 740 took 1,344 µs versus 123 µs in the CPU routine. The Mali-G57
+MC2 took 1,669 µs versus 105 µs. Buffers were preallocated. Each result
+is the median of 30 samples after five warmups. This measures the current
+CPU-output boundary, not a GPU-resident presentation pipeline.
+
+On the Android devices the scheduled 4 KiB Hextile replay ran through the
+Core locally. Every run delivered 120 events and had final framebuffer
+checksum `e9ced7cfdfe7bf25`. Two runs per device and candidate:
+
+| Device | Original P90 | Resume only P90 | Resume, full-buffer swap and fixed-width fills P90 | Last candidate rate |
+| --- | ---: | ---: | ---: | ---: |
+| Xiaomi 13 Ultra | 1.93–2.74 s | 41.8–41.9 ms | 14.1–15.7 ms | 60.1–60.2 updates/s |
+| ROCK5 | 27.8–29.5 s | 330–358 ms | 22.2–24.6 ms | 60.0–60.1 updates/s |
+
+A separate interleaved run isolated the ROCK5 bandwidth cost: resuming alone
+gave 51.9–52.2 updates/s, swapping full-frame buffers raised this to 60.0/s,
+and fixed-width row fills further reduced the P90. The figures above refer
+to the Android candidate before final checked row-offset arithmetic in
+`657620a`. The devices went offline before the final native rerun. On M2 Max, the final build
+delivered 60.2–60.4 updates/s with a 4.0–8.1 ms P90 in three runs. This
+fixture exercises all tiles every update; it does not sample Wi-Fi, Android
+presentation, or an Apple server streaming a live video.
+
+## Android live decoding and ZRLE latency
+
+On 2026-11-30 a Xiaomi 13 Ultra was the sole client of an M2 Max serving a
+3008 × 1692 display. A full-screen animation scheduled at 60 Hz numbered
+each source image. Select High and manual Live Streaming, record the phone
+locally for 31 seconds, and count distinct source numbers in the recording.
+Verify the actual pixel encoding separately for every connection. Sample
+the phone's TCP receive queue during playback. MB below uses decimal units.
+
+| Android build and observed encoding | Distinct images/s | P90 interval | Median TCP receive queue |
+| --- | ---: | ---: | ---: |
+| 109, Adaptive DCT | 18.2 | 108 ms | 12.15 MB |
+| 110, Adaptive DCT with paged coefficient history | 25.0 | 70 ms | 1.77 MB |
+| 111, ZRLE | 1.3 | 1,423 ms | — |
+
+Each DCT row is one live run. The ZRLE rate covers 26.28 seconds of
+recognizable markers. Nine separately timed screenshots on that connection
+put median source-to-screen age at 3.1 seconds (range 1.3–5.3 seconds,
+roughly half a second of uncertainty per sample). An update-replacement
+counter cannot measure the time spent waiting for the next complete image.
+
+Seven full-screen ZRLE rectangles each carried 9.96–10.05 MB. At Mac egress,
+396–514 ms elapsed between the first and last payload bytes of each rectangle.
+For two complete rectangles, all 1,269 tiles in each used the ZRLE raw tile
+subencoding. Fixed-input replay on the Xiaomi took a median of 70.5 ms per
+rectangle for inflate and 6.2 ms for tile conversion. These intervals do not
+account for all end-to-end latency. On the slow connection both Balanced and
+the subsequent High SetEncodings omitted Adaptive DCT (1011). The trace
+started after fallback, so the trigger (first-pixel timeout or decoder error)
+remains unknown.
+
+Build 113 (Core `c4be928`) also exercised recovery over a live phone
+connection. The first observed pixels were ZRLE. Switching Balanced to High
+on that same connection changed the advertised preference from
+`7, 16, …` to `1011, 16, 7, …`. The phone reported Adaptive DCT in all
+nine samples during the subsequent numbered animation. Median source image
+age was 1.19 s. In a separate 40-second run with the same workload and
+manual Apple live mode, 136 TCP receive queue samples after warmup measured
+8.02 MB median, 12.77 MB P90 and 13.53 MB maximum. Manual Apple live mode
+does not suspend the server push at a queue threshold. The manual pause and
+drain mechanism applies to negotiated standard ContinuousUpdates sessions.
+
+To isolate the DCT change in `1b18d50`, replay 49 full-screen type-0 base
+rectangles with identical initial tables and dictionary on each revision.
+Across three alternating runs per revision, median elapsed time fell from
+2,116 to 1,588 ms on Xiaomi and from 1,496 to 990 ms on M2 Max. All output
+bytes contributed to the same checksum, `7a5a3921fed9b97f`. This replay
+excludes refinement messages and presentation. Its seeded dictionary enables
+a before/after comparison of a mid-session capture, rather than an independent
+reconstruction of the original desktop.
+
+On the same 49-rectangle fixture, `ee26118` was compared with baseline
+`6c29fe1` and a write-only variant. Each binary timed three passes per
+invocation, with three invocations per device rotating the order. Median
+milliseconds per 49 rectangles (baseline / write-only / read and write)
+were 1458 / 1409 / 1396 on Xiaomi 13 Ultra and 1045 / 933 / 998 on M2 Max.
+All output checksums matched. The M2 combined timings ranged from 906 to
+1266 ms; this run does not establish a separate read-path gain on M2.
+These are base-rectangle CPU replay times, excluding network and display.
+
+Mobile GUI live comparison for `ee26118`: one M2 Max, the same
+3008 × 1692 numbered animation, manual Live, High, one client at a time.
+The Xiaomi builds were 115/116 (Core `c4be928`/`ee26118`); iPhone 13 mini
+builds 375/376 used the same Swift frame bridge and Core `6c29fe1`/`ee26118`.
+All nine screenshots per included run showed Adaptive DCT. An iPhone run
+which initially received ZRLE was excluded; reselecting High after Balanced
+enabled DCT. The number visible on the phone was compared with the source
+clock using the midpoint of each screenshot request.
+
+| Client | Median TCP queue before / after (decimal MB) | Largest sampled queue (MB) | Median displayed image age (s) |
+| --- | ---: | ---: | ---: |
+| Xiaomi 13 Ultra | 10.84 / 8.50 | 13.09 / 13.16 | 1.110 / 0.996 |
+| iPhone 13 mini | 0.54 / 2.90 | 2.70 / 4.10 | 0.570 / 0.168 |
+
+Android socket samples covered seconds 3–37 at about 0.26 s intervals.
+Nearest-rank P90 was 11.97 / 12.17 MB. iPhone queue readings were rounded
+values from the nine diagnostics screenshots in each run. Acquisition
+half-width was typically 0.35–0.36 s on Xiaomi and ranged from 0.29 to
+0.82 s on iPhone. A single replay per build and those capture windows cannot
+establish a repeatable end-to-end latency improvement.
+
+### Mobile pixel export and presentation
+
+Core `bd2bdb4` adds a bulk pixel return path. Both accessors use the same decoded BGRA bytes and the same optional byte-sequence wire format. The old accessors remain available. On Xiaomi 13 Ultra and iPhone 13 mini, compare the old UniFFI converter to the committed return implementation with identical input and byte-for-byte output checks. Alternate both orders; discard 8 warm-ups and time 40 samples. For a 10,567,840-byte region:
+
+| Device | Packing P50, old → bulk | Packing P90, old → bulk | Effective output at P50 |
+|---|---:|---:|---:|
+| Xiaomi 13 Ultra | 15.970 → 4.714 ms | 16.241 → 4.955 ms | 0.66 → 2.24 GB/s |
+| iPhone 13 mini | 5.484 → 1.250 ms | 5.734 → 1.297 ms | 1.93 → 8.46 GB/s |
+
+Rates use decimal bytes. These figures isolate return-buffer construction. Framebuffer locking, downsampling, codec work, network waits and presentation are outside this timer.
+
+For the live comparison, use a single mobile client, manual Live, High and the same numbered animation on the Mac's built-in 2056 × 1285-point Retina display. Verify Adaptive DCT during the run. On Xiaomi, compare complete viewport updates only. Median time inside the region accessor (including locking, sampling, packing and buffer release) fell from 29.83 to 7.64 ms. Median GUI processing through frame-event submission fell from 30.91 to 9.06 ms. Each build provided a separate instrumented run with per-frame logging. No source rectangles or source timings were forced in these live runs.
+
+On iPhone compare build 376 with build 378. To measure displayed age, match a numbered pixel marker in the Metal drawable with its presented-time callback. Both validation builds use the same one-row readback. Match the device and source clocks by timed round trips. Restrict the second comparison to source seconds 3–34, excluding host compilation near the end. At 100 ms observation intervals, visible image age P50 was 379 ms before and 339–356 ms after; P90 was 461–462 ms before and 406–407 ms after. Bounds reflect clock uncertainty. Distinct presentations were 20.45 and 22.00 per second, with a 50 ms P90 interval on both and a longest complete interval of about 167 ms on both. A second shorter comparison again found fresher frames, but the presentation rate moved in the opposite direction. Normal builds were also measured without readback: two baseline runs had sampled receive-queue P90 of 3.2 and 2.6 MB; two bulk runs had 3.0 and 3.0 MB. Queue readings are rounded diagnostics samples from each independent connection.
+
+On Xiaomi, also replay 49 captured 3008 × 1692 Adaptive DCT rectangles in their original order, reinitializing the decoder with the same cache seed every pass. Export the complete rectangle at 2× subsampling using two bands. Compare alternating old/bulk paths in ABBAAB order. Time decode, sample and pack separately, outside socket I/O and JNI/Bitmap rendering. Exclude checksum time. All six passes produced 249,387,264 pixel bytes with FNV-1a checksum `3ff1a1c1dd047913`.
+
+| Median of three passes (ms for 49 rectangles) | Old | Bulk |
+|---|---:|---:|
+| Adaptive DCT decode | 1539.16 | 1542.83 |
+| Sample framebuffer | 173.48 | 173.35 |
+| Pack returned bytes | 356.81 | 116.67 |
+| Total timed processing | 2075.73 | 1833.87 |
+
+Total output throughput increased from 120.1 to 136.0 MB/s (+13.2%). The stage medians are independent. Median per-pass P90 processing time per rectangle fell from 43.55 to 38.53 ms. This replay measures the fixed workload; source output rate and socket queue depth are separate live measurements.
+
+Replay the same SHA-256-verified input and identical CPU pipeline on iPhone 13 mini. Load input files before timing and use the same decoder seed on both phones. All twelve handset passes matched the output hash above. The following rates use the **original rectangle pixel area** (49 × 3008 × 1692) and exclude the display pipeline.
+
+| Three-pass median, old → bulk | Xiaomi 13 Ultra | iPhone 13 mini |
+|---|---:|---:|
+| Decode, ms | 1539.16 → 1542.83 | 888.59 → 883.62 |
+| Sample framebuffer, ms | 173.48 → 173.35 | 49.67 → 49.62 |
+| Return-buffer packing, ms | 356.81 → 116.67 | 140.29 → 37.11 |
+| Timed total, ms | 2075.73 → 1833.87 | 1078.55 → 970.20 |
+| Source MP/s | 120.14 → 135.99 | 231.22 → 257.05 |
+
+The captured rectangles begin mid-session, so both devices replay a deterministic seeded dictionary; equivalence is relative to that common initial state. This corpus exercises Adaptive DCT base rectangles, not TCP fragmentation, server pacing, ZRLE or final presentation.
+
+### Adaptive DCT coefficient decode on mobile
+
+Core `899f028` replaces per-bit reads with a buffered MSB-first reader and two eight-bit AC prefix tables. Compare the preceding decoder and the optimized decoder within the same release auxiliary binary on each phone. Use the same 49 captured 3008 × 1692 base rectangles and the same synthetic initial dictionary described above. Load the inputs before timing, initialize a fresh decoder per pass, and run old/new in ABBAAB order. Time only `decode_message` through the write to the decoder's full-resolution framebuffer. Each reported number is the median of the three corresponding passes.
+
+| Device | 49 rectangles, old → new | Source MP/s, old → new | Per-rectangle P90, old → new |
+|---|---:|---:|---:|
+| Xiaomi 13 Ultra | 1542.94 → 1400.09 ms | 161.63 → 178.12 | 31.17 → 28.08 ms |
+| iPhone 13 mini | 886.08 → 758.12 ms | 281.45 → 328.96 | 18.58 → 15.37 ms |
+
+In a separate untimed verification pass, compare the complete BGRA framebuffers byte for byte immediately after **each** rectangle. Both devices matched across all 997,549,056 bytes and produced cumulative FNV-1a hash `7a5a3921fed9b97f`. The corpus exercises the base-update workload. End-to-end streaming latency and the performance of refinement updates require separate measurements.
+
+### Fixed-input decoder acceptance on Apple M2 Max
+
+On macOS 27.2.1 (arm64, Rust 1.100.0, Release), compile the decoder sources from `bb4f0af` and `899f028` into one executable. Load and verify the same 49 captured base rectangles before measurement. Run the two implementations in repeating ABBA order, 12 passes each with the same fresh decoder state and cache seed. Exclude file reads, seeding, output verification, scaling, serialization and presentation from decode timing. Screen sharing was idle. In a separate verification pass, compare the complete framebuffer after every rectangle: 49 matches, 997,549,056 bytes, cumulative FNV-1a `7a5a3921fed9b97f`.
+
+| Median | Baseline | Optimized |
+|---|---:|---:|
+| Wall time per 49 rectangles | 873.88 ms | 777.16 ms |
+| Throughput (source MP/s) | 285.38 | 320.90 |
+| Single-rectangle P90 (median of pass P90s) | 18.37 ms | 16.37 ms |
+| Decode-loop thread CPU time per 49 rectangles, independent repeat | 889.75 ms | 791.89 ms |
+
+The optimized decoder finished first in 11 of 12 adjacent wall-time pairs. Thread CPU time measures execution on the decoding thread and includes loop timing overhead. These results describe this captured base-rectangle corpus.
+
+The Android and Apple GUI pins were separately updated to `899f028` and installed with their normal app data preserved (Xiaomi build 117, version name `core899`; iPhone build 381). The Xiaomi pre-update live comparison preceded charging, while the updated runs occurred on external power with different initial receive queues. No matched-power live latency delta was established; no new iPhone live measurement was run.
+
+### Reusing type-0 coefficients on Apple M2 Max
+
+Compare `899f028` with `39c0584` using the same decoder-only workload above. The 49 rectangles contain 3,905,888 tiles, of which 3,498,070 use command 5. In a separate instrumented run, sample 54,675 such tiles with a rotating sampling offset. Within the four timed stages of that command, coefficient parsing and preparing its planes accounted for 47.3% of sampled time, storing the refinement base 14.0%, inverse transform and color conversion 29.6%, and framebuffer writeback 9.0%. These are within-command proportions, with instrumentation overhead. After optimization the first stage remained the largest (42.3%), followed by transform and conversion (35.2%).
+
+Reuse a single coefficient array throughout the rectangle and preserve the three DC predictors. Reset the 63 luma AC slots for each new coefficient tile. Store refinement luma in natural order and apply the zigzag index when the refinement stream visits a coefficient. A unit test checks that a new block clears prior ACs while the previous block retains its independently refinable base.
+
+Two separate runs of the same Release comparison executable used repeating ABBA order, with 12 passes per implementation in each comparison. Pooled medians over the 24 passes per version:
+
+| Metric | `899f028` | `39c0584` |
+|---|---:|---:|
+| Decode wall time, 49 rectangles | 867.54 ms | 749.81 ms |
+| Decode-thread CPU time | 816.01 ms | 684.39 ms |
+| Source pixel throughput | 287.46 MP/s | 332.60 MP/s |
+| Single-rectangle P90 (median of pass P90s) | 20.44 ms | 18.83 ms |
+
+Both runs checked every complete framebuffer against the reference after each rectangle. All 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. Wall-time improvement was 16.5% and 11.8% in the two comparisons separately. Measurements cover base rectangles on this fixed corpus.
+
+### Adaptive DCT coefficient decode on Mac
+
+Compare `39c0584` and `bd76c58` on the same 49 base rectangles with the preceding replay procedure. On the baseline, a separate timing probe sampled 54,675 command-5 tiles. Reading AC symbols through coefficient placement took 3.363 ms in aggregate, DC prediction and Rice decoding 1.897 ms, and clearing luma AC plus reading the two flags 1.193 ms. The three intervals each include one timer pair per tile (empty-pair total 1.050 ms). AC was the largest interval. A separate counting pass found that 489,075 of 492,937 AC symbols (99.22%) used the eight-bit prefix table.
+
+Four-byte AC table entries and unconditional coefficient stores reduced median total decode CPU time by 5.3% in an isolated six-pass-per-version comparison. Adding the eight-bit Rice table for short signed DC differences reduced it by a further 5.5% in a separate comparison. Both paths retain their general decoders for long codes and input tails.
+
+Two independent release runs alternated the baseline and combined implementation in ABBA order (12 passes per version per run). Pooled medians across 24 passes per version:
+
+| Decoder metric | `39c0584` | `bd76c58` |
+| --- | ---: | ---: |
+| Wall time for 49 rectangles | 637.55 ms | 577.46 ms |
+| Thread CPU time for 49 rectangles | 636.00 ms | 575.01 ms |
+| Per-rectangle P90, median across passes | 13.14 ms | 11.81 ms |
+
+The independent wall-time reductions were 8.15% and 10.22%. Both verification passes compared every byte of the full BGRA framebuffer after each rectangle: 997,549,056 bytes matched per pass, cumulative FNV-1a `7a5a3921fed9b97f`. This measures decoder processing on the fixed Mac workload.
+
+### Adaptive DCT inverse transform on Mac
+
+Compared `bd76c58` and `a9ecdab` on the same 49 base rectangles. In the baseline command-5 sample, 130 of 54,675 luma blocks used the pure DC path. Among the remaining 54,545 blocks, 301,347 of 436,360 columns (69.06%) had only zero coefficients below their first entry after dequantisation. In 44,721 blocks (81.99%) all four higher-frequency rows were zero.
+
+Timed the baseline stages in a separate instrumented release binary. Median accumulated times from three passes: pure-DC check 1.069 ms, dequantisation 1.059 ms, column transform 1.993 ms, row transform 1.379 ms, constant-chroma conversion and BGRA packing 1.199 ms. The middle three stages skip pure DC blocks. Each stage includes a clock pair per sampled block; the empty-pair control was 0.983 ms for the full sample. Use these figures for ranking, not absolute decoder stage costs.
+
+The new column pass selects four or eight input rows once per block, allowing the compiler to process adjacent columns in parallel. The inspected arm64 release build used four-lane integer multiply and multiply-add instructions. Both paths use the same fixed-point transform and rounding. The row transform and color conversion are unchanged.
+
+| Full decoder, pooled medians (24 passes per version) | `bd76c58` | `a9ecdab` |
+| --- | ---: | ---: |
+| Wall time for 49 rectangles | 578.60 ms | 505.02 ms |
+| Thread CPU time for 49 rectangles | 576.25 ms | 503.88 ms |
+| Per-rectangle P90, median across passes | 11.90 ms | 10.48 ms |
+
+Two independent release runs each alternated implementations in ABBA order, 12 passes per version per run. The wall-time reductions within the two runs were 11.79% and 11.86%. In each run, a separate check compared every complete BGRA framebuffer after each rectangle. All 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. These timings cover the decoder on this Mac and input corpus.
+
+### Adaptive DCT paired short AC symbols on Mac
+
+For `a9ecdab`, three independent sampled runs on the same 49 base rectangles put coefficient decoding/preparation at 42.7–44.7%, inverse transform plus color conversion at 28.1–29.5%, saving the refinement base at 12.9–13.7%, and writing the tile to the framebuffer at 14.3–14.4%. Each run sampled 54,675 command-5 tiles. The percentages describe timed command-5 stages and include instrumentation overhead. Command 5 occurred in 3,498,070 of 3,905,888 tiles.
+
+Core `1bc852e` uses two 11-bit lookup tables (16 KiB combined) to consume up to two adjacent short AC symbols when both fit in the lookahead and share the same grammar. Quantisation is applied separately at each coefficient position. In a separate counting pass, 12,975,097 paired lookups consumed 25,950,194 of 31,556,386 AC symbols (82.23%). The remaining symbols used single-symbol entries or the general decoder.
+
+| Full decoder, pooled medians (24 passes per version) | `a9ecdab` | `1bc852e` |
+| --- | ---: | ---: |
+| Wall time for 49 rectangles | 516.70 ms | 480.15 ms |
+| Decode thread CPU time | 513.75 ms | 478.42 ms |
+| Per-rectangle P90, median across passes | 11.06 ms | 10.05 ms |
+
+Two independent uninstrumented release runs alternated versions in ABBA order, 12 passes per version per run. Median wall time fell by 9.59% and 5.20% respectively, and decode-thread CPU time fell by 8.27% and 5.97%. Each run checked complete BGRA output after every rectangle: 997,549,056 bytes matched, cumulative FNV-1a `7a5a3921fed9b97f`. A separate three-run profile of the paired implementation still ranked coefficient decoding first in each run (40.3%, 47.2%, 40.6%).
+
+### Experimental GPU replay on M2 Max and Adreno 740
+
+Against Core `1bc852e`, keep the CPU bitstream reader, predictors and refinement history. For each full-desktop rectangle gather command-5 dequantised coefficients, then submit one integer inverse-transform and constant-chroma kernel. The direct-output variant writes clipped BGRA pixels at screen coordinates into a CPU/GPU-shared framebuffer. CPU-dependent repeat/above copies execute in stream order after the fence. Both prototypes are standalone benchmarks for the fixed corpus. They do not implement a production GPU session backend or app presentation.
+
+Compare baseline and candidate in one release binary, alternating ABBA 12 passes per implementation per run. Every independent run checks the entire framebuffer after each of the 49 rectangles (997,549,056 bytes, FNV-1a `7a5a3921fed9b97f`). Device setup and file I/O are excluded; input staging, queue submission, waiting, and completing CPU framebuffer operations are included. Wall times are pooled medians, and thread CPU covers the calling decoder thread.
+
+| Direct framebuffer | M2 Max CPU → Metal | Xiaomi 13 Ultra CPU → Vulkan |
+| --- | ---: | ---: |
+| Independent runs | 3 | 2 |
+| Full decoder wall time (ms) | 561.64 → 427.74 | 769.61 → 796.28 |
+| Decode thread CPU (ms) | 506.96 → 325.37 | 765.36 → 626.65 |
+| Per-rectangle P90 (ms) | 14.87 → 12.99 | 15.49 → 17.05 |
+| GPU command time / host submit through completion (ms per 49) | 20.03 / 60.96 | 117.72 / 172.55 |
+
+On the Mac, per-run wall time reductions were 20.6%, 40.9% and 24.3%, with considerable baseline scheduling variation. An earlier Metal variant wrote linear tiles into a shared buffer and copied them into the framebuffer on CPU; its own paired run improved wall time by 9.6%. On Xiaomi both direct-output Vulkan runs regressed in wall time (3.4% and 3.6%) despite lower thread CPU time.
+
+Separately, an on-device Vulkan stage replay on Xiaomi checked 3,498,070 command-5 tiles from all 49 rectangles (895,505,920 BGRA bytes). Across rectangles the median GPU-only duration was 2.46 ms, and the median with mapped upload, fence and host readback was 5.63 ms. In three large rectangles the CPU-only reference stage took 5.18–5.31 ms. The direct framebuffer removes the tile readback step, but still waits once per rectangle to return a CPU-readable image. Final display texture, compositor, network latency, other rectangle mixes and iPhone GPU performance were not measured. Reproduction sources and raw summaries are stored locally in `build/codec-replay-ee26118/handoff/gpu-1bc852e`.
+
+### Adaptive DCT short AC pairs and block endings on M2 Max
+
+Use the 49 base rectangles, initial dictionary, per-rectangle verification,
+and uninstrumented release ABBA procedure described above. The reference is
+`05f8063`. In two runs of 12 passes per implementation, compare the existing
+11-bit pair lookup with a 12-bit lookup that can also consume a following
+four-bit end marker. Precompute the two sets of per-position scaling steps
+once per rectangle. At the block boundary the decoder consumes the remaining
+symbols individually. Longer codes and the end of the input retain the
+general decoding path.
+
+| Median, 24 passes per implementation | Reference | Candidate |
+| --- | ---: | ---: |
+| Full decode, 49 rectangles | 482.53 ms | 454.91 ms |
+| Decode-thread CPU time | 475.77 ms | 452.13 ms |
+| Per-rectangle P90, median across passes | 10.59 ms | 9.79 ms |
+
+Wall time fell by 6.31% and 4.08% in the two independent runs. Full-frame
+comparison after each rectangle matched all 997,549,056 BGRA bytes (FNV-1a
+`7a5a3921fed9b97f`). A separate counting pass observed 1,480,432 instances
+where a pair and its end marker were consumed together. Expanding the lookup
+alone, without folding the marker or precomputing steps, measured 467.64 to
+468.97 ms in an exploratory run. The two group tables occupy 32 KiB in
+total, up from 16 KiB. No mobile or x86 timing was collected in this round.
+
+To find the hot path, instrument every 64th fresh command-5 tile on the
+reference. Across 54,657 sampled tiles, 249,457 loop iterations used the group
+table, 37,395 used the single-symbol table and 3,891 fell through to the
+general grammar. The lookup and bit consumption/coefficient writes dominate
+the sampled AC work. Individual symbol timings approach the clock resolution;
+use the counts to interpret branch frequency and uninstrumented replay to
+judge speed.
+
+### Metal framebuffer synchronization costs on M2 Max
+
+Replay the same 49 full desktop base rectangles using Core’s full-frame GPU backend and
+the production Metal decoder. Instrument only the CPU spans between the GPU
+fence and Core accepting its complete framebuffer. Six interleaved passes per
+implementation compare the existing full-frame merge with an Apple-only
+prototype that gathers GPU tiles into Core's canonical desktop. Both paths
+matched all 997,549,056 BGRA bytes (FNV-1a `7a5a3921fed9b97f`).
+
+| Existing path, median total per 49 rectangles | ms |
+| --- | ---: |
+| Fill gaps between GPU tiles from the software framebuffer | 46.79 |
+| Resolve protocol-specified tile copies | 9.78 |
+| Copy the completed shared desktop back to Core | 25.01 |
+
+The last copy alone measured 0.494 ms per rectangle (median) and 5.2% of
+total decode time. The three operations together accounted for 17.1%.
+Gathering only GPU tiles reduced median total time from 475.69 to 447.42 ms,
+but per-rectangle P90 rose from 10.60 to 12.27 ms. The prototype does not
+produce the complete shared surface required for Android direct presentation.
+The production ownership and synchronization policy remains as measured above.
 
 ## Apple RFB video and quality validation
 
@@ -175,8 +658,20 @@ explicitly re-advertising 1011 was not tested in this static investigation.
 
 Core now places 1011 first when selecting High in an eligible Apple session.
 A duplex RFB test confirms that the same connection can publish an Adaptive
-DCT frame after that change. First-frame timeout and decode failure still
-keep the fallback in effect for the rest of the session.
+DCT frame after that change. If the first image times out, Scrctl requests
+standard pixels. After the first image arrives, selecting High can offer
+1011 again. An actual decoder failure keeps the fallback in effect for the
+rest of that connection to avoid reusing an inconsistent dictionary.
+
+A real-server retest used a Core `6124d75` probe on the same Mac. One
+4112 × 2570 Apple RFB 3.889 loopback session stayed in Live Streaming while
+replaying the same 480-frame clip at High, Low, and High again. The three
+windows decoded 2,229 Adaptive DCT base rectangles, 155 ZRLE rectangles,
+and 2,039 Adaptive DCT base rectangles, respectively. The final window also
+decoded 4,051 DCT refinement rectangles with zero DCT errors. The last
+`SetEncodings` put 1011 first, and all 88 TCP samples showed the same
+sole client. This verifies a real server returning to DCT on the same
+connection through the Core API.
 
 The fresh-low video count from the earlier measurement cannot say
 whether the initial 1011 rectangle carried pixels or only tables.

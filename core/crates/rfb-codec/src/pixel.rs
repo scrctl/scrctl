@@ -150,6 +150,21 @@ pub(crate) fn fill_rect(
     format: PixelFormat,
 ) -> Result<(), DecodeError> {
     let bgra = color_to_bgra(color, format)?;
+    // Hextile backgrounds usually span one complete 16-pixel tile row.
+    if width == 16 {
+        let pattern = [bgra; 16];
+        for row in 0..height {
+            let offset = (y + row)
+                .checked_mul(stride)
+                .and_then(|value| value.checked_add(x * 4))
+                .ok_or(DecodeError::InvalidData("pixel offset overflow"))?;
+            dst.get_mut(offset..)
+                .and_then(|tail| tail.get_mut(..64))
+                .ok_or(DecodeError::InvalidData("pixel out of bounds"))?
+                .copy_from_slice(pattern.as_flattened());
+        }
+        return Ok(());
+    }
     for row in 0..height {
         let offset = (y + row)
             .checked_mul(stride)
