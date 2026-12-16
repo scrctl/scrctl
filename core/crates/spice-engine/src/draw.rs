@@ -158,7 +158,7 @@ impl Image<'_> {
     }
 }
 
-enum Brush<'a> {
+pub(super) enum Brush<'a> {
     Solid(u32),
     Pattern(Image<'a>, i32, i32),
 }
@@ -166,7 +166,7 @@ enum Brush<'a> {
 impl<'a> Brush<'a> {
     // Unlike a solid brush, a pattern carries a message-relative image
     // pointer and a signed origin. The ROP and mask follow the union.
-    fn end(b: &[u8], at: usize, id: u16) -> Result<usize> {
+    pub(super) fn end(b: &[u8], at: usize, id: u16) -> Result<usize> {
         match b.get(at) {
             Some(1) => Ok(at + 5),
             Some(2) => Ok(at + 13),
@@ -175,7 +175,12 @@ impl<'a> Brush<'a> {
         }
     }
 
-    fn decode(display: &mut super::Display, b: &'a [u8], at: usize, end: usize) -> Result<Self> {
+    pub(super) fn decode(
+        display: &mut super::Display,
+        b: &'a [u8],
+        at: usize,
+        end: usize,
+    ) -> Result<Self> {
         let value = u32_at(b, at + 1)?;
         if b[at] == 1 {
             return Ok(Self::Solid(value));
@@ -207,7 +212,7 @@ impl<'a> Brush<'a> {
         ))
     }
 
-    fn color(&self, x: u16, y: u16) -> u32 {
+    pub(super) fn color(&self, x: u16, y: u16) -> u32 {
         match self {
             Self::Solid(c) => *c,
             Self::Pattern(image, ox, oy) => {

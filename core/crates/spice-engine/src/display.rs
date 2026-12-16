@@ -234,7 +234,7 @@ impl Display {
         let (clip, p) = Clip::parse(b, 20, w, h)?;
         let clips = clip.visible(dst, w, h)?;
         if matches!(id, 310 | 311) {
-            raster::paint(f, id, b, p, dst, &clips)?;
+            raster::paint(self, surface, id, b, p, dst, &clips)?;
         } else {
             draw::paint(self, surface, id, b, p, dst, &clips)?;
         }
@@ -727,6 +727,90 @@ mod tests {
         let mut d = surface();
         d.message(311, &msg).unwrap();
         assert_eq!(blue(&d), [0, 120, 200, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn patterned_text_uses_independent_brush_origins_and_validates_both_tiles() {
+        let mut msg = base();
+        msg.extend(words(&[71, 0, 0, 2, 4]));
+        let mut body = vec![1, 0, 9];
+        glyph(&mut body, 3, 2, &[0xa0, 0x40]);
+        let tile = 71 + body.len() as u32;
+        msg.push(2);
+        msg.extend(words(&[tile, 1, 0]));
+        msg.push(2);
+        msg.extend(words(&[tile + pattern().len() as u32, 0, 1]));
+        msg.extend([8, 0, 8, 0]);
+        msg.extend(body);
+        msg.extend(pattern());
+        msg.extend(pattern());
+        let mut d = surface();
+        for len in 0..msg.len() {
+            assert!(d.message(311, &msg[..len]).is_err());
+        }
+        assert_eq!(pixels(&d), &[0; 32]);
+        d.message(311, &msg).unwrap();
+        assert_eq!(blue(&d), [3, 2, 3, 2, 1, 2, 3, 2]);
+    }
+
+    #[test]
+    fn patterned_cubic_stroke_is_curved_and_requires_control_point_triples() {
+        let mut msg = base();
+        msg.extend(words(&[43]));
+        msg.extend([0, 2]);
+        msg.extend(words(&[84, 0, 0]));
+        msg.extend([8, 0, 8, 0]);
+        msg.extend(words(&[1]));
+        msg.push(1 | 2 | 16);
+        msg.extend(words(&[4, 0, 0, 0, 16, 64, 16, 64, 0]));
+        msg.extend(pattern());
+        let mut d = surface();
+        msg[48] = 3;
+        assert!(d.message(310, &msg).is_err());
+        msg[48] = 4;
+        for len in 0..msg.len() {
+            assert!(d.message(310, &msg[..len]).is_err());
+        }
+        assert_eq!(pixels(&d), &[0; 32]);
+        d.message(310, &msg).unwrap();
+        assert_eq!(blue(&d), [1, 0, 0, 2, 0, 4, 3, 0]);
+        // Coincident controls and endpoints must terminate without painting.
+        msg[52..84].fill(0);
+        d.message(310, &msg).unwrap();
+        assert_eq!(blue(&d), [1, 0, 0, 2, 0, 4, 3, 0]);
+    }
+
+    #[test]
+    fn styled_strokes_count_clipped_pixels_and_restart_only_at_begin() {
+        let mut msg = base();
+        msg.extend(words(&[48]));
+        msg.extend([8, 2]);
+        msg.extend(words(&[40]));
+        msg.push(1);
+        msg.extend(words(&[255]));
+        msg.extend([8, 0, 8, 0]);
+        msg.extend(words(&[32, 16]));
+        msg.extend(words(&[3]));
+        msg.push(1);
+        msg.extend(words(&[2, (-16i32) as u32, 0, 16, 0]));
+        msg.push(2);
+        msg.extend(words(&[1, 64, 0]));
+        msg.push(3);
+        msg.extend(words(&[2, 0, 16, 64, 16]));
+        let mut d = surface();
+        msg[40] = 0;
+        assert!(d.message(310, &msg).is_err());
+        msg[40] = 32;
+        msg[27..31].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(d.message(310, &msg).is_err());
+        msg[27..31].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(pixels(&d), &[0; 32]);
+        d.message(310, &msg).unwrap();
+        assert_eq!(blue(&d), [255, 0, 255, 255, 255, 255, 0, 255]);
+        msg[25] |= 4;
+        let mut d = surface();
+        d.message(310, &msg).unwrap();
+        assert_eq!(blue(&d), [0, 255, 0, 0, 0, 0, 255, 0]);
     }
 
     #[test]
