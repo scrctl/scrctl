@@ -157,20 +157,32 @@ impl Proxy {
         let t = self.target.as_str();
         let req = Zeroizing::new(format!("CONNECT {t} HTTP/1.1\r\nHost: {t}\r\n\r\n"));
         tcp.write_all(req.as_bytes()).await?;
-        // The TLS peer waits for ClientHello. Never drain an unbounded proxy response.
+        // A rejected CONNECT may include an error body in the same read.
+        // Stop at the first header delimiter, including across read boundaries.
+        const MAX_HEADER: usize = 16 * 1024;
         let mut header = Vec::with_capacity(512);
         let mut buf = [0; 512];
-        while !header.ends_with(b"\r\n\r\n") {
-            let n = tcp.read(&mut buf).await?;
+        loop {
+            let limit = buf.len().min(MAX_HEADER - header.len());
+            if limit == 0 {
+                return Err(Error::Protocol);
+            }
+            let n = tcp.read(&mut buf[..limit]).await?;
             if n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            if header.len() + n > 16384 {
-                return Err(Error::Protocol);
-            }
+            let start = header.len().saturating_sub(3);
             header.extend_from_slice(&buf[..n]);
+            if let Some(i) = header[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = start + i + 4;
+                check_connect_response(&header[..end])?;
+                // On success the TLS peer must wait for our ClientHello.
+                if end != header.len() {
+                    return Err(Error::Protocol);
+                }
+                break;
+            }
         }
-        check_connect_response(&header)?;
         Ok(tcp)
     }
 }
@@ -329,6 +341,27 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_proxy_denial_before_tls() {
+        assert_proxy_denial(b"HTTP/1.1 401 Unauthorized\r\n\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn recognizes_ticket_rejection_with_inline_error_body() {
+        assert_proxy_denial(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\n\r\ninvalid ticket",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn recognizes_rejection_across_header_read_boundary() {
+        let mut response =
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\nX-Padding: ".to_vec();
+        response.resize(510, b'x');
+        response.extend_from_slice(b"\r\n\r\ninvalid ticket");
+        assert_proxy_denial(&response).await;
+    }
+
+    async fn assert_proxy_denial(response: &[u8]) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = Proxy {
             address: "127.0.0.1".into(),
@@ -339,10 +372,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut req = [0; 512];
             assert!(stream.read(&mut req).await.unwrap() > 0);
-            stream
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
-                .await
-                .unwrap();
+            stream.write_all(response).await.unwrap();
         });
         assert!(matches!(result, Err(Error::Proxy)));
     }
