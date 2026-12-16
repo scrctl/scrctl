@@ -633,7 +633,7 @@ viewer's negotiate slot. The default build remains unchanged.
   layout. The Rust adapter returned the corresponding receive and
   send SSRCs and payload type for all ten replies. A subsequent real
   720p direct session received an audio and video answer (316 and 382
-  bytes). Presentation was not verified before the local session ended.
+  bytes). The user saw the desktop before the local session ended.
   This does not establish support for Android playback, audio playback,
   HDR, other codec selections or other server versions.
 * In a separate 4K direct test before the pacing change, a new RTP gap
@@ -644,7 +644,29 @@ viewer's negotiate slot. The default build remains unchanged.
   matching outbound packet trace was collected for that interval.
   The probe now keeps one pending request until the next permitted
   transmission even during silence. The timing regression checks the
-  184/249/250 ms boundaries. Live post-change recovery remains to be timed.
+  184/249/250 ms boundaries.
+* A ROCK5 running Android 16 ran the CI-built ARM64 adapter against
+  the same offline macOS peer. The three single-strip and three
+  four-strip trials all matched the expected SSRCs and payload type.
+  This exercises the message exchange only. Android live transport,
+  rendering and input were not tested.
+* For the LAN retest the full macOS development GUI (4055995) used
+  the Rust negotiator and the updated probe (9a9dce1). Each 30-second
+  SDR animation was sampled for about 24 seconds at the client. Count
+  only increasing, checksum-valid numbers in the center marker. Missing
+  samples can lengthen intervals. These counts do not measure latency
+  or the total number of frames transmitted by the server.
+  The 720p view-only trial produced 1,120 distinct numbers in 23.63 s
+  (47.35/s, median 17 ms, p95 35 ms, longest 106 ms).
+  Six 4K trials on one connection produced 49.35–51.42 changes/s.
+  Two initial control suspensions were logged as inactive. The last
+  four trials remained foreground with control enabled (p95 34–37 ms,
+  longest interval 121 ms). Between re-enabling control and disconnect,
+  two strip interruptions and one RTP gap reached presentation in
+  81, 75 and 62 ms respectively. The 75 ms event followed the last
+  sampling window. The 250 ms repeat-loss case did not occur live.
+  Control state was observed without repeating the input target test.
+  The server returned to its built-in display after both disconnects.
 
 ## Optional XDB GUI bindings
 
