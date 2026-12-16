@@ -536,7 +536,17 @@ In another isolated guest, the same Mac client sent 33,554,432 bytes
 in 16,896 packets, verified byte for byte. Cancelling a 64 MiB upload
 delivered CANCELLED after 17,933,664 bytes. A third file of 4,099 bytes
 passed validation in the same session. The receiver validated in memory,
-so this does not check filesystem cleanup in the Windows guest agent.
+so it measured protocol delivery only.
+
+On 2026-12-16, macOS CI build 454 opened a saved PVE connection to a
+Windows 11 QXL guest. The tester started a 512 MiB sparse file upload
+and chose Cancel Upload while the transfer was active. A guest-side
+poll observed the desktop file appear and disappear about three seconds
+apart without manual deletion. Its reported length stayed at zero while
+open, so this run cannot quantify the bytes written before cancellation.
+A subsequent 19-byte upload in the same session matched the source SHA-256.
+After removing that verified file, no test files remained on the guest
+desktop or in Downloads. This covers the tested Windows agent only.
 
 A TLS test server offering 1920x1080 H.264 confirmed VideoToolbox hardware
 decoding in macOS build 452. On a Xiaomi 13 Ultra, the Android Core client
@@ -550,6 +560,6 @@ or encoder selection by a production PVE host.
 - Check mobile window following, direct PVE login on mobile and
   reconnect after expiry on a live PVE server. The one-retry rule has GUI unit tests.
 - Track SSH, drag and clipboard file workflows in the [file transfer roadmap](../docs/ROADMAP.md).
-- Check audible output on mobile and guest-specific partial file cleanup.
+- Check audible output on mobile and partial file cleanup with other guest agents.
 - Check production SPICE encoder selection, end-to-end video latency,
   Android GUI presentation and additional Android codec implementations.
