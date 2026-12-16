@@ -3,15 +3,16 @@
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_INPUT (16u * 1024u * 1024u)
-#define MAX_OUTPUT (64u * 1024u * 1024u)
-#define MAX_PARAMETER 65536u
-#define BAD_INPUT (-10001)
-#define ALLOCATION_FAILED (-10002)
-#define BAD_FRAME (-10003)
+#define SAV_MAX_INPUT (16u * 1024u * 1024u)
+#define SAV_MAX_OUTPUT (64u * 1024u * 1024u)
+#define SAV_MAX_PARAMETER 65536u
+#define SAV_BAD_INPUT (-10001)
+#define SAV_ALLOCATION_FAILED (-10002)
+#define SAV_BAD_FRAME (-10003)
 
 typedef struct {
   VTDecompressionSessionRef session;
@@ -68,14 +69,14 @@ static void callback(void *ref, void *source, OSStatus status,
       CVPixelBufferGetHeight(pb) != d->height ||
       CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) !=
           kCVReturnSuccess) {
-    d->error = BAD_FRAME;
+    d->error = SAV_BAD_FRAME;
     return;
   }
   size_t row = (size_t)d->width * 4, size = row * d->height;
   size_t stride = CVPixelBufferGetBytesPerRow(pb);
   uint8_t *base = CVPixelBufferGetBaseAddress(pb);
-  if (!base || stride < row || size > MAX_OUTPUT || size > d->output_capacity) {
-    d->error = BAD_FRAME;
+  if (!base || stride < row || size > SAV_MAX_OUTPUT || size > d->output_capacity) {
+    d->error = SAV_BAD_FRAME;
     goto unlock;
   }
   for (size_t y = 0; y < d->height; y++) {
@@ -90,19 +91,21 @@ unlock:
 
 static int set_parameter(uint8_t **dest, size_t *destlen, const uint8_t *data,
                          size_t len) {
-  if (!len || len > MAX_PARAMETER)
-    return BAD_INPUT;
+  if (!len || len > SAV_MAX_PARAMETER)
+    return SAV_BAD_INPUT;
   if (*destlen == len && *dest && !memcmp(*dest, data, len))
     return 0;
   uint8_t *p = malloc(len);
   if (!p)
-    return ALLOCATION_FAILED;
+    return SAV_ALLOCATION_FAILED;
   memcpy(p, data, len);
   free(*dest);
   *dest = p;
   *destlen = len;
   return 1;
 }
+int sav_is_hardware(const void *ptr);
+
 static int make_session(Decoder *d) {
   const uint8_t *sets[] = {d->sps, d->pps};
   size_t lengths[] = {d->sps_len, d->pps_len};
@@ -113,14 +116,14 @@ static int make_session(Decoder *d) {
   CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(d->format);
   if (dims.width != d->width || dims.height != d->height) {
     reset_session(d);
-    return BAD_FRAME;
+    return SAV_BAD_FRAME;
   }
   int32_t pixel = kCVPixelFormatType_32BGRA;
   CFNumberRef n =
       CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixel);
   if (!n) {
     reset_session(d);
-    return ALLOCATION_FAILED;
+    return SAV_ALLOCATION_FAILED;
   }
   const void *keys[] = {kCVPixelBufferPixelFormatTypeKey};
   const void *values[] = {n};
@@ -130,17 +133,32 @@ static int make_session(Decoder *d) {
   CFRelease(n);
   if (!attrs) {
     reset_session(d);
-    return ALLOCATION_FAILED;
+    return SAV_ALLOCATION_FAILED;
   }
   VTDecompressionOutputCallbackRecord record = {callback, d};
-  /* VideoToolbox enables hardware decoding by default, with software fallback.
-   */
-  s = VTDecompressionSessionCreate(kCFAllocatorDefault, d->format, NULL, attrs,
+  // Enable, rather than require, acceleration so a busy decoder can fall back.
+  CFDictionaryRef spec = NULL;
+  if (__builtin_available(macOS 10.9, iOS 17.0, tvOS 17.0, visionOS 1.0, *)) {
+    const void *key = kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder;
+    const void *enabled = kCFBooleanTrue;
+    spec = CFDictionaryCreate(kCFAllocatorDefault, &key, &enabled, 1,
+                              &kCFTypeDictionaryKeyCallBacks,
+                              &kCFTypeDictionaryValueCallBacks);
+  }
+  s = VTDecompressionSessionCreate(kCFAllocatorDefault, d->format, spec, attrs,
                                    &record, &d->session);
+  if (spec)
+    CFRelease(spec);
   CFRelease(attrs);
   if (s) {
     reset_session(d);
     return s;
+  }
+  if (getenv("SCRCTL_SPICE_VIDEO_TRACE")) {
+    int hw = sav_is_hardware(d);
+    fprintf(stderr, "SPICE H264 %ux%u VideoToolbox hardware=%s\n",
+            (unsigned)d->width, (unsigned)d->height,
+            hw < 0 ? "unknown" : (hw ? "yes" : "no"));
   }
   return 0;
 }
@@ -164,10 +182,10 @@ int sav_decode(void *ptr, const uint8_t *data, size_t len, uint16_t width,
                uint16_t height, uint8_t *out, size_t capacity, size_t *outlen) {
   Decoder *d = ptr;
   *outlen = 0;
-  if (!d || !data || !out || !len || len > MAX_INPUT || !width || !height ||
-      (size_t)width * height * 4 > MAX_OUTPUT ||
+  if (!d || !data || !out || !len || len > SAV_MAX_INPUT || !width || !height ||
+      (size_t)width * height * 4 > SAV_MAX_OUTPUT ||
       capacity < (size_t)width * height * 4)
-    return BAD_INPUT;
+    return SAV_BAD_INPUT;
   if (d->width != width || d->height != height) {
     reset_session(d);
     d->width = width;
@@ -175,10 +193,10 @@ int sav_decode(void *ptr, const uint8_t *data, size_t len, uint16_t width,
   }
   size_t prefix = 0, pos = start_code(data, len, 0, &prefix);
   if (pos != 0)
-    return BAD_INPUT;
+    return SAV_BAD_INPUT;
   uint8_t *avcc = malloc(len * 2);
   if (!avcc)
-    return ALLOCATION_FAILED;
+    return SAV_ALLOCATION_FAILED;
   size_t used = 0;
   int has_slice = 0, result = 0;
   while (pos < len) {
@@ -189,7 +207,7 @@ int sav_decode(void *ptr, const uint8_t *data, size_t len, uint16_t width,
       end--;
     size_t n = end - begin;
     if (!n || n > UINT32_MAX || used + 4 + n > len * 2) {
-      result = BAD_INPUT;
+      result = SAV_BAD_INPUT;
       goto done;
     }
     unsigned type = data[begin] & 31;
@@ -217,7 +235,7 @@ int sav_decode(void *ptr, const uint8_t *data, size_t len, uint16_t width,
   if (!has_slice)
     goto done;
   if (!d->sps || !d->pps) {
-    result = BAD_INPUT;
+    result = SAV_BAD_INPUT;
     goto done;
   }
   if (!d->session && (result = make_session(d)))

@@ -111,6 +111,8 @@ server accepts codec preferences. The server still selects the encoder.
 VideoToolbox consumes Annex B access units, retaining reference pictures
 even for hidden frames. Each display channel permits up to four H.264
 sessions. Actual hardware use depends on the device and bitstream.
+Set `SCRCTL_SPICE_VIDEO_TRACE=1` to report the selected VideoToolbox
+hardware status (yes, no or unknown) and size once per decoder session.
 The decoded BGRA frame still passes through host memory. Unscaled video
 copies only visible row spans. There is no audio/video clock synchronization.
 
