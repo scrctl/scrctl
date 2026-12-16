@@ -163,6 +163,8 @@ pub struct OvpnConfig {
     pub auth: AuthDigest,
     /// `remote-cert-tls` requirement, when configured.
     pub remote_cert_tls: Option<RemoteCertTls>,
+    /// Exact common name from verify-x509-name NAME name.
+    pub server_common_name: Option<String>,
     /// Inner tunnel MTU.
     pub tun_mtu: u16,
     /// Global `key-direction`, if any.
@@ -312,6 +314,7 @@ struct Builder {
     cipher: Option<String>,
     auth: AuthDigest,
     remote_cert_tls: Option<RemoteCertTls>,
+    server_common_name: Option<String>,
     tun_mtu: u16,
     warnings: Vec<String>,
 }
@@ -507,9 +510,11 @@ fn apply_directive(
                 Some(proto) => Some(parse_proto(proto)?),
                 None => None,
             };
-            if builder.remotes.iter().any(|remote| {
-                remote.host == *host && remote.port == port && remote.proto == proto
-            }) {
+            if builder
+                .remotes
+                .iter()
+                .any(|remote| remote.host == *host && remote.port == port && remote.proto == proto)
+            {
                 builder.warn("duplicate remote ignored".to_string());
             } else {
                 if !builder.remotes.is_empty() {
@@ -611,8 +616,7 @@ fn apply_directive(
         "link-mtu" | "tun-mtu-extra" | "mssfix" => {}
         "comp-lzo" | "compress" => {
             return Err(ConfigError::Unsupported(
-                "compression is not supported; disable comp-lzo/compress on the server"
-                    .to_string(),
+                "compression is not supported; disable comp-lzo/compress on the server".to_string(),
             ));
         }
         "allow-compression" => {
@@ -632,14 +636,23 @@ fn apply_directive(
                 "proxy options are not supported".to_string(),
             ));
         }
-        "verify-x509-name" => builder.warn(
-            "verify-x509-name is ignored; the server certificate chain is verified but its name is not",
-        ),
+        "verify-x509-name" => match words {
+            [name, mode]
+                if mode == "name" && !name.is_empty() && builder.server_common_name.is_none() =>
+            {
+                builder.server_common_name = Some(name.clone());
+            }
+            _ => {
+                return Err(ConfigError::Unsupported(
+                    "expected a single verify-x509-name NAME name".into(),
+                ));
+            }
+        },
         "ns-cert-type" => builder.warn("ns-cert-type is ignored"),
         "tls-version-min" | "tls-version-max" | "tls-cipher" | "tls-ciphersuites"
-        | "tls-groups" | "tls-cert-profile" => {
-            builder.warn(format!("{directive} is ignored; rustls chooses TLS parameters"))
-        }
+        | "tls-groups" | "tls-cert-profile" => builder.warn(format!(
+            "{directive} is ignored; rustls chooses TLS parameters"
+        )),
         "crl-verify" => builder.warn("crl-verify is ignored; revocation checking is not supported"),
         "verb" => {
             if value.parse::<u8>().is_err() {
@@ -664,18 +677,54 @@ fn apply_directive(
                 "ignored {directive}: configuration scripts are never executed"
             ));
         }
-        "user" | "group" | "chroot" | "daemon" | "log" | "log-append" | "writepid" | "cd"
-        | "management" | "management-client" | "management-hold" | "management-signal"
-        | "management-forget-disconnect" | "management-up-down" | "management-log-cache"
+        "user"
+        | "group"
+        | "chroot"
+        | "daemon"
+        | "log"
+        | "log-append"
+        | "writepid"
+        | "cd"
+        | "management"
+        | "management-client"
+        | "management-hold"
+        | "management-signal"
+        | "management-forget-disconnect"
+        | "management-up-down"
+        | "management-log-cache"
         | "management-query-passwords" => {
-            builder.warn(format!("ignored {directive}: not applicable to an in-process client"));
+            builder.warn(format!(
+                "ignored {directive}: not applicable to an in-process client"
+            ));
         }
-        "nobind" | "persist-key" | "persist-tun" | "resolv-retry" | "connect-retry"
-        | "connect-retry-max" | "connect-timeout" | "hand-window" | "reneg-sec"
-        | "explicit-exit-notify" | "ping" | "ping-restart" | "ping-exit" | "inactive"
-        | "mute" | "mute-replay-warnings" | "sndbuf" | "rcvbuf" | "fast-io" | "float"
-        | "auth-nocache" | "single-session" | "tls-exit" | "setenv" | "setenv-safe"
-        | "port" | "lport" | "remote-random-hostname" => {}
+        "nobind"
+        | "persist-key"
+        | "persist-tun"
+        | "resolv-retry"
+        | "connect-retry"
+        | "connect-retry-max"
+        | "connect-timeout"
+        | "hand-window"
+        | "reneg-sec"
+        | "explicit-exit-notify"
+        | "ping"
+        | "ping-restart"
+        | "ping-exit"
+        | "inactive"
+        | "mute"
+        | "mute-replay-warnings"
+        | "sndbuf"
+        | "rcvbuf"
+        | "fast-io"
+        | "float"
+        | "auth-nocache"
+        | "single-session"
+        | "tls-exit"
+        | "setenv"
+        | "setenv-safe"
+        | "port"
+        | "lport"
+        | "remote-random-hostname" => {}
         "connection" => {
             return Err(ConfigError::Unsupported(
                 "<connection> blocks are not supported; use a single remote".to_string(),
@@ -823,6 +872,7 @@ fn finish(mut builder: Builder, base: Option<PathBuf>) -> Result<OvpnConfig, Con
         cipher,
         auth: builder.auth,
         remote_cert_tls: builder.remote_cert_tls,
+        server_common_name: builder.server_common_name,
         tun_mtu: builder.tun_mtu,
         key_direction: builder.key_direction,
         warnings: builder.warnings,

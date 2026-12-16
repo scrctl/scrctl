@@ -4,8 +4,7 @@
 //! verifies the chain and, with `remote-cert-tls server`, the server EKU. This
 //! module mirrors that: the chain is validated against the profile's CA, the
 //! server EKU is always required, and the host name is deliberately not
-//! checked. `verify-x509-name` is therefore reported as unsupported by the
-//! parser.
+//! checked. An explicit verify-x509-name in name mode requires an exact CN.
 
 use std::io::{BufReader, Read as _, Write as _};
 use std::sync::Arc;
@@ -44,7 +43,11 @@ pub(crate) fn build_client_config(
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let algorithms = provider.signature_verification_algorithms;
-    let verifier = Arc::new(OpenVpnServerVerifier { roots, algorithms });
+    let verifier = Arc::new(OpenVpnServerVerifier {
+        roots,
+        algorithms,
+        common_name: profile.server_common_name.clone(),
+    });
 
     // `remote-cert-tls server` is the supported profile. The chain helper
     // always requires serverAuth EKU, which is what that option requests.
@@ -78,6 +81,7 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TunnelError> 
 #[derive(Debug)]
 struct OpenVpnServerVerifier {
     roots: RootCertStore,
+    common_name: Option<String>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -98,6 +102,29 @@ impl ServerCertVerifier for OpenVpnServerVerifier {
             now,
             self.algorithms.all,
         )?;
+        if let Some(expected) = &self.common_name {
+            use x509_cert::{
+                Certificate,
+                der::{Decode, Tag, Tagged},
+            };
+            let mismatch =
+                || rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName);
+            let cert = Certificate::from_der(end_entity.as_ref()).map_err(|_| mismatch())?;
+            let mut names = cert
+                .tbs_certificate
+                .subject
+                .0
+                .iter()
+                .flat_map(|rdn| rdn.0.iter())
+                .filter(|attr| attr.oid.to_string() == "2.5.4.3");
+            let name = &names.next().ok_or_else(mismatch)?.value;
+            if names.next().is_some()
+                || !matches!(name.tag(), Tag::Utf8String | Tag::PrintableString)
+                || name.value() != expected.as_bytes()
+            {
+                return Err(mismatch());
+            }
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -331,6 +358,28 @@ mod tests {
         pump(&mut client, &mut server).unwrap();
         let reply = client.take_plaintext().unwrap();
         assert!(reply.starts_with(b"PUSH_REPLY,"));
+    }
+
+    #[test]
+    fn explicit_common_name_must_match_exactly() {
+        for expected in ["vpn.test", "vpn", "other.test"] {
+            let mut profile = profile(CA);
+            profile.server_common_name = Some(expected.into());
+            let config = build_client_config(&profile, &profile.load_material().unwrap()).unwrap();
+            let mut client = TlsSession::new(config, "203.0.113.7").unwrap();
+            let mut server = ServerConnection::new(server_config()).unwrap();
+            let mut accepted = false;
+            for _ in 0..32 {
+                if pump(&mut client, &mut server).is_err() {
+                    break;
+                }
+                if !client.is_handshaking() && !server.is_handshaking() {
+                    accepted = true;
+                    break;
+                }
+            }
+            assert_eq!(accepted, expected == "vpn.test");
+        }
     }
 
     #[test]

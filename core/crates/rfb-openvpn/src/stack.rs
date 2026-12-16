@@ -634,14 +634,13 @@ mod tests {
                 server.feed(packet);
             }
             server.poll(now);
-            if !echoed {
-                if let Ok(Ok(n)) =
+            if !echoed
+                && let Ok(Ok(n)) =
                     tokio::time::timeout(Duration::from_millis(1), b.recv(&mut buf)).await
-                {
-                    assert_eq!(&buf[..n], b"openvpn inner udp");
-                    b.send(&buf[..n]).await.unwrap();
-                    echoed = true;
-                }
+            {
+                assert_eq!(&buf[..n], b"openvpn inner udp");
+                b.send(&buf[..n]).await.unwrap();
+                echoed = true;
             }
             server.poll(now);
             let mut packets = Vec::new();
