@@ -14,6 +14,10 @@ use rfb_engine::session::{
 };
 
 mod frame_pixels;
+#[cfg(feature = "mac-hp")]
+mod high_performance;
+#[cfg(feature = "mac-hp")]
+pub use high_performance::{HpEvent, HpSession};
 mod tunnel;
 pub use tunnel::{
     NetworkCapability, NetworkRoute, NetworkTunnelKind, TunnelSpec, network_tunnel_capabilities,

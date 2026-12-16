@@ -17,33 +17,22 @@ pub fn write_blob(sink: &mut impl Write, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// One pending PLI across a burst. A second loss after a successful
-/// refresh may still be inside the previous 250 ms pacing interval.
-struct PictureLossPacer {
-    next: Instant,
-    pending: bool,
-}
-
-impl PictureLossPacer {
-    fn new(now: Instant) -> Self {
-        Self {
-            next: now,
-            pending: false,
+use input::{Input, PictureLossPacer, read_event};
+use tokio::sync::mpsc;
+pub fn listen(
+    mut source: impl Read + Send + 'static,
+    control: Option<(u16, u16)>,
+) -> mpsc::Receiver<Input> {
+    let (tx, rx) = mpsc::channel(64);
+    // An OS thread keeps partial reads intact across tokio::select! cancellation.
+    std::thread::spawn(move || {
+        while let Some(event) = read_event(&mut source, control) {
+            if tx.blocking_send(event).is_err() {
+                break;
+            }
         }
-    }
-
-    fn request(&mut self) {
-        self.pending = true;
-    }
-
-    fn take_due(&mut self, now: Instant) -> bool {
-        if !self.pending || now < self.next {
-            return false;
-        }
-        self.pending = false;
-        self.next = now + Duration::from_millis(250);
-        true
-    }
+    });
+    rx
 }
 
 // Only the bundled Mac launcher writes this private pipe. Never accept
@@ -150,12 +139,12 @@ pub async fn forward<S>(
     let mut held = input::Held::default();
     let mut pacing = PictureLossPacer::new(Instant::now());
     let mut commands = if canvas {
-        Some(input::listen(std::io::stdin(), interactive))
+        Some(listen(std::io::stdin(), interactive))
     } else if playback && feedback_pipe.is_some() {
         decoder
             .as_mut()
             .and_then(|d| d.stdout.take())
-            .map(|source| input::listen(source, None))
+            .map(|source| listen(source, None))
     } else {
         None
     };

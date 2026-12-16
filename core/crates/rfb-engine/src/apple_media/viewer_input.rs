@@ -1,9 +1,10 @@
 //! Input for the explicitly interactive, authenticated viewer. Eight-byte
-//! headers with bounded UTF-8 text on the launcher's private stdin after the account handshake.
-use rfb_engine::apple_input::keysym_to_apple_keycode;
-use rfb_engine::session::{Session, SessionError};
+//! headers with bounded UTF-8 text for one session.
+use crate::apple_input::keysym_to_apple_keycode;
+use crate::session::{Session, SessionError};
 use std::io::Read;
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Debug, PartialEq)]
 pub enum Input {
@@ -70,11 +71,17 @@ fn parse(record: [u8; 8], width: u16, height: u16) -> Option<Input> {
     }
 }
 
-// Private pipe protocol. Generation zero disables sharing. Nonzero
+// Session input record. Generation zero disables sharing. Nonzero
 // generations are issued only by a foreground controlling window.
 pub const MAX_TEXT: usize = 4088;
 
-fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Input> {
+/// Accept exactly one complete input record. Never borrow bytes from another event.
+pub fn parse_record(mut data: &[u8], size: (u16, u16)) -> Option<Input> {
+    let event = read_event(&mut data, Some(size))?;
+    data.is_empty().then_some(event)
+}
+
+pub fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Input> {
     let mut record = [0; 8];
     source.read_exact(&mut record).ok()?;
     let Some((width, height)) = control else {
@@ -107,22 +114,6 @@ fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Inp
         });
     }
     parse(record, width, height)
-}
-
-pub fn listen(
-    mut source: impl Read + Send + 'static,
-    control: Option<(u16, u16)>,
-) -> mpsc::Receiver<Input> {
-    let (tx, rx) = mpsc::channel(64);
-    // An OS thread keeps partial reads intact across tokio::select! cancellation.
-    std::thread::spawn(move || {
-        while let Some(event) = read_event(&mut source, control) {
-            if tx.blocking_send(event).is_err() {
-                break;
-            }
-        }
-    });
-    rx
 }
 
 #[derive(Default)]
@@ -203,9 +194,48 @@ impl Held {
     }
 }
 
+/// One pending PLI across a burst. A second loss after a successful
+/// refresh may still be inside the previous 250 ms pacing interval.
+pub struct PictureLossPacer {
+    pub next: Instant,
+    pub pending: bool,
+}
+
+impl PictureLossPacer {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            pending: false,
+        }
+    }
+
+    pub fn request(&mut self) {
+        self.pending = true;
+    }
+
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        if !self.pending || now < self.next {
+            return false;
+        }
+        self.pending = false;
+        self.next = now + Duration::from_millis(250);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_partial_or_concatenated_records() {
+        let size = (1280, 720);
+        assert!(parse_record(&[3, 0, 0], size).is_none());
+        assert!(parse_record(&[3, 0, 0, 0, 0, 0, 0, 0, 0], size).is_none());
+        assert_eq!(
+            parse_record(&[3, 0, 0, 0, 0, 0, 0, 0], size),
+            Some(Input::Release)
+        );
+    }
     #[test]
     fn clipboard_requires_control_and_a_complete_bounded_utf8_record() {
         let text = "文本🍎";
@@ -264,9 +294,9 @@ mod tests {
     #[test]
     fn feedback_only_pipe_never_delivers_input() {
         let data = [[4, 0, 0, 0, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0, 0, 0]].concat();
-        let mut rx = listen(std::io::Cursor::new(data), None);
-        assert_eq!(rx.blocking_recv(), Some(Input::PictureLoss));
-        assert_eq!(rx.blocking_recv(), None);
+        let mut source = data.as_slice();
+        assert_eq!(read_event(&mut source, None), Some(Input::PictureLoss));
+        assert_eq!(read_event(&mut source, None), None);
         assert_eq!(parse([4, 1, 0, 0, 0, 0, 0, 0], 0, 0), None);
     }
 

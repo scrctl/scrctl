@@ -1,0 +1,193 @@
+//! A single opt-in LAN SDR session. Callers own the decoder and UI.
+//! Neither connection setup nor the steady-state loop needs a separate executable.
+use super::{
+    AppleMediaStartup, AppleVideoStream, AuthenticatedVideoPacket,
+    sdr::{Layout, SdrSession},
+    viewer_input::{Held, Input, MAX_TEXT, PictureLossPacer},
+};
+use crate::handshake::MacSessionChoice;
+use crate::session::{Event, SessionConfig};
+use rfb_proto::apple_display::{DisplayMode, SingleSdrDisplay};
+use rfb_proto::apple_media::MediaControl;
+use std::net::Ipv4Addr;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, timeout};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub enum Output {
+    Ready {
+        ssrc: u32,
+        payload: u8,
+        tiled: bool,
+    },
+    Video(Vec<u8>),
+    Clipboard {
+        generation: u32,
+        text: Option<String>,
+    },
+}
+
+pub fn target(host: &str, size: &str) -> Result<(Ipv4Addr, u16, u16)> {
+    let addr: Ipv4Addr = host.parse()?;
+    if !addr.is_private() {
+        return Err("expected private IPv4 address".into());
+    }
+    match size {
+        "720p" => Ok((addr, 1280, 720)),
+        "1080p" => Ok((addr, 1920, 1080)),
+        "4k" => Ok((addr, 3840, 2160)),
+        _ => Err("unsupported display size".into()),
+    }
+}
+
+async fn connect(
+    addr: Ipv4Addr,
+    (width, height): (u16, u16),
+    username: String,
+    password: String,
+) -> Result<SdrSession<super::AppleMediaSockets>> {
+    let mut config = SessionConfig::new(addr.to_string(), 5900);
+    config.apple_session = true;
+    config.username = Some(username);
+    config.password = Some(password);
+    config.mac_session_choice = Some(MacSessionChoice::Personal);
+    let startup = timeout(
+        Duration::from_secs(90),
+        AppleMediaStartup::connect_encrypted(config),
+    )
+    .await??;
+    if !startup.supports_virtual_display_media() || !startup.session.has_input_encryption() {
+        startup.session.disconnect().await;
+        return Err("encrypted display session unavailable".into());
+    }
+    startup
+        .request_virtual_display(&SingleSdrDisplay {
+            modes: &[DisplayMode {
+                width,
+                height,
+                hidpi: false,
+            }],
+            dynamic_resolution: false,
+        })
+        .await?;
+    let ready = timeout(Duration::from_secs(15), startup.prepare())
+        .await?
+        .map_err(|e| format!("media startup: {e:?}"))?;
+    let tiled = width == 3840;
+    let layout = if tiled {
+        Layout::FourStrips
+    } else {
+        Layout::Single
+    };
+    let configured = timeout(Duration::from_secs(10), ready.negotiate_sdr(layout))
+        .await?
+        .map_err(|e| format!("configuration: {e:?}"))?;
+
+    Ok(configured)
+}
+
+/// Cancellation has priority even during setup, congestion or a stalled control channel.
+/// Dropping the one-shot sender also cancels the session.
+pub async fn run(
+    addr: Ipv4Addr,
+    size: (u16, u16),
+    username: String,
+    password: String,
+    mut commands: mpsc::Receiver<Input>,
+    output: mpsc::Sender<Output>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<()> {
+    let configured = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(()),
+        ready = connect(addr,size,username,password) => ready?,
+    };
+    let SdrSession {
+        connection: conn,
+        video,
+        receiver,
+        mut feedback,
+    } = configured;
+    let tiled = size.0 == 3840;
+    let mut held = Held::default();
+    let mut control = conn.control;
+    let mut pacing = PictureLossPacer::new(Instant::now());
+    let pump = async {
+        let mut stream = if tiled {
+            AppleVideoStream::udp_tiles(conn.sockets.video, receiver, 4)?
+        } else {
+            AppleVideoStream::new(conn.sockets.video, receiver, Duration::from_millis(12))
+        };
+        output
+            .send(Output::Ready {
+                ssrc: video.remote_ssrc,
+                payload: video.payload_type,
+                tiled,
+            })
+            .await
+            .map_err(|_| "closed")?;
+        loop {
+            if pacing.take_due(Instant::now()) {
+                let packet = feedback.picture_loss().ok_or("feedback exhausted")?;
+                timeout(Duration::from_millis(250), stream.send_feedback(&packet)).await??;
+            }
+            let message = tokio::select! {
+                _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
+                packet=stream.recv()=>match packet? {
+                    AuthenticatedVideoPacket::Rtp(bytes)=> Output::Video(bytes.to_vec()),
+                    AuthenticatedVideoPacket::Rtcp(_)=>continue,
+                },
+                input=commands.recv()=> {
+                    match input {
+                        None=>break,
+                        Some(Input::PictureLoss)=>pacing.request(),
+                        Some(event)=>held.send(&conn.session,event).await?,
+                    }
+                    continue;
+                }
+                body=control.recv()=> {
+                    if matches!(MediaControl::parse(&body?),Some(MediaControl::Error{..})){break}
+                    continue;
+                }
+                event=conn.session.next_event()=>match event {
+                    None | Some(Event::Disconnected{..}) => break,
+                    Some(Event::Clipboard{text}) if held.sharing!=0 && !text.is_empty() && text.len()<=MAX_TEXT && !text.contains('\0') =>
+                        Output::Clipboard{generation:held.sharing,text:Some(text)},
+                    Some(Event::ClipboardRequest) if held.sharing!=0 =>
+                        Output::Clipboard{generation:held.sharing,text:None},
+                    _=>continue,
+                }
+            };
+            if output.send(message).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let result = tokio::select! {biased; _=&mut stop=>Ok(()),result=pump=>result};
+    let _ = timeout(Duration::from_millis(500), held.release(&conn.session)).await;
+    conn.session.disconnect().await;
+    result
+}
+
+#[test]
+fn accepts_only_gui_lan_targets_and_supported_modes() {
+    for host in ["127.0.0.1", "203.0.113.1", "name.local", "user@10.0.0.1"] {
+        assert!(target(host, "4k").is_err());
+    }
+    for size in ["4k-udp", "--ssh-playback", "local", ""] {
+        assert!(target("10.0.0.1", size).is_err());
+    }
+    for (size, width, height) in [
+        ("720p", 1280, 720),
+        ("1080p", 1920, 1080),
+        ("4k", 3840, 2160),
+    ] {
+        assert_eq!(
+            target("10.0.0.1", size).unwrap(),
+            (Ipv4Addr::new(10, 0, 0, 1), width, height)
+        );
+    }
+}

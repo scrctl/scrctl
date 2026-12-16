@@ -11,6 +11,8 @@ on:
       - 'core/crates/rfb-engine/examples/apple_media_probe/**'
       - 'core/crates/rfb-engine/examples/portable_negotiate.rs'
       - 'core/crates/rfb-engine/Cargo.toml'
+      - 'core/crates/rfb-ffi/src/high_performance.rs'
+      - 'core/crates/rfb-ffi/Cargo.toml'
       - 'core/Cargo.lock'
 
 permissions:
@@ -34,6 +36,11 @@ jobs:
       - name: Check optional media code
         working-directory: core
         run: cargo clippy --locked -p rfb-engine --features portable-media --lib --bins --examples --tests -- -D warnings
+      - name: Verify in-process HP API and cancellation
+        working-directory: core
+        run: |
+          cargo clippy --locked -p rfb-ffi --features mac-hp --all-targets -- -D warnings
+          cargo test --locked -p rfb-ffi --features mac-hp --lib
       - name: Check sessions and media transport
         working-directory: core
         run: cargo test --locked -p rfb-engine -p rfb-proto --features portable-media --lib --bins --examples --tests

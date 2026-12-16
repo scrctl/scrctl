@@ -2,9 +2,8 @@
 //! By default it stops at the port notification. The media
 //! configuration contains fresh SRTP secrets. Only send it over loopback,
 //! verified SSH, or an explicitly selected encrypted LAN account session.
-#[path = "../src/bin/scrctl-hp/input.rs"]
-mod input;
-#[path = "../src/bin/scrctl-hp/receiver.rs"]
+use rfb_engine::apple_media::viewer_input as input;
+#[path = "apple_media_probe/receiver.rs"]
 mod receiver;
 use receiver::read_account;
 #[cfg(not(feature = "portable-media"))]

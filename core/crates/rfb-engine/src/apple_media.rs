@@ -16,6 +16,9 @@ pub(crate) mod record;
 pub mod sdr;
 mod srtp;
 mod video;
+#[cfg(feature = "portable-media")]
+pub mod viewer;
+pub mod viewer_input;
 
 pub use srtp::{AppleVideoReceiver, AuthenticatedVideoPacket, VideoFeedback};
 pub use video::AppleVideoStream;

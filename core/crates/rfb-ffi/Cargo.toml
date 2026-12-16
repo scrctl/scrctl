@@ -11,6 +11,7 @@ repository.workspace = true
 crate-type = ["cdylib", "staticlib", "lib"]
 
 [features]
+mac-hp = ["rfb-engine/portable-media"]
 xdb = ["dep:xdb-engine"]
 
 [dependencies]
