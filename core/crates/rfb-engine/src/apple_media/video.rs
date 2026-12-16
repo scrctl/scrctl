@@ -15,6 +15,7 @@ const WINDOW: u16 = 64;
 pub struct AppleVideoStream {
     socket: Input,
     tiled: bool,
+    tiles: Option<Box<TileOrder>>,
     receiver: AppleVideoReceiver,
     order: Reorder,
     buffer: Vec<u8>,
@@ -61,8 +62,8 @@ impl AppleVideoStream {
         Self::with_input(Input::Udp(socket), receiver, max_wait)
     }
 
-    /// Multiple sources use independent sequence spaces. Preserve arrival
-    /// order and let the HEVC assembler invalidate broken dependencies.
+    /// Repair short per-source gaps without interleaving the fragments of
+    /// different strips. Unresolved gaps stay visible to the HEVC assembler.
     pub fn udp_tiles(
         socket: UdpSocket,
         mut receiver: AppleVideoReceiver,
@@ -74,6 +75,7 @@ impl AppleVideoStream {
         receiver.set_tile_count(count);
         let mut stream = Self::new(socket, receiver, Duration::ZERO);
         stream.tiled = true;
+        stream.tiles = Some(Box::default());
         Ok(stream)
     }
 
@@ -110,6 +112,7 @@ impl AppleVideoStream {
         Self {
             socket,
             tiled: false,
+            tiles: None,
             receiver,
             order: Reorder {
                 next: None,
@@ -140,12 +143,21 @@ impl AppleVideoStream {
     /// the receive buffer, copying only when a packet has to wait for a gap.
     pub async fn recv(&mut self) -> io::Result<AuthenticatedVideoPacket<'_>> {
         loop {
-            if let Some(packet) = self.order.take_ready(Instant::now()) {
+            let now = Instant::now();
+            let ready = match self.tiles.as_mut() {
+                Some(tiles) => tiles.take_ready(now),
+                None => self.order.take_ready(now),
+            };
+            if let Some(packet) = ready {
                 self.buffer[..packet.len()].copy_from_slice(&packet);
                 return Ok(AuthenticatedVideoPacket::Rtp(&self.buffer[..packet.len()]));
             }
             let receive = self.socket.recv(&mut self.buffer);
-            let size = match self.order.deadline() {
+            let deadline = match self.tiles.as_ref() {
+                Some(tiles) => tiles.deadline(),
+                None => self.order.deadline(),
+            };
+            let size = match deadline {
                 Some(until) => match timeout_at(until, receive).await {
                     Ok(result) => result?,
                     Err(_) => continue,
@@ -159,13 +171,88 @@ impl AppleVideoStream {
                     return Ok(AuthenticatedVideoPacket::Rtcp(&self.buffer[..len]));
                 }
                 Some(AuthenticatedVideoPacket::Rtp(packet)) => {
-                    if self.tiled || self.order.accept_now(packet, Instant::now()) {
+                    let deliver = match self.tiles.as_mut() {
+                        Some(tiles) => tiles.accept_now(packet, Instant::now()),
+                        None => self.tiled || self.order.accept_now(packet, Instant::now()),
+                    };
+                    if deliver {
                         let len = packet.len();
                         return Ok(AuthenticatedVideoPacket::Rtp(&self.buffer[..len]));
                     }
                 }
             }
         }
+    }
+}
+
+/// Authenticated UDP only. There are at most four consecutive SSRCs, so
+/// their low two bits are unique even across a u32 wrap. Preserve sparse
+/// updates: never wait for a lane unless a fragment or sequence is missing.
+#[derive(Default)]
+struct TileOrder {
+    next: [Option<u16>; 4],
+    active: Option<usize>,
+    pending: Vec<Pending>,
+}
+
+impl TileOrder {
+    fn lane(packet: &[u8]) -> usize {
+        usize::from(packet[11] & 3)
+    }
+
+    fn delivered(&mut self, packet: &[u8], seq: u16) {
+        let lane = Self::lane(packet);
+        self.next[lane] = Some(seq.wrapping_add(1));
+        self.active = (packet[1] & 128 == 0).then_some(lane);
+    }
+
+    fn accept_now(&mut self, packet: &[u8], now: Instant) -> bool {
+        let lane = Self::lane(packet);
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+        let delta = sequence.wrapping_sub(self.next[lane].unwrap_or(sequence));
+        if delta >= 0x8000 {
+            return false;
+        }
+        if self.pending.is_empty() && self.active.is_none_or(|a| a == lane) && delta == 0 {
+            self.delivered(packet, sequence);
+            return true;
+        }
+        self.pending.push(Pending {
+            sequence,
+            arrived: now,
+            data: packet.to_vec(),
+        });
+        false
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .first()?
+            .arrived
+            .checked_add(Duration::from_millis(12))
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let first = Self::lane(&self.pending.first()?.data);
+        let expired = self.pending.len() >= usize::from(WINDOW) || self.deadline()? <= now;
+        let lane = match self.active {
+            Some(active) if self.pending.iter().any(|p| Self::lane(&p.data) == active) => active,
+            Some(_) if !expired => return None,
+            _ => first,
+        };
+        let expected = self.next[lane];
+        let (index, nearest) = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| Self::lane(&p.data) == lane)
+            .min_by_key(|(_, p)| expected.map_or(0, |n| p.sequence.wrapping_sub(n)))?;
+        if !expired && expected.is_some_and(|n| n != nearest.sequence) {
+            return None;
+        }
+        let packet = self.pending.remove(index);
+        self.delivered(&packet.data, packet.sequence);
+        Some(packet.data)
     }
 }
 
@@ -253,6 +340,62 @@ mod tests {
         assert_eq!(input.recv(&mut out).await.unwrap(), 1);
         assert_eq!(out[0], 14);
         assert!(input.recv(&mut out).await.is_err());
+    }
+
+    fn strip(ssrc: u8, seq: u16, marker: bool) -> Vec<u8> {
+        let [a, b] = seq.to_be_bytes();
+        vec![
+            128,
+            if marker { 228 } else { 100 },
+            a,
+            b,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            ssrc,
+        ]
+    }
+
+    #[test]
+    fn tiled_gap_can_span_a_lane_boundary_and_sequence_wrap() {
+        let now = Instant::now();
+        let mut q = TileOrder::default();
+        assert!(q.accept_now(&strip(7, 65535, false), now));
+        let next_lane = strip(9, 630, true);
+        let end = strip(7, 1, true);
+        let mid = strip(7, 0, false);
+        assert!(!q.accept_now(&next_lane, now));
+        assert_eq!(q.take_ready(now), None);
+        assert!(!q.accept_now(&end, now));
+        assert_eq!(q.take_ready(now), None);
+        assert!(!q.accept_now(&mid, now));
+        assert_eq!(q.take_ready(now), Some(mid));
+        assert_eq!(q.take_ready(now), Some(end));
+        assert_eq!(q.take_ready(now), Some(next_lane));
+        assert_eq!(q.deadline(), None);
+        assert!(q.accept_now(&strip(9, 631, true), now));
+    }
+
+    #[test]
+    fn tiled_loss_times_out_without_rewriting_or_returning_late_packets() {
+        let now = Instant::now();
+        let mut q = TileOrder::default();
+        assert!(q.accept_now(&strip(7, 1, false), now));
+        let after = strip(7, 3, true);
+        assert!(!q.accept_now(&after, now));
+        let deadline = q.deadline().unwrap();
+        assert_eq!(q.take_ready(deadline), Some(after));
+        assert!(!q.accept_now(&strip(7, 2, true), deadline));
+        assert_eq!(q.deadline(), None);
+        assert!(q.accept_now(&strip(7, 4, false), deadline));
+        for i in 0..WINDOW {
+            assert!(!q.accept_now(&strip(8, i, true), deadline));
+        }
+        assert_eq!(q.take_ready(deadline), Some(strip(8, 0, true)));
     }
 
     fn order() -> Reorder {
