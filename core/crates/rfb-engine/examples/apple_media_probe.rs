@@ -2,24 +2,32 @@
 //! By default it stops at the port notification. The media
 //! configuration contains fresh SRTP secrets. Only send it over loopback,
 //! verified SSH, or an explicitly selected encrypted LAN account session.
-#[path = "apple_media_probe/input.rs"]
+#[path = "../src/bin/scrctl-hp/input.rs"]
 mod input;
+#[path = "../src/bin/scrctl-hp/receiver.rs"]
+mod receiver;
+use receiver::read_account;
+#[cfg(not(feature = "portable-media"))]
+use receiver::write_blob;
 #[cfg(unix)]
 #[path = "apple_media_probe/lan.rs"]
 mod lan;
-use rfb_engine::apple_media::sdr::{Layout, SdrSession};
-use rfb_engine::apple_media::{
-    AppleMediaReady, AppleMediaStartup, AppleVideoStream, AuthenticatedVideoPacket,
-};
+#[cfg(unix)]
+use rfb_engine::apple_media::AppleVideoStream;
+use rfb_engine::apple_media::sdr::Layout;
+#[cfg(not(feature = "portable-media"))]
+use rfb_engine::apple_media::sdr::SdrSession;
+use rfb_engine::apple_media::{AppleMediaReady, AppleMediaStartup};
 use rfb_engine::handshake::MacSessionChoice;
 use rfb_engine::session::{Event, SessionConfig};
 use rfb_proto::apple_display::{DisplayMode, SingleSdrDisplay};
 use rfb_proto::apple_media::MediaControl;
-use std::io::{Read, Write};
+#[cfg(not(feature = "portable-media"))]
+use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-use tokio::time::{Instant, timeout};
-use zeroize::Zeroizing;
+use tokio::time::timeout;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(not(feature = "portable-media"))]
@@ -34,12 +42,6 @@ fn read_blob(source: &mut impl Read) -> Result<Vec<u8>> {
     source.read_exact(&mut data)?;
     Ok(data)
 }
-fn write_blob(sink: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    sink.write_all(&u16::try_from(bytes.len())?.to_be_bytes())?;
-    sink.write_all(bytes)?;
-    Ok(())
-}
-
 struct Helper(Child);
 impl Helper {
     fn start(name: &str, args: &[&str]) -> Result<Self> {
@@ -57,35 +59,6 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-/// One pending PLI across a burst. A second loss after a successful
-/// refresh may still be inside the previous 250 ms pacing interval.
-struct PictureLossPacer {
-    next: Instant,
-    pending: bool,
-}
-
-impl PictureLossPacer {
-    fn new(now: Instant) -> Self {
-        Self {
-            next: now,
-            pending: false,
-        }
-    }
-
-    fn request(&mut self) {
-        self.pending = true;
-    }
-
-    fn take_due(&mut self, now: Instant) -> bool {
-        if !self.pending || now < self.next {
-            return false;
-        }
-        self.pending = false;
-        self.next = now + Duration::from_millis(250);
-        true
     }
 }
 
@@ -141,19 +114,6 @@ async fn reference_sdr(
     configured.map_err(|e| format!("configuration: {e:?}").into())
 }
 
-// A zero RTP length introduces a clipboard event on the private pipe.
-// Older viewers never enable clipboard sharing and only receive RTP.
-fn clipboard_event(out: &mut impl Write, generation: u32, text: &str) -> std::io::Result<()> {
-    if generation == 0 || text.len() > input::MAX_TEXT || text.contains(char::from(0)) {
-        return Ok(());
-    }
-    out.write_all(&[0, 0])?;
-    out.write_all(&generation.to_be_bytes())?;
-    out.write_all(&(text.len() as u16).to_be_bytes())?;
-    out.write_all(text.as_bytes())?;
-    out.flush()
-}
-
 async fn exchange(
     ready: AppleMediaReady<PathMedia>,
     tiled: bool,
@@ -184,173 +144,28 @@ async fn exchange(
     .map_err(|e| format!("configuration: {e:?}"))?;
     #[cfg(not(feature = "portable-media"))]
     let configured = timeout(Duration::from_secs(10), reference_sdr(ready, tiled)).await??;
-    let SdrSession {
-        connection: conn,
-        video,
-        receiver,
-        mut feedback,
-    } = configured;
-    let start = Instant::now();
-    eprintln!(
-        "media answer flags={} audio={} video={}",
-        conn.answer.flags,
-        conn.answer.audio.len(),
-        conn.answer.video.len()
-    );
-    let mut meta = [0; 5];
-    meta[..4].copy_from_slice(&video.remote_ssrc.to_be_bytes());
-    meta[4] = video.payload_type | if tiled { 128 } else { 0 };
-    let mut output: Box<dyn Write> = if let Some(decoder) = &mut decoder {
-        Box::new(decoder.0.stdin.take().ok_or("decoder input")?)
-    } else {
-        Box::new(std::io::stdout().lock())
-    };
-    output.write_all(&meta)?;
-    output.flush()?;
-    let wait = Duration::from_millis(12);
-    let mut feedback_pipe: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = None;
-    let mut stream = match conn.sockets {
-        PathMedia::Datagram(sockets) => {
-            if tiled {
-                AppleVideoStream::udp_tiles(sockets.video, receiver, 4)?
-            } else {
-                AppleVideoStream::new(sockets.video, receiver, wait)
-            }
-        }
-        #[cfg(unix)]
-        PathMedia::Reliable(pipe) => {
-            let (read, write) = pipe.into_split();
-            feedback_pipe = Some(Box::new(write));
-            if tiled {
-                AppleVideoStream::framed_tiles(read, receiver, 4)?
-            } else {
-                AppleVideoStream::framed(read, receiver, wait)
-            }
-        }
-    };
-    // The interactive LAN session owns its lifetime via stdin and RFB.
-    // Only the temporary SSH relay and standalone probes have time limits.
-    let limited = !canvas || interactive.is_none() || feedback_pipe.is_some();
-    let deadline = start
-        + Duration::from_secs(if canvas {
-            3590
-        } else if playback {
-            30
-        } else {
-            10
-        });
-    let mut rtp = 0u64;
-    let mut rtcp = 0u64;
-    let mut control = conn.control;
-    let mut control_open = true;
-    let mut held = input::Held::default();
-    let mut pacing = PictureLossPacer::new(Instant::now());
-    let mut commands = if canvas {
-        Some(input::listen(std::io::stdin(), interactive))
-    } else if playback && feedback_pipe.is_some() {
-        decoder
-            .as_mut()
-            .and_then(|d| d.0.stdout.take())
-            .map(|source| input::listen(source, None))
-    } else {
-        None
-    };
-    loop {
-        if (limited && Instant::now() >= deadline)
-            || decoder
-                .as_mut()
-                .is_some_and(|d| matches!(d.0.try_wait(), Ok(Some(_))))
-        {
-            break;
-        }
-        if pacing.take_due(Instant::now()) {
-            use tokio::io::AsyncWriteExt;
-            let packet = feedback.picture_loss().ok_or("exhausted feedback index")?;
-            let send = async {
-                if let Some(pipe) = feedback_pipe.as_mut() {
-                    pipe.write_all(&packet).await
+
+    receiver::forward(
+        configured,
+        tiled,
+        playback,
+        interactive,
+        decoder.as_mut().map(|d| &mut d.0),
+        |path, receiver, tiled| match path {
+            PathMedia::Datagram(sockets) => receiver::datagrams(sockets, receiver, tiled),
+            #[cfg(unix)]
+            PathMedia::Reliable(pipe) => {
+                let (read, write) = pipe.into_split();
+                let stream = if tiled {
+                    AppleVideoStream::framed_tiles(read, receiver, 4)?
                 } else {
-                    stream.send_feedback(&packet).await
-                }
-            };
-            if !matches!(timeout(Duration::from_millis(250), send).await, Ok(Ok(()))) {
-                break;
-            }
-            if playback && !canvas {
-                eprintln!("playback sent PLI");
-            }
-        }
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline), if limited => break,
-            // Wake even when the server has gone idle. Never sleep in
-            // the input branch: button releases and video must still flow.
-            _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
-            result = stream.recv() => match result {
-                Ok(AuthenticatedVideoPacket::Rtp(payload)) => {
-                    rtp += 1;
-                    if let Err(error) = write_blob(&mut output, payload).and_then(|()| Ok(output.flush()?)) {
-                        if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) { break; }
-                        return Err(error);
-                    }
-                }
-                Ok(AuthenticatedVideoPacket::Rtcp(_)) => rtcp += 1,
-                Err(error) => return Err(error.into()),
-            },
-            command = async {
-                match &mut commands {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let Some(command) = command else {
-                    // Older view-only consumers close stdin after setup.
-                    if interactive.is_some() { break; }
-                    commands = None;
-                    continue;
+                    AppleVideoStream::framed(read, receiver, Duration::from_millis(12))
                 };
-                if command == input::Input::PictureLoss {
-                    pacing.request();
-                } else if held.send(&conn.session, command).await.is_err() { break; }
-            },
-            message = control.recv(), if control_open => {
-                match message {
-                    Ok(body) => {
-                        if let Some(MediaControl::Error { error_type, subcode, .. }) = MediaControl::parse(&body) {
-                            eprintln!("media error type={error_type} code={subcode}");
-                            break;
-                        }
-                    }
-                    Err(_) => control_open = false,
-                }
-            },
-            event = conn.session.next_event() => {
-                match event {
-                    None | Some(Event::Disconnected { .. }) => break,
-                    Some(Event::Clipboard { text }) if !text.is_empty() => {
-                        clipboard_event(&mut output, held.sharing, &text)?;
-                    }
-                    Some(Event::ClipboardRequest) => clipboard_event(&mut output, held.sharing, "")?,
-                    _ => {}
-                }
+                Ok((stream, Some(Box::new(write))))
             }
-        }
-    }
-    let stopped_early = Instant::now() < deadline;
-    drop(output);
-    let _ = held.release(&conn.session).await;
-    conn.session.disconnect().await;
-    let Some(mut decoder) = decoder else {
-        return Ok(());
-    };
-    let status = decoder.0.wait()?;
-    eprintln!("authenticated video RTP={rtp} RTCP={rtcp} decoder={status}");
-    if !status.success() {
-        return Err("no verified full frame".into());
-    }
-    if playback && stopped_early {
-        return Err("media stopped before playback deadline".into());
-    }
-    Ok(())
+        },
+    )
+    .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,28 +186,6 @@ fn mode(host: &str, option: Option<&str>) -> Result<Mode> {
         ("127.0.0.1", Some("--account-playback")) => Ok(Mode::AccountPlayback),
         _ => Err("account and media checks require literal IPv4 loopback".into()),
     }
-}
-
-// Only the bundled Mac launcher writes this private pipe. Never accept
-// secrets from flags, environment variables, files or terminal prompts.
-fn read_account(reader: &mut impl Read) -> Result<(String, String)> {
-    fn field(reader: &mut impl Read) -> Result<String> {
-        let mut size = [0; 1];
-        reader.read_exact(&mut size)?;
-        let size = usize::from(size[0]);
-        if !(1..=rfb_proto::apple_auth::MAX_CREDENTIAL_LEN).contains(&size) {
-            return Err("invalid field size".into());
-        }
-        let mut bytes = Zeroizing::new(vec![0; size]);
-        reader.read_exact(&mut bytes)?;
-        if bytes.contains(&0) {
-            return Err("invalid field".into());
-        }
-        Ok(std::str::from_utf8(&bytes)
-            .map_err(|_| "invalid field")?
-            .to_owned())
-    }
-    Ok((field(reader)?, field(reader)?))
 }
 
 async fn check_login<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -599,45 +392,6 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn clipboard_pipe_uses_a_separate_frame_type_and_drops_disabled_updates() {
-        let mut wire = Vec::new();
-        clipboard_event(&mut wire, 0, "off").unwrap();
-        clipboard_event(&mut wire, 1, &"x".repeat(input::MAX_TEXT + 1)).unwrap();
-        assert!(wire.is_empty());
-        clipboard_event(&mut wire, 12, "中").unwrap();
-        assert_eq!(
-            wire,
-            [&[0, 0, 0, 0, 0, 12, 0, 3][..], "中".as_bytes()].concat()
-        );
-        wire.clear();
-        clipboard_event(&mut wire, 13, "").unwrap();
-        assert_eq!(wire, [0, 0, 0, 0, 0, 13, 0, 0]);
-    }
-
-    #[test]
-    fn second_loss_inside_cooldown_is_coalesced_not_dropped() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut pacing = PictureLossPacer::new(start);
-        assert!(!pacing.take_due(start));
-        pacing.request();
-        assert!(pacing.take_due(start));
-        // Reproduce the 4K foreground trace. The first picture recovered
-        // at 69 ms and a new loss occurred at 184 ms.
-        pacing.request();
-        assert!(!pacing.take_due(at(184)));
-        pacing.request();
-        assert!(!pacing.take_due(at(249)));
-        assert!(pacing.take_due(at(250)));
-        assert!(!pacing.take_due(at(500)));
-        pacing.request();
-        assert!(pacing.take_due(at(900)));
-        pacing.request();
-        assert!(!pacing.take_due(at(901)));
-        assert!(pacing.take_due(at(1150)));
-    }
-
-    #[test]
     fn account_paths_are_explicit_and_loopback_only() {
         for host in ["localhost", "192.0.2.1", "::1"] {
             for option in [
@@ -666,22 +420,5 @@ mod tests {
             mode("127.0.0.1", Some("--account-media")).unwrap(),
             Mode::AccountMedia
         );
-    }
-
-    #[test]
-    fn account_fields_are_bounded_and_never_trimmed() {
-        for mut invalid in [
-            &[0][..],
-            &[1, b'x', 0],
-            &[1, b'x', 2, 0],
-            &[1, b'x', 1, 0],
-            &[64],
-            &[1, b'x', 1, 255],
-        ] {
-            assert!(read_account(&mut invalid).is_err());
-        }
-        let (name, value) = read_account(&mut &[1, b'x', 3, b' ', b'y', b' '][..]).unwrap();
-        assert_eq!(name, "x");
-        assert_eq!(value, " y ");
     }
 }

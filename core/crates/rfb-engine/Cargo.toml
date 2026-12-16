@@ -42,3 +42,8 @@ unsafe_code = "forbid"
 [[example]]
 name = "portable_negotiate"
 required-features = ["portable-media"]
+
+[[bin]]
+name = "scrctl-hp"
+path = "src/bin/scrctl-hp/main.rs"
+required-features = ["portable-media"]

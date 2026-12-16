@@ -1,7 +1,7 @@
 name: Portable media smoke build
 on:
   push:
-    branches: ['feat/mac-high-performance-*']
+    branches: [main, 'feat/mac-high-performance-*']
     paths:
       - '.github/workflows/portable-media.yml'
       - 'core/crates/rfb-engine/src/**'
@@ -33,10 +33,10 @@ jobs:
           workspaces: core
       - name: Check optional media code
         working-directory: core
-        run: cargo clippy --locked -p rfb-engine --features portable-media --lib --examples --tests -- -D warnings
+        run: cargo clippy --locked -p rfb-engine --features portable-media --lib --bins --examples --tests -- -D warnings
       - name: Check sessions and media transport
         working-directory: core
-        run: cargo test --locked -p rfb-engine -p rfb-proto --features portable-media --lib --examples --tests
+        run: cargo test --locked -p rfb-engine -p rfb-proto --features portable-media --lib --bins --examples --tests
       - name: Cross-compile standalone offer and answer adapter
         working-directory: core
         run: |
