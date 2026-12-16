@@ -464,6 +464,31 @@ mod tests {
     use rfb_proto::pixel_format::PixelFormat;
     use tokio::io::{DuplexStream, duplex};
 
+    // Use the same test group as rfb-proto's apple_auth tests. With the old
+    // 2^521 - 1 fixture, 2^521 = 1 mod p, so valid random exponents could
+    // produce a rejected identity before the session selection under test.
+    async fn exchange_test_parameters(server: &mut DuplexStream) {
+        const GROUP2_HEX: &str = concat!(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1",
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD",
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245",
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381",
+            "FFFFFFFFFFFFFFFF",
+        );
+        let modulus: Vec<_> = (0..GROUP2_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&GROUP2_HEX[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(modulus.len(), 128);
+        let mut public = [0; 128];
+        public[127] = 32;
+        server.write_all(&[0, 2, 0, 128]).await.unwrap();
+        server.write_all(&modulus).await.unwrap();
+        server.write_all(&public).await.unwrap();
+        server.read_exact(&mut [0; 128 + 128]).await.unwrap();
+    }
+
     fn server_init_message() -> Vec<u8> {
         let mut message = Vec::new();
         message.extend_from_slice(&1920u16.to_be_bytes());
@@ -573,14 +598,7 @@ mod tests {
                 assert_eq!(read_version_from(&mut server).await, *b"RFB 003.889\n");
                 server.write_all(&[3, 1, 30, 32]).await.unwrap();
                 assert_eq!(read_u8_from(&mut server).await, 32);
-                let mut modulus = [0xff; 66]; // 2^521 - 1
-                modulus[0] = 1;
-                let mut public = [0; 66];
-                public[65] = 4;
-                server.write_all(&[0, 2, 0, 66]).await.unwrap();
-                server.write_all(&modulus).await.unwrap();
-                server.write_all(&public).await.unwrap();
-                server.read_exact(&mut [0; 128 + 66]).await.unwrap();
+                exchange_test_parameters(&mut server).await;
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(20), server.read_u8())
                         .await
@@ -644,14 +662,7 @@ mod tests {
                 assert_eq!(read_version_from(&mut server).await, *b"RFB 003.889\n");
                 server.write_all(&[2, 1, 30]).await.unwrap();
                 assert_eq!(read_u8_from(&mut server).await, 30);
-                let mut modulus = [0xff; 66]; // 2^521 - 1
-                modulus[0] = 1;
-                let mut public = [0; 66];
-                public[65] = 4;
-                server.write_all(&[0, 2, 0, 66]).await.unwrap();
-                server.write_all(&modulus).await.unwrap();
-                server.write_all(&public).await.unwrap();
-                server.read_exact(&mut [0; 128 + 66]).await.unwrap();
+                exchange_test_parameters(&mut server).await;
                 server.write_all(&[0; 4]).await.unwrap();
                 assert_eq!(read_u8_from(&mut server).await, 0xc1);
                 let mut init = server_init_message();
