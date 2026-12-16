@@ -124,6 +124,13 @@ NEON on arm64. Vendor-specific tiled layouts are rejected.
 The decoded BGRA frame still passes through host memory. Unscaled video
 copies only visible row spans. There is no audio/video clock synchronization.
 
+Video packets are decoded in order outside the framebuffer lock. Readers
+can copy the last complete picture while the decoder works. When several
+frame notifications are already queued, `next_event` reports the newest
+sequence and the combined damage. It never waits to form a batch or merges
+across a cursor, layout, resize or other non-frame event. Sequence gaps
+here do not imply skipped input to the video decoder.
+
 Input covers US set-1 keyboard transitions, pointer motion, buttons and
 vertical wheel. On macOS the SPICE display menu requests a new mouse
 mode without reconnecting. The server's confirmation determines the

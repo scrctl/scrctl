@@ -107,6 +107,7 @@ async fn attach_display(ep: &Endpoint, session: u32, channel: u8) -> Result<Chan
 mod cursor;
 mod desktop;
 mod display;
+mod events;
 mod input;
 use input::Input;
 pub use rfb_codec::{CursorShape, Rect};
@@ -139,7 +140,7 @@ pub enum Event {
 }
 pub struct Session {
     display: Arc<Mutex<desktop::Desktop>>,
-    events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
+    events: tokio::sync::Mutex<events::Events>,
     input: Option<mpsc::Sender<Input>>,
     mode_requests: mpsc::Sender<bool>,
     agent_commands: mpsc::Sender<control::Request>,
@@ -304,7 +305,9 @@ impl Session {
                 loop {
                     let (kind, b) = video.next().await?;
                     let _order = paint.lock().await;
-                    let events = {
+                    let events = if matches!(kind, 123 | 316) {
+                        desktop::Desktop::video(&surface, n, kind, b).await?
+                    } else {
                         // Publish geometry and its resize eligibility as one snapshot.
                         let mut desktop = surface.lock().map_err(|_| Error::Closed)?;
                         let events = desktop.message(n, kind, &b)?;
@@ -348,7 +351,7 @@ impl Session {
         });
         Ok(Self {
             display,
-            events: tokio::sync::Mutex::new(rx),
+            events: tokio::sync::Mutex::new(events::Events::new(rx)),
             input,
             mode_requests,
             control,
@@ -364,6 +367,8 @@ impl Session {
         }
         self.worker.abort();
     }
+    /// Consecutive pending frame notifications can share a single read of
+    /// the latest pixels. The sequence can jump, but damage covers the batch.
     pub async fn next_event(&self) -> Option<Event> {
         self.events.lock().await.recv().await
     }

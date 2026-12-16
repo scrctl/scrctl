@@ -1,6 +1,6 @@
 //! Composes independent display channels without duplicating their framebuffers.
 use crate::{Error, Event, Rect, Result, Screen, display::Display};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Mutex};
 const MAX_PIXELS: usize = 16_777_216;
 const MAX_CHANNELS: usize = 64;
 
@@ -189,6 +189,57 @@ impl Desktop {
         debug_assert!(x == w && h > 0);
         out
     }
+    fn damage(&mut self, channel: u8, mut rects: Vec<Rect>) -> Result<Vec<Event>> {
+        if rects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((x, y)) = self.offset(channel) else {
+            return Ok(Vec::new());
+        };
+        for r in &mut rects {
+            r.x += x;
+            r.y += y;
+        }
+        Ok(vec![Event::Frame(self.next_seq()?, rects)])
+    }
+
+    // Caller holds the session's paint ordering guard through publication.
+    // Only writers take that guard. The framebuffer mutex is never held
+    // while waiting on MediaCodec, VideoToolbox or a software JPEG decoder.
+    pub async fn video(
+        surface: &Mutex<Self>,
+        channel: u8,
+        kind: u16,
+        packet: Vec<u8>,
+    ) -> Result<Vec<Event>> {
+        let (mut streams, size) = {
+            let mut desktop = surface.lock().map_err(|_| Error::Closed)?;
+            let display = desktop.channels.get_mut(&channel).ok_or(Error::Protocol)?;
+            let frame = display.frame.as_ref().ok_or(Error::Protocol)?;
+            (
+                std::mem::take(&mut display.streams),
+                (frame.width(), frame.height()),
+            )
+        };
+        // At most one job per session. A cancelled task cannot paint a late
+        // frame: the worker owns only the compressed packet and decoder state.
+        let (streams, decoded) = tokio::task::spawn_blocking(move || {
+            let decoded = streams.decode(kind, &packet, size);
+            (streams, decoded)
+        })
+        .await
+        .map_err(|_| Error::Closed)?;
+        let mut desktop = surface.lock().map_err(|_| Error::Closed)?;
+        let display = desktop.channels.get_mut(&channel).ok_or(Error::Protocol)?;
+        display.streams = streams;
+        let frame = display.frame.as_mut().ok_or(Error::Protocol)?;
+        if (frame.width(), frame.height()) != size {
+            return Err(Error::Protocol);
+        }
+        let rects = decoded?.paint(frame);
+        desktop.damage(channel, rects)
+    }
+
     pub fn message(&mut self, channel: u8, kind: u16, b: &[u8]) -> Result<Vec<Event>> {
         if !self.channels.contains_key(&channel) && self.channels.len() >= MAX_CHANNELS {
             return Err(Error::Protocol);
@@ -248,19 +299,7 @@ impl Desktop {
             return Ok(out);
         }
         match event {
-            Some(Event::Frame(_, rects)) => {
-                if let Some((x, y)) = self.offset(channel) {
-                    let translated = rects
-                        .into_iter()
-                        .map(|r| Rect {
-                            x: r.x + x,
-                            y: r.y + y,
-                            ..r
-                        })
-                        .collect();
-                    out.push(Event::Frame(self.next_seq()?, translated));
-                }
-            }
+            Some(Event::Frame(_, rects)) => return self.damage(channel, rects),
             Some(Event::Layout(..)) => {
                 if let Some((w, h)) = after {
                     out.push(Event::Layout(w, h, self.layout(w, h)));

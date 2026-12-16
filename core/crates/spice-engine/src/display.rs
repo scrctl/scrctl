@@ -11,7 +11,7 @@ mod quic;
 #[path = "raster.rs"]
 mod raster;
 #[path = "stream.rs"]
-mod stream;
+pub(super) mod stream;
 use super::*;
 use rfb_codec::Framebuffer;
 
@@ -101,7 +101,7 @@ pub(crate) struct Display {
     offscreen: std::collections::HashMap<u32, Framebuffer>,
     seq: u64,
     images: draw_image::Images,
-    streams: stream::Streams,
+    pub(super) streams: stream::Streams,
 }
 
 impl Display {

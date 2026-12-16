@@ -16,7 +16,7 @@ const MJPEG: u8 = 1;
 const MAX_STREAMS: usize = 64;
 
 #[derive(Default)]
-pub(super) struct Streams(HashMap<u32, Stream>);
+pub(crate) struct Streams(HashMap<u32, Stream>);
 
 struct Stream {
     top_down: bool,
@@ -151,14 +151,21 @@ impl Streams {
             self.0.insert(key, stream);
             return Ok(Vec::new());
         }
+        if id == 124 {
+            let stream = self.0.get_mut(&u32_at(b, 0)?).ok_or(Error::Protocol)?;
+            stream.clip = clip(b, 4, f)?;
+            return Ok(Vec::new());
+        }
+        Ok(self.decode(id, b, (f.width(), f.height()))?.paint(f))
+    }
+
+    // No surface references cross the codec boundary. The session can lend
+    // the channel's decoder state to a blocking worker while readers continue
+    // to use the last complete framebuffer.
+    pub(crate) fn decode(&mut self, id: u16, b: &[u8], (w, h): (u16, u16)) -> Result<Decoded> {
         let stream = self.0.get_mut(&u32_at(b, 0)?).ok_or(Error::Protocol)?;
-        // Every DATA header has a multimedia timestamp following the id.
         // DATA_SIZED overrides geometry for this frame alone.
         let (geometry, offset) = match id {
-            124 => {
-                stream.clip = clip(b, 4, f)?;
-                return Ok(Vec::new());
-            }
             123 => (stream.base, 8),
             316 => {
                 let (width, height) = size(b, 8)?;
@@ -168,7 +175,7 @@ impl Streams {
                     width,
                     height,
                 };
-                let dst = rect(b, 16, f.width(), f.height())?;
+                let dst = rect(b, 16, w, h)?;
                 (
                     Geometry {
                         width,
@@ -187,32 +194,53 @@ impl Streams {
             return Err(Error::Protocol);
         }
         let Geometry {
+            width, height, dst, ..
+        } = geometry;
+        let clips = stream.clip.visible(dst, w, h)?;
+        let pixels = stream
+            .decoder
+            .frame(data, width, height, !clips.is_empty())?;
+        Ok(Decoded {
+            geometry,
+            clips,
+            pixels,
+            flip: !stream.top_down,
+        })
+    }
+}
+
+pub(crate) struct Decoded {
+    geometry: Geometry,
+    clips: Vec<Rect>,
+    pixels: Option<Vec<u8>>,
+    flip: bool,
+}
+
+impl Decoded {
+    pub(crate) fn paint(self, f: &mut Framebuffer) -> Vec<Rect> {
+        let Some(pixels) = self.pixels else {
+            // A parameter-only access unit must not publish stale damage.
+            return Vec::new();
+        };
+        let Geometry {
             width,
             height,
             src,
             dst,
-        } = geometry;
-        let clips = stream.clip.visible(dst, f.width(), f.height())?;
-        let Some(pixels) = stream
-            .decoder
-            .frame(data, width, height, !clips.is_empty())?
-        else {
-            // A parameter-only access unit must not publish stale damage.
-            return Ok(Vec::new());
-        };
-        if !clips.is_empty() {
+        } = self.geometry;
+        if !self.clips.is_empty() {
             let image = Image {
                 width,
                 height,
                 bytes: 4,
                 stride: usize::from(width) * 4,
-                flip: !stream.top_down,
+                flip: self.flip,
                 alpha: false,
                 data: pixels.into(),
             };
-            draw::video(f, image, src, dst, &clips);
+            draw::video(f, image, src, dst, &self.clips);
         }
-        Ok(clips)
+        self.clips
     }
 }
 
@@ -483,5 +511,68 @@ mod tests {
         d.message(315, &0u32.to_le_bytes()).unwrap();
         d.message(314, &words(&[0, 16, 8, 32, 1])).unwrap();
         assert!(d.message(123, &packet).is_err());
+    }
+    #[test]
+    fn video_wait_does_not_lock_readers_and_commit_translates_damage() {
+        use crate::desktop::Desktop;
+        use std::sync::Mutex;
+        // Occupy the only blocking worker so we can examine a pending
+        // decode deterministically without adding sleeps or codec hooks.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut desktop = Desktop::new(display());
+            desktop.message(2, 314, &words(&[0, 16, 8, 32, 1])).unwrap();
+            desktop.message(2, 122, &create(7)).unwrap();
+            let surface = Mutex::new(desktop);
+            let (unblock, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || wait.recv());
+            let task = Desktop::video(&surface, 2, 123, data(7, FRAME));
+            tokio::pin!(task);
+            tokio::select! {
+                biased;
+                _ = &mut task => panic!("decode ran on the reader's executor"),
+                _ = std::future::ready(()) => {}
+            }
+            let region = Rect {
+                x: 16,
+                y: 0,
+                width: 8,
+                height: 8,
+            };
+            let before = surface.try_lock().unwrap().copy_region(region, 1).unwrap();
+            assert_eq!(before, vec![0; 8 * 8 * 4]);
+            unblock.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            let events = task.await.unwrap();
+            assert!(matches!(&events[..],[Event::Frame(2,rs)] if rs == &[region]));
+            let expected = jpeg::decode(FRAME, 8, 8).unwrap();
+            assert_eq!(
+                surface.lock().unwrap().copy_region(region, 1).unwrap(),
+                expected
+            );
+            // A malformed size must not paint or lose the per-stream tables.
+            assert!(
+                Desktop::video(&surface, 2, 123, words(&[7, 0, 1]))
+                    .await
+                    .is_err()
+            );
+            let mut sized = words(&[7, 0, 8, 8, 0, 8, 8, 16, FRAME.len() as u32]);
+            sized.extend(FRAME);
+            let next = Desktop::video(&surface, 2, 316, sized).await.unwrap();
+            assert!(matches!(&next[..],[Event::Frame(3,rs)] if rs == &[Rect{x:24,..region}]));
+            surface
+                .lock()
+                .unwrap()
+                .message(2, 125, &words(&[7]))
+                .unwrap();
+            assert!(
+                Desktop::video(&surface, 2, 123, data(7, FRAME))
+                    .await
+                    .is_err()
+            );
+        });
     }
 }
