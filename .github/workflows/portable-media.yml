@@ -1,0 +1,48 @@
+name: Portable media smoke build
+on:
+  push:
+    branches: ['feat/mac-high-performance-*']
+    paths:
+      - '.github/workflows/portable-media.yml'
+      - 'core/crates/rfb-engine/src/apple_media/**'
+      - 'core/crates/rfb-engine/examples/portable_negotiate.rs'
+      - 'core/crates/rfb-engine/Cargo.toml'
+      - 'core/Cargo.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Check optional media code
+        working-directory: core
+        run: cargo clippy --locked -p rfb-engine --features portable-media --lib --examples --tests -- -D warnings
+      - name: Cross-compile standalone offer and answer adapter
+        working-directory: core
+        run: |
+          set -eu
+          tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tools/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$tools/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --locked --release -p rfb-engine --features portable-media --target aarch64-linux-android --example portable_negotiate
+          "$tools/llvm-strip" target/aarch64-linux-android/release/examples/portable_negotiate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-negotiate-android-arm64
+          path: core/target/aarch64-linux-android/release/examples/portable_negotiate
+          retention-days: 1
+          if-no-files-found: error
