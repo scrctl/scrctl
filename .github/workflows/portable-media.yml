@@ -4,7 +4,11 @@ on:
     branches: ['feat/mac-high-performance-*']
     paths:
       - '.github/workflows/portable-media.yml'
-      - 'core/crates/rfb-engine/src/apple_media/**'
+      - 'core/crates/rfb-engine/src/**'
+      - 'core/crates/rfb-engine/tests/**'
+      - 'core/crates/rfb-proto/src/**'
+      - 'core/crates/rfb-engine/examples/apple_media_probe*'
+      - 'core/crates/rfb-engine/examples/apple_media_probe/**'
       - 'core/crates/rfb-engine/examples/portable_negotiate.rs'
       - 'core/crates/rfb-engine/Cargo.toml'
       - 'core/Cargo.lock'
@@ -30,6 +34,9 @@ jobs:
       - name: Check optional media code
         working-directory: core
         run: cargo clippy --locked -p rfb-engine --features portable-media --lib --examples --tests -- -D warnings
+      - name: Check sessions and media transport
+        working-directory: core
+        run: cargo test --locked -p rfb-engine -p rfb-proto --features portable-media --lib --examples --tests
       - name: Cross-compile standalone offer and answer adapter
         working-directory: core
         run: |
