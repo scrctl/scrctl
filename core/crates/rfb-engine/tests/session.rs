@@ -1084,6 +1084,19 @@ async fn apple_clipboard_request_upload_and_replay() {
         .unwrap();
     assert!(matches!(connected, Event::Connected { .. }));
 
+    // macOS misc status uses a 16-bit length, family and command.
+    // A changed clipboard is not an instruction to send local data.
+    let changed = [0x14, 0, 0, 4, 0, 1, 0, 2];
+    server.write_all(&changed).await.unwrap();
+    server.write_all(&[2]).await.unwrap();
+    assert_eq!(session.next_event().await.unwrap(), Event::Bell);
+    let mut byte = [0; 1];
+    assert!(
+        timeout(Duration::from_millis(100), server.read_exact(&mut byte))
+            .await
+            .is_err()
+    );
+
     assert!(session.request_clipboard().await.unwrap());
     let mut request = [0; 8];
     server.read_exact(&mut request).await.unwrap();
@@ -1119,6 +1132,39 @@ async fn apple_clipboard_request_upload_and_replay() {
     session.set_clipboard_sharing(true).await.unwrap();
     server.read_exact(&mut request).await.unwrap();
     assert_eq!(request, [0x15, 0, 0, 1, 0, 0, 0, 0]);
+    // Ignore other commands/families, including a high command byte.
+    for status in [
+        [0x14, 0, 0, 4, 0, 1, 0, 4],
+        [0x14, 0, 0, 4, 0, 2, 0, 2],
+        [0x14, 0, 0, 4, 0, 1, 1, 2],
+    ] {
+        server.write_all(&status).await.unwrap();
+    }
+    server.write_all(&changed[..3]).await.unwrap();
+    server.write_all(&changed[3..]).await.unwrap();
+    timeout(Duration::from_secs(1), server.read_exact(&mut request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&request[..4], &[0x0b, 0, 0, 0]);
+    let remote = "远端 🍏";
+    server
+        .write_all(&rfb_engine::apple_input::client_pasteboard_message(remote))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Event::Clipboard {
+            text: remote.into()
+        }
+    );
+    session.send_clipboard(remote, true).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), server.read_exact(&mut byte))
+            .await
+            .is_err()
+    );
+
     session.send_clipboard(text, false).await.unwrap();
     let message = read_pasteboard_message(&mut server).await;
     let pasteboard = rfb_engine::apple_input::parse_server_pasteboard(&message).unwrap();
@@ -1126,7 +1172,6 @@ async fn apple_clipboard_request_upload_and_replay() {
 
     // The same clipboard is not sent twice (echo-loop guard).
     session.send_clipboard(text, true).await.unwrap();
-    let mut byte = [0u8; 1];
     assert!(
         timeout(Duration::from_millis(200), server.read_exact(&mut byte))
             .await
@@ -1158,6 +1203,7 @@ async fn apple_clipboard_request_upload_and_replay() {
     session.send_clipboard(text, false).await.unwrap();
     assert_eq!(read_pasteboard_message(&mut server).await, message);
     session.send_clipboard("private", true).await.unwrap();
+    server.write_all(&changed).await.unwrap();
     server
         .write_all(&[0x14, 0, 4, 0, 4, 0, 1, 3])
         .await

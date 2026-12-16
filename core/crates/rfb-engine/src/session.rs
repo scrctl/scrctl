@@ -447,6 +447,18 @@ impl From<rfb_io::SshError> for SessionError {
     }
 }
 
+// Apple message 11 is shared by the explicit action and remote change notices.
+fn apple_clipboard_request() -> Vec<u8> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(978_307_200) as u32;
+    let mut message = vec![0x0b, 0, 0, 0];
+    message.extend_from_slice(&seconds.to_le_bytes());
+    message
+}
+
 #[derive(Default)]
 struct ClipboardState {
     sharing: bool,
@@ -1691,14 +1703,7 @@ impl Session {
             }
             return Ok(false);
         }
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_sub(978_307_200) as u32;
-        let mut message = vec![0x0b, 0, 0, 0];
-        message.extend_from_slice(&seconds.to_le_bytes());
-        self.send(message).await?;
+        self.send(apple_clipboard_request()).await?;
         Ok(true)
     }
 
@@ -3016,16 +3021,24 @@ where
         }
         3 => handle_server_cut_text(read, state, events).await?,
         0x14 => {
-            // Apple event/keepalive. Header: 14 00 04 00 04 00 01 <subtype>.
+            // macOS misc status: padding followed by big-endian u16
+            // length, family and command. Command 2 is LocalPasteboardChanged.
+            // The server sends only a notice; fetch the new text on demand.
             fill_buffer(read, &mut state.buffer, 7).await?;
-            let mut magic = [0u8; 6];
-            magic.copy_from_slice(&state.buffer[..6]);
-            let subtype = state.buffer[6];
-            state.buffer.advance(7);
-            if magic == [0x00, 0x04, 0x00, 0x04, 0x00, 0x01] {
-                match subtype {
-                    // The server's clipboard changed / it wants the client's
-                    // clipboard; the frontend supplies it on demand.
+            let status = state.buffer.split_to(7);
+            if status[..] == [0, 0, 4, 0, 1, 0, 2] {
+                let enabled =
+                    state.apple_session && state.clipboard.lock().expect("clipboard lock").sharing;
+                if enabled {
+                    state
+                        .commands
+                        .send(WriteCommand::Bytes(apple_clipboard_request()))
+                        .await
+                        .map_err(|_| SessionError::Closed)?;
+                }
+            } else if status[..6] == [0, 4, 0, 4, 0, 1] {
+                // Preserve the previous one-byte subtype layout separately.
+                match status[6] {
                     2 => events
                         .send(Event::ClipboardRequest)
                         .await
