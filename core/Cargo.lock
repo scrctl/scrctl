@@ -1922,6 +1922,7 @@ dependencies = [
  "rfb-proto",
  "rustix",
  "sha1 0.10.7",
+ "socket2",
  "subtle",
  "tokio",
  "zeroize",
