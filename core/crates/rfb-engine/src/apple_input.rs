@@ -55,11 +55,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 
-use flate2::Compression;
-use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use rfb_proto::apple_auth::{AES_KEY_LEN, encrypt_apple_input_message};
 
 /// Server-to-client pasteboard message id.
@@ -344,7 +343,7 @@ fn keysym_to_apple_character(keysym: u32) -> Option<u16> {
 pub fn parse_server_pasteboard(
     message_or_payload: &[u8],
 ) -> Result<ApplePasteboard, AppleInputError> {
-    let payload = if message_or_payload.first() == Some(&MSG_SERVER_PASTEBOARD)
+    let (payload, expected) = if message_or_payload.first() == Some(&MSG_SERVER_PASTEBOARD)
         && message_or_payload.len() >= PASTEBOARD_HEADER_LEN
     {
         let length = u32::from_be_bytes([
@@ -359,12 +358,16 @@ pub fn parse_server_pasteboard(
         if end > message_or_payload.len() {
             return Err(AppleInputError::Truncated);
         }
-        &message_or_payload[PASTEBOARD_HEADER_LEN..end]
+        let size = u32::from_be_bytes(message_or_payload[8..12].try_into().unwrap()) as usize;
+        (&message_or_payload[PASTEBOARD_HEADER_LEN..end], Some(size))
     } else {
-        message_or_payload
+        (message_or_payload, None)
     };
 
     let archive = inflate(payload)?;
+    if expected.is_some_and(|size| size != archive.len()) {
+        return Err(AppleInputError::BadLength);
+    }
     parse_archive(&archive)
 }
 
@@ -394,8 +397,12 @@ pub fn client_pasteboard_archive(text: &str) -> Vec<u8> {
 pub fn client_pasteboard_message(text: &str) -> Vec<u8> {
     let archive = client_pasteboard_archive(text);
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    let _ = encoder.write_all(&archive);
-    let compressed = encoder.finish().unwrap_or_default();
+    // ScreensharingAgent expects Z_OK for this length-delimited chunk.
+    // finish() emits Z_STREAM_END (1), which macOS 27 rejects as an inflate
+    // error. Take the sync-flushed bytes before Drop finalizes the stream.
+    encoder.write_all(&archive).expect("in-memory pasteboard");
+    encoder.flush().expect("flush in-memory pasteboard");
+    let compressed = std::mem::take(encoder.get_mut());
 
     let mut message = Vec::with_capacity(PASTEBOARD_HEADER_LEN + compressed.len());
     message.resize(PASTEBOARD_HEADER_LEN, 0);
@@ -417,18 +424,44 @@ fn push_string(out: &mut Vec<u8>, value: &str) {
 }
 
 fn inflate(payload: &[u8]) -> Result<Vec<u8>, AppleInputError> {
-    let mut out = Vec::new();
-    if ZlibDecoder::new(payload).read_to_end(&mut out).is_ok() && !out.is_empty() {
-        return Ok(out);
+    // Apple's length-delimited sync flush has no zlib trailer. A Read decoder
+    // expecting EOF at Z_STREAM_END rejects the otherwise complete archive.
+    fn decode(payload: &[u8], zlib: bool) -> Result<Vec<u8>, AppleInputError> {
+        let mut decoder = Decompress::new(zlib);
+        let mut out = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let before = decoder.total_in() as usize;
+            let status = decoder
+                .decompress(&payload[before..], &mut chunk, FlushDecompress::Sync)
+                .map_err(|_| AppleInputError::Compression)?;
+            let consumed = decoder.total_in() as usize;
+            let size = decoder.total_out() as usize;
+            if size > crate::apple_file_transfer::MAX_TRANSFER_PAYLOAD {
+                return Err(AppleInputError::BadLength);
+            }
+            let written = size - out.len();
+            out.extend_from_slice(&chunk[..written]);
+            if status == Status::StreamEnd
+                || (consumed == payload.len()
+                    && written < chunk.len()
+                    && payload.ends_with(&[0, 0, 255, 255]))
+            {
+                return if consumed == payload.len() && !out.is_empty() {
+                    Ok(out)
+                } else {
+                    Err(AppleInputError::Compression)
+                };
+            }
+            if consumed == before && written == 0 {
+                return Err(AppleInputError::Compression);
+            }
+        }
     }
-    out.clear();
-    DeflateDecoder::new(payload)
-        .read_to_end(&mut out)
-        .map_err(|_| AppleInputError::Compression)?;
-    if out.is_empty() {
-        return Err(AppleInputError::Compression);
+    match decode(payload, true) {
+        Err(AppleInputError::Compression) => decode(payload, false),
+        result => result,
     }
-    Ok(out)
 }
 
 /// Parses an already-decompressed pasteboard archive.
@@ -795,6 +828,43 @@ mod tests {
         message[12..16].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
         message.extend_from_slice(&compressed);
         message
+    }
+
+    #[test]
+    fn client_pasteboard_is_a_sync_flushed_chunk_not_a_finished_stream() {
+        for text in ["HP", "测试🍎\r\n", &"a".repeat(4088)] {
+            let message = client_pasteboard_message(text);
+            let payload = &message[PASTEBOARD_HEADER_LEN..];
+            let archive = client_pasteboard_archive(text);
+            let mut decoder = flate2::Decompress::new(true);
+            let mut actual = vec![0; archive.len() + 1];
+            assert_eq!(
+                decoder
+                    .decompress(payload, &mut actual, flate2::FlushDecompress::Sync)
+                    .unwrap(),
+                flate2::Status::Ok
+            );
+            assert_eq!(decoder.total_in() as usize, payload.len());
+            actual.truncate(decoder.total_out() as usize);
+            assert_eq!(actual, archive);
+            assert!(payload.ends_with(&[0, 0, 255, 255]));
+            assert_eq!(
+                parse_server_pasteboard(&message).unwrap().text.as_deref(),
+                Some(text)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_partial_flush_and_inconsistent_archive_size() {
+        let mut message = client_pasteboard_message("text");
+        let payload = &message[PASTEBOARD_HEADER_LEN..];
+        assert!(parse_server_pasteboard(&payload[..payload.len() - 1]).is_err());
+        message[11] ^= 1;
+        assert_eq!(
+            parse_server_pasteboard(&message),
+            Err(AppleInputError::BadLength)
+        );
     }
 
     #[test]
