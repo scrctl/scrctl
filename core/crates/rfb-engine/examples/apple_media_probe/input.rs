@@ -21,8 +21,10 @@ pub enum Input {
     Release,
     PictureLoss,
     Sharing(u32),
+    RequestClipboard(u32),
     Clipboard {
         generation: u32,
+        explicit: bool,
         text: String,
     },
     Ignore,
@@ -78,11 +80,16 @@ fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Inp
     let Some((width, height)) = control else {
         return (record == [4, 0, 0, 0, 0, 0, 0, 0]).then_some(Input::PictureLoss);
     };
-    if record[0] == 5 && record[1] == 0 {
+    if record[0] == 5 && record[1] <= 1 {
+        let explicit = record[1] == 1;
         let generation = u32::from_be_bytes(record[2..6].try_into().ok()?);
         let len = usize::from(u16::from_be_bytes([record[6], record[7]]));
         if len == 0 {
-            return Some(Input::Sharing(generation));
+            return if explicit {
+                (generation != 0).then_some(Input::RequestClipboard(generation))
+            } else {
+                Some(Input::Sharing(generation))
+            };
         }
         if len > MAX_TEXT || generation == 0 {
             return None;
@@ -93,7 +100,11 @@ fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Inp
         if text.contains('\0') {
             return None;
         }
-        return Some(Input::Clipboard { generation, text });
+        return Some(Input::Clipboard {
+            generation,
+            explicit,
+            text,
+        });
     }
     parse(record, width, height)
 }
@@ -158,9 +169,18 @@ impl Held {
                     self.sharing = generation;
                 }
             }
-            Input::Clipboard { generation, text } => {
+            Input::RequestClipboard(generation) => {
                 if generation != 0 && generation == self.sharing {
-                    match session.send_clipboard(&text, true).await {
+                    session.request_clipboard().await?;
+                }
+            }
+            Input::Clipboard {
+                generation,
+                explicit,
+                text,
+            } => {
+                if generation != 0 && generation == self.sharing {
+                    match session.send_clipboard(&text, !explicit).await {
                         Ok(()) | Err(SessionError::InvalidInput(_)) => {}
                         Err(e) => return Err(e),
                     }
@@ -197,6 +217,7 @@ mod tests {
             read_event(&mut msg.as_slice(), control),
             Some(Input::Clipboard {
                 generation: 9,
+                explicit: false,
                 text: text.into()
             })
         );
@@ -214,6 +235,30 @@ mod tests {
         let mut wire = &b"\x05\0\0\0\0\x09\0\0\x05\0\0\0\0\0\0\0"[..];
         assert_eq!(read_event(&mut wire, control), Some(Input::Sharing(9)));
         assert_eq!(read_event(&mut wire, control), Some(Input::Sharing(0)));
+    }
+
+    #[test]
+    fn manual_copy_and_send_require_control_and_a_nonzero_generation() {
+        let control = Some((1280, 720));
+        let request = [5, 1, 0, 0, 0, 9, 0, 0];
+        assert_eq!(
+            read_event(&mut request.as_slice(), control),
+            Some(Input::RequestClipboard(9))
+        );
+        assert_eq!(read_event(&mut request.as_slice(), None), None);
+        for invalid in [[5, 1, 0, 0, 0, 0, 0, 0], [5, 2, 0, 0, 0, 9, 0, 0]] {
+            assert_eq!(read_event(&mut invalid.as_slice(), control), None);
+        }
+        let manual = [5, 1, 0, 0, 0, 9, 0, 1, b'x'];
+        assert_eq!(read_event(&mut manual.as_slice(), None), None);
+        assert_eq!(
+            read_event(&mut manual.as_slice(), control),
+            Some(Input::Clipboard {
+                generation: 9,
+                explicit: true,
+                text: "x".into()
+            })
+        );
     }
 
     #[test]
