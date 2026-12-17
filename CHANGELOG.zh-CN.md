@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.0 — 2026-12-17
+
+- 共享引擎新增实验性 SPICE 与 Proxmox VE 支持，支持控制台票据、来宾剪贴板和动态分辨率。
+- 新增进程内运行的实验性 Mac 高性能引擎，支持通过 WireGuard 和 OpenVPN 传输 TCP 与 UDP。
+- 改进 VNC 远程分辨率调整，并向 XDB 客户端开放多指触控。
+
 ## 2.1.0 — 2026-11-28
 
 - Mac 屏幕共享新增 `--request-permission`，可请远端用户批准连接，无需提供 Mac 账号密码。

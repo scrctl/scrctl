@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.0 — 2026-12-17
+
+- Add experimental SPICE and Proxmox VE support to the shared engine, including console tickets, guest clipboard and display resizing.
+- Add an in-process experimental Mac High Performance engine and support TCP and UDP through WireGuard and OpenVPN.
+- Improve VNC desktop resizing and expose multi-touch input to XDB clients.
+
 ## 2.1.0 — 2026-11-28
 
 - Add `--request-permission` for Mac Screen Sharing. The person at the remote Mac can approve a connection without the viewer supplying account credentials.
