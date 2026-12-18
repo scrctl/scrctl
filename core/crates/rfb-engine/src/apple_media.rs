@@ -50,10 +50,10 @@ impl DirectEndpoints {
         }
         let audio = self.bind_media_port(audio_port).await?;
         let video = self.bind_media_port(video_port).await?;
-        // A scene change can burst several 4K strips while VideoToolbox
+        // A scene change can burst several 4K strips while the decoder
         // is still consuming the previous picture. Reserve headroom before
         // negotiation, without adding a playback delay or changing audio.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         reserve_video_burst(&video);
         Ok(AppleMediaSockets { audio, video })
     }
@@ -72,13 +72,13 @@ impl DirectEndpoints {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 fn reserve_video_burst(video: &UdpSocket) {
     let socket = socket2::SockRef::from(video);
     let Ok(previous) = socket.recv_buffer_size() else {
         return;
     };
-    // Servers and macOS releases can impose different per-socket limits.
+    // Operating systems can impose different per-socket limits.
     // Retain the OS default if no larger request is accepted.
     for bytes in [4 << 20, 2 << 20, 1 << 20] {
         if previous >= bytes || socket.set_recv_buffer_size(bytes).is_ok() {
@@ -87,7 +87,7 @@ fn reserve_video_burst(video: &UdpSocket) {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "android")))]
 #[tokio::test]
 async fn video_burst_reservation_keeps_existing_capacity() {
     let video = UdpSocket::bind("127.0.0.1:0").await.unwrap();
