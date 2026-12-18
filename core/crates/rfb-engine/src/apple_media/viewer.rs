@@ -115,15 +115,28 @@ async fn connect(
 
 /// Cancellation has priority even during setup, congestion or a stalled control channel.
 /// Dropping the one-shot sender also cancels the session.
+#[derive(Default, Clone)]
+pub struct Traffic {
+    pub media: rfb_io::traffic::Traffic,
+    pub control: std::sync::Arc<std::sync::OnceLock<rfb_io::traffic::Traffic>>,
+}
+impl Traffic {
+    pub fn totals(&self) -> (u64, u64) {
+        let (rx, tx) = self.media.totals();
+        let (a, b) = self.control.get().map(|t| t.totals()).unwrap_or_default();
+        (rx + a, tx + b)
+    }
+}
 pub async fn run(
     addr: Ipv4Addr,
     size: (u16, u16),
     credentials: (String, String),
     route: Route,
     mut commands: mpsc::Receiver<Input>,
-    output: mpsc::Sender<Output>,
+    channel: (mpsc::Sender<Output>, Traffic),
     mut stop: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let (output, traffic) = channel;
     let configured = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
@@ -136,6 +149,7 @@ pub async fn run(
         mut feedback,
     } = configured;
     let tiled = size.0 == 3840;
+    let _ = traffic.control.set(conn.session.traffic());
     let mut held = Held::default();
     let mut control = conn.control;
     let mut pacing = PictureLossPacer::new(Instant::now());
@@ -155,6 +169,7 @@ pub async fn run(
         ),
     };
     let pump = async {
+        stream.traffic = traffic.media;
         output
             .send(Output::Ready {
                 ssrc: video.remote_ssrc,

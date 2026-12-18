@@ -155,6 +155,7 @@ pub enum Event {
     Disconnected(Error),
 }
 pub struct Session {
+    traffic: rfb_io::traffic::Traffic,
     display: Arc<Mutex<desktop::Desktop>>,
     events: tokio::sync::Mutex<events::Events>,
     input: Option<mpsc::Sender<Input>>,
@@ -208,6 +209,7 @@ impl Session {
         .map_err(|_| Error::Timeout)?
     }
     async fn start(ep: Endpoint, view_only: bool) -> Result<Self> {
+        let traffic = ep.traffic.clone();
         let (mut main, mut video, id, list, mut mouse) = attach(&ep, view_only).await?;
         let ids: std::collections::BTreeSet<_> = list
             .iter()
@@ -379,6 +381,7 @@ impl Session {
             let _ = emit(&tx, Event::Disconnected(reason)).await;
         });
         Ok(Self {
+            traffic,
             display,
             events: tokio::sync::Mutex::new(events::Events::new(rx)),
             input,
@@ -388,6 +391,9 @@ impl Session {
             audio,
             worker,
         })
+    }
+    pub fn traffic(&self) -> (u64, u64) {
+        self.traffic.totals()
     }
     pub fn disconnect(&self) {
         self.control.close();

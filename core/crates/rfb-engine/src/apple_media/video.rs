@@ -13,6 +13,7 @@ const WINDOW: u16 = 64;
 /// in sequence order; RTCP is delivered immediately without consuming a number.
 /// A lost packet is visible to the depacketizer as a gap, never renumbered.
 pub struct AppleVideoStream {
+    pub(crate) traffic: rfb_io::traffic::Traffic,
     socket: Input,
     tiled: bool,
     tiles: Option<Box<TileOrder>>,
@@ -115,6 +116,7 @@ impl AppleVideoStream {
             Input::Tunnel(socket) => socket.send(packet).await?,
             Input::Framed { .. } => return Err(io::Error::other("expected UDP media")),
         };
+        self.traffic.send(sent);
         if sent != packet.len() {
             return Err(io::Error::other("incomplete feedback"));
         }
@@ -140,6 +142,7 @@ impl AppleVideoStream {
     fn with_input(socket: Input, receiver: AppleVideoReceiver, max_wait: Duration) -> Self {
         Self {
             socket,
+            traffic: Default::default(),
             tiled: false,
             tiles: None,
             receiver,
@@ -193,6 +196,7 @@ impl AppleVideoStream {
                 },
                 None => receive.await?,
             };
+            self.traffic.receive(size);
             match self.receiver.open(&mut self.buffer[..size]) {
                 None => continue,
                 Some(AuthenticatedVideoPacket::Rtcp(packet)) => {

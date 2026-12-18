@@ -3,6 +3,7 @@
 pub mod route;
 pub mod ssh;
 pub mod tcp;
+pub mod traffic;
 pub mod tunnel;
 
 pub use rfb_tunnel::TunnelOptions;

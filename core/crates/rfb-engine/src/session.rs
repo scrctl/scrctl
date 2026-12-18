@@ -727,7 +727,7 @@ struct DiagnosticCounters {
     enabled: AtomicBool,
     received: AtomicU64,
     published: AtomicU64,
-    received_bytes: Arc<AtomicU64>,
+    traffic: rfb_io::traffic::Traffic,
     coalesced_updates: AtomicU64,
     live_pause_count: AtomicU64,
     pixel_encoding_times: Mutex<[Option<std::time::Instant>; PIXEL_ENCODINGS.len()]>,
@@ -774,7 +774,7 @@ impl DiagnosticCounters {
             received_updates: self.received.load(Ordering::Relaxed),
             published_updates: self.published.load(Ordering::Relaxed),
             pending_tcp_bytes: self.pending_tcp_bytes(),
-            received_bytes: self.received_bytes.load(Ordering::Relaxed),
+            received_bytes: self.traffic.received.load(Ordering::Relaxed),
             coalesced_updates: self.coalesced_updates.load(Ordering::Relaxed),
             live_pause_count: self.live_pause_count.load(Ordering::Relaxed),
             live_paused: None,
@@ -1215,14 +1215,19 @@ impl Session {
             }
             None => (MediaReader::Plain(read_half), None),
         };
-        let bytes_read = diagnostics.received_bytes.clone();
+        let bytes_read = diagnostics.traffic.received.clone();
         let ready_bytes = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (frame_update_changes, mode_changes) = mpsc::channel(1);
         let apple_media_control = media.unwrap_or_else(|| broadcast::channel(8).0);
 
-        let writer = tokio::spawn(writer_task(write_half, command_rx, tx));
+        let writer = tokio::spawn(writer_task(
+            write_half,
+            command_rx,
+            diagnostics.traffic.clone(),
+            tx,
+        ));
 
         if !encrypted {
             let mut initial = Vec::new();
@@ -1438,6 +1443,10 @@ impl Session {
         {
             self.writer.abort();
         }
+    }
+
+    pub fn traffic(&self) -> rfb_io::traffic::Traffic {
+        self.diagnostics.traffic.clone()
     }
 
     /// Returns whether a live update subscription is active.
@@ -2101,6 +2110,7 @@ impl Drop for Session {
 async fn writer_task<W>(
     mut write: W,
     mut commands: mpsc::Receiver<WriteCommand>,
+    traffic: rfb_io::traffic::Traffic,
     mut cipher: Option<Box<crate::apple_media::record::Direction>>,
 ) where
     W: AsyncWrite + Unpin,
@@ -2117,6 +2127,7 @@ async fn writer_task<W>(
         if write.write_all(payload).await.is_err() {
             break;
         }
+        traffic.send(payload.len());
     }
     let _ = write.shutdown().await;
 }

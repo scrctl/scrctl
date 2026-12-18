@@ -21,6 +21,7 @@ fn avc_is_optional_and_mjpeg_always_available() {
 }
 
 pub(crate) struct Endpoint {
+    pub traffic: rfb_io::traffic::Traffic,
     pub(crate) route: crate::Route,
     host: String,
     port: u16,
@@ -64,6 +65,7 @@ impl Endpoint {
         }
         let cfg = crate::viewer::tls(roots, subject)?;
         Ok(Self {
+            traffic: Default::default(),
             route: crate::Route::Direct,
             proxy,
             host,
@@ -86,7 +88,11 @@ impl Endpoint {
             None => crate::dial(&self.route, &self.host, self.port).await?,
         };
 
-        let mut io = self.tls.connect(name, tcp).await.map_err(|_| Error::Tls)?;
+        let mut io = self
+            .tls
+            .connect(name, self.traffic.wrap(tcp))
+            .await
+            .map_err(|_| Error::Tls)?;
         let mut req = b"REDQ".to_vec();
         for value in [2u32, 2, 26, session] {
             req.extend(value.to_le_bytes());

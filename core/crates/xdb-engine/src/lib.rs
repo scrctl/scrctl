@@ -55,7 +55,23 @@ fn last_error() -> Error {
     Error::Client(message)
 }
 
-struct Client(NonNull<c_void>);
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+/// Method, JSON and binary payload exchanged with the local XDB service.
+/// These are not compressed device-link bytes.
+#[derive(Clone, Default)]
+pub struct ServiceTraffic(Arc<AtomicU64>, Arc<AtomicU64>);
+impl ServiceTraffic {
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.0.load(Ordering::Relaxed),
+            self.1.load(Ordering::Relaxed),
+        )
+    }
+}
+struct Client(NonNull<c_void>, ServiceTraffic);
 // A client owns its socket and callbacks use no user data or thread-affine state.
 // Exclusive Rust access serializes all SDK calls, including destruction.
 unsafe impl Send for Client {}
@@ -84,7 +100,7 @@ impl Client {
         event: Option<unsafe extern "C" fn(*const c_char, *mut c_void)>,
     ) -> Result<Self, Error> {
         NonNull::new(unsafe { xdb_client_connect(port, event, ptr::null_mut()) })
-            .map(Self)
+            .map(|ptr| Self(ptr, ServiceTraffic::default()))
             .ok_or_else(last_error)
     }
 
@@ -128,7 +144,13 @@ impl Client {
         if raw.is_null() {
             return Err(Error::Client("Missing XDB response JSON".into()));
         }
-        let mut json: Value = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes())
+        let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+        self.1.0.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.1.1.fetch_add(
+            (method.to_bytes().len() + params.as_bytes().len()) as u64,
+            Ordering::Relaxed,
+        );
+        let mut json: Value = serde_json::from_slice(bytes)
             .map_err(|e| Error::Client(format!("Invalid XDB response: {e}")))?;
         if json["ok"].as_bool() != Some(true) {
             return Err(Error::Server {
@@ -149,6 +171,7 @@ impl Client {
             }
             unsafe { std::slice::from_raw_parts(bytes, size) }.to_vec()
         };
+        self.1.0.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok((json["result"].take(), data))
     }
 }
@@ -206,6 +229,9 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn traffic(&self) -> ServiceTraffic {
+        self.client.1.clone()
+    }
     pub fn open(
         port: u16,
         udid: &str,

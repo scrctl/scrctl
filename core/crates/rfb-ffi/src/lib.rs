@@ -720,6 +720,16 @@ pub struct FrameDiagnostics {
     pub recent_pixel_encodings: Vec<String>,
 }
 
+#[derive(uniffi::Record)]
+pub struct TrafficTotals {
+    pub received: u64,
+    pub sent: u64,
+}
+impl From<(u64, u64)> for TrafficTotals {
+    fn from((received, sent): (u64, u64)) -> Self {
+        Self { received, sent }
+    }
+}
 mod dct_backend;
 #[derive(uniffi::Object)]
 pub struct RemoteSession {
@@ -803,6 +813,13 @@ impl RemoteSession {
         }))
     }
 
+    pub fn traffic_totals(&self) -> TrafficTotals {
+        match &self.session {
+            Backend::Rfb(s) => s.traffic().totals(),
+            Backend::Spice(s) => s.traffic(),
+        }
+        .into()
+    }
     pub fn server_name(&self) -> String {
         self.rfb().map_or("SPICE", Session::name).to_owned()
     }

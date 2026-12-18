@@ -65,6 +65,7 @@ pub fn ios_list_devices(
 
 #[derive(uniffi::Object)]
 pub struct IosSession {
+    traffic: xdb_engine::ServiceTraffic,
     session: Mutex<Option<Session>>,
 }
 
@@ -89,8 +90,16 @@ impl IosSession {
     ) -> Result<Arc<Self>, IosError> {
         let session = Session::open(port, &udid, transport.name(), hardware_decode)?;
         Ok(Arc::new(Self {
+            traffic: session.traffic(),
             session: Mutex::new(Some(session)),
         }))
+    }
+
+    pub fn service_received(&self) -> u64 {
+        self.traffic.totals().0
+    }
+    pub fn service_sent(&self) -> u64 {
+        self.traffic.totals().1
     }
 
     /// The timeout bounds time waiting for a new frame on the server.

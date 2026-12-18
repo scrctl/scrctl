@@ -35,6 +35,7 @@ pub enum HpEvent {
 
 #[derive(uniffi::Object)]
 pub struct HpSession {
+    traffic: viewer::Traffic,
     size: (u16, u16),
     runtime: &'static Runtime,
     commands: mpsc::Sender<Input>,
@@ -103,6 +104,8 @@ impl HpSession {
         let (commands, rx) = mpsc::channel(128);
         let (tx, events) = mpsc::channel(512);
         let (cancel, stop) = oneshot::channel();
+        let traffic = viewer::Traffic::default();
+        let counters = traffic.clone();
         // Keep the media reader and its local notification handler on one
         // thread. Neither needs to be Sync or move across executor workers.
         std::thread::Builder::new()
@@ -114,12 +117,13 @@ impl HpSession {
                     (username, password),
                     route,
                     rx,
-                    tx,
+                    (tx, counters),
                     stop,
                 ));
             })
             .map_err(|_| invalid())?;
         Ok(Arc::new(Self {
+            traffic,
             size: (w, h),
             runtime,
             commands,
@@ -129,6 +133,9 @@ impl HpSession {
         }))
     }
 
+    pub fn traffic_totals(&self) -> crate::TrafficTotals {
+        self.traffic.totals().into()
+    }
     pub fn submit(&self, record: Vec<u8>) -> bool {
         !self.closed.load(Ordering::Acquire)
             && parse_record(&record, self.size)
@@ -203,6 +210,7 @@ mod tests {
         let (tx, events) = mpsc::channel(1);
         let (cancel, stop) = oneshot::channel();
         let hp = Arc::new(HpSession {
+            traffic: Default::default(),
             size: (1280, 720),
             runtime,
             commands,
