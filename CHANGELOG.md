@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.1 — 2026-12-18
+
+- Expose per-session traffic counters for upload and download rates and totals.
+- Support committed UTF-8 text in Mac High Performance sessions via the remote clipboard.
+- Increase the Android receive buffer for bursts during rapid desktop changes.
+
 ## 2.3.0 — 2026-12-17
 
 - Add experimental SPICE and Proxmox VE support to the shared engine, including console tickets, guest clipboard and display resizing.
