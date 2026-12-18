@@ -1710,6 +1710,18 @@ impl Session {
         self.send(message).await
     }
 
+    pub(crate) async fn paste_apple_text(&self, text: &str) -> Result<(), SessionError> {
+        if !self.apple_pasteboard {
+            return Err(SessionError::InvalidInput("Apple pasteboard unavailable."));
+        }
+        self.send(apple_input::client_pasteboard_message(text))
+            .await?;
+        self.send_key(true, 0xffeb).await?;
+        self.send_key(true, u32::from(b'v')).await?;
+        self.send_key(false, u32::from(b'v')).await?;
+        self.send_key(false, 0xffeb).await
+    }
+
     /// Restricts incremental update requests to a framebuffer region and asks
     /// the server for that region right away. `None` restores full-screen
     /// updates.

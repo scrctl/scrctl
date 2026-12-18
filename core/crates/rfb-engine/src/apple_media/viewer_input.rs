@@ -21,6 +21,7 @@ pub enum Input {
     },
     Release,
     PictureLoss,
+    Paste(String),
     Sharing(u32),
     RequestClipboard(u32),
     Clipboard {
@@ -87,18 +88,19 @@ pub fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option
     let Some((width, height)) = control else {
         return (record == [4, 0, 0, 0, 0, 0, 0, 0]).then_some(Input::PictureLoss);
     };
-    if record[0] == 5 && record[1] <= 1 {
+    let paste = record[0] == 6 && record[1..6] == [0; 5];
+    if paste || (record[0] == 5 && record[1] <= 1) {
         let explicit = record[1] == 1;
         let generation = u32::from_be_bytes(record[2..6].try_into().ok()?);
         let len = usize::from(u16::from_be_bytes([record[6], record[7]]));
-        if len == 0 {
+        if len == 0 && !paste {
             return if explicit {
                 (generation != 0).then_some(Input::RequestClipboard(generation))
             } else {
                 Some(Input::Sharing(generation))
             };
         }
-        if len > MAX_TEXT || generation == 0 {
+        if len == 0 || len > MAX_TEXT || (!paste && generation == 0) {
             return None;
         }
         let mut bytes = vec![0; len];
@@ -106,6 +108,9 @@ pub fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option
         let text = String::from_utf8(bytes).ok()?;
         if text.contains('\0') {
             return None;
+        }
+        if paste {
+            return Some(Input::Paste(text));
         }
         return Some(Input::Clipboard {
             generation,
@@ -177,6 +182,12 @@ impl Held {
                     }
                 }
             }
+            Input::Paste(text) => {
+                // One explicit commit, independent of bidirectional sharing.
+                if self.keys.is_empty() && self.pointer.is_none() {
+                    session.paste_apple_text(&text).await?;
+                }
+            }
             Input::Release => self.release(session).await?,
             Input::Ignore | Input::PictureLoss => {}
         }
@@ -226,6 +237,23 @@ impl PictureLossPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paste_is_a_single_control_only_utf8_commit() {
+        let size = (1920, 1080);
+        let mut msg = vec![6, 0, 0, 0, 0, 0, 0, 7];
+        assert!(parse_record(&msg, size).is_none());
+        msg.extend_from_slice("中🍎".as_bytes());
+        assert!(read_event(&mut msg.as_slice(), None).is_none());
+        assert_eq!(parse_record(&msg, size), Some(Input::Paste("中🍎".into())));
+        for i in [1, 5, 7, 8] {
+            let mut bad = msg.clone();
+            bad[i] = 1;
+            assert!(parse_record(&bad, size).is_none());
+        }
+        assert!(parse_record(&[6, 0, 0, 0, 0, 0, 0, 0], size).is_none());
+        assert!(parse_record(&[6, 0, 0, 0, 0, 0, 0, 1, 0], size).is_none());
+    }
+
     #[test]
     fn rejects_partial_or_concatenated_records() {
         let size = (1280, 720);
