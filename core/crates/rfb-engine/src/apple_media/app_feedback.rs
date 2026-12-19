@@ -1,0 +1,160 @@
+//! AVConference's video RTCP APP messages. The APP header subtype is zero;
+//! the numeric LTR selector and ASCII RCTL selector occupy the name field.
+//! Interop reference: Chapoly1305/iShareScreen, proxy/protocol/rtcp.py.
+use super::VideoFeedback;
+use std::time::Duration;
+use tokio::time::Instant;
+
+pub(super) const PERIOD: Duration = Duration::from_millis(50);
+
+pub(super) struct AppFeedback {
+    start: Instant,
+    last: Option<u16>,
+    ceiling: u16,
+    estimate: u16,
+    loss: u16,
+}
+
+impl AppFeedback {
+    pub(super) fn new(now: Instant, size: (u16, u16)) -> Self {
+        // Stay within the previously observed target rates rather than
+        // asking for a large link budget merely because the LAN is fast.
+        let ceiling = match size.0 {
+            3840 => 20771,
+            1920 => 5490,
+            _ => 3000,
+        };
+        Self {
+            start: now,
+            last: None,
+            ceiling,
+            estimate: ceiling,
+            loss: 0,
+        }
+    }
+
+    // Only the base strip has an acknowledgement path. The number must
+    // come from the decoded HEVC access unit, never from local frame counts.
+    pub(super) fn acknowledge(
+        &mut self,
+        order: u16,
+        feedback: &mut VideoFeedback,
+    ) -> Option<Vec<u8>> {
+        if self
+            .last
+            .is_some_and(|last| order.wrapping_sub(last) as i16 <= 0)
+        {
+            return None;
+        }
+        self.last = Some(order);
+        feedback.app(5u32.to_be_bytes(), &u32::from(order).to_be_bytes())
+    }
+
+    pub(super) fn update_loss(&mut self, expected: u64, received: u64) {
+        if expected == 0 {
+            return;
+        }
+        let missing = expected.saturating_sub(received);
+        self.loss = ((missing * 100 + expected / 2) / expected).min(100) as u16;
+        if self.loss >= 2 {
+            self.estimate = (self.estimate - self.estimate / 4).max(self.ceiling / 4);
+        } else if missing == 0 && expected >= 16 {
+            self.estimate = (self.estimate + self.ceiling / 20).min(self.ceiling);
+        }
+    }
+
+    pub(super) fn rate(
+        &self,
+        now: Instant,
+        (arrival, ts): (Instant, u32),
+        feedback: &mut VideoFeedback,
+    ) -> Option<Vec<u8>> {
+        let delay = now.duration_since(arrival);
+        if delay > PERIOD * 4 {
+            return None;
+        }
+        let clock = (now.duration_since(self.start).as_micros() * 1024 / 1_000_000) as u16;
+        let mut body = [0u8; 20];
+        body[..4].copy_from_slice(&[0x85, 0, 0, 4]);
+        body[4..6].copy_from_slice(&(ts as u16).to_be_bytes());
+        body[10..12].copy_from_slice(&(delay.as_millis() as u16).to_be_bytes());
+        body[12..14].copy_from_slice(&clock.to_be_bytes());
+        // Do not invent one-way delay or burst length without a measurement.
+        body[16..18].copy_from_slice(&self.loss.to_be_bytes());
+        body[18..].copy_from_slice(&self.estimate.to_be_bytes());
+        feedback.app(*b"RCTL", &body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apple_media::{
+        AppleVideoReceiver, AuthenticatedVideoPacket,
+        reports::Reports,
+        viewer_input::{Input, parse_record},
+    };
+
+    #[test]
+    fn decode_receipt_wrap_and_wire_format() {
+        let mut f = VideoFeedback::new(12, 13, &[1; 32], &[2; 14]).unwrap();
+        let mut peer = AppleVideoReceiver::new(12, 100, &[1; 32], &[2; 14]).unwrap();
+        let mut app = AppFeedback::new(Instant::now(), (3840, 2160));
+        assert_eq!(
+            parse_record(&[7, 0, 0, 0, 0, 0, 255, 255], (3840, 2160)),
+            Some(Input::DecodedStrip(65535))
+        );
+        assert!(parse_record(&[7, 0, 1, 0, 0, 0, 0, 1], (3840, 2160)).is_none());
+        let mut pkt = app.acknowledge(65535, &mut f).unwrap();
+        assert_eq!(pkt.len(), 30);
+        let Some(AuthenticatedVideoPacket::Rtcp(body)) = peer.open(&mut pkt) else {
+            panic!()
+        };
+        assert_eq!(
+            body,
+            &[128, 204, 0, 3, 0, 0, 0, 12, 0, 0, 0, 5, 0, 0, 255, 255]
+        );
+        assert!(app.acknowledge(65535, &mut f).is_none());
+        assert!(app.acknowledge(0, &mut f).is_some());
+        assert!(app.acknowledge(65534, &mut f).is_none());
+    }
+
+    #[test]
+    fn rate_echo_once_delay_clock_and_loss_budget() {
+        let now = Instant::now();
+        let mut f = VideoFeedback::new(12, 13, &[1; 32], &[2; 14]).unwrap();
+        let mut peer = AppleVideoReceiver::new(12, 100, &[1; 32], &[2; 14]).unwrap();
+        let mut r = Reports::new(13);
+        let mut app = AppFeedback::new(now, (1920, 1080));
+        assert!(!r.has_echo());
+        r.rtp(&[128, 100, 0, 1, 1, 2, 3, 4, 0, 0, 0, 13], now);
+        r.rtp(&[128, 100, 0, 3, 1, 2, 3, 5, 0, 0, 0, 13], now);
+        assert_eq!(r.interval(), (3, 2));
+        let mut packet = app
+            .rate(now + PERIOD, r.take_echo().unwrap(), &mut f)
+            .unwrap();
+        assert!(!r.has_echo());
+        assert_eq!(packet.len(), 46);
+        let Some(AuthenticatedVideoPacket::Rtcp(body)) = peer.open(&mut packet) else {
+            panic!()
+        };
+        assert_eq!(&body[..12], b"\x80\xcc\0\x07\0\0\0\x0cRCTL");
+        assert_eq!(
+            &body[12..],
+            &[
+                133, 0, 0, 4, 3, 5, 0, 0, 0, 0, 0, 50, 0, 51, 0, 0, 0, 0, 21, 114
+            ]
+        );
+        assert!(
+            app.rate(now + Duration::from_secs(1), (now, 12), &mut f)
+                .is_none()
+        );
+        app.update_loss(100, 95);
+        assert_eq!(app.loss, 5);
+        assert!(app.estimate < 5490);
+        for _ in 0..100 {
+            app.update_loss(100, 100);
+        }
+        assert_eq!(app.estimate, 5490);
+    }
+}

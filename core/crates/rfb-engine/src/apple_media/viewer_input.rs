@@ -21,6 +21,7 @@ pub enum Input {
     },
     Release,
     PictureLoss,
+    DecodedStrip(u16),
     Paste(String),
     Sharing(u32),
     RequestClipboard(u32),
@@ -85,6 +86,11 @@ pub fn parse_record(mut data: &[u8], size: (u16, u16)) -> Option<Input> {
 pub fn read_event(source: &mut impl Read, control: Option<(u16, u16)>) -> Option<Input> {
     let mut record = [0; 8];
     source.read_exact(&mut record).ok()?;
+    if record[..6] == [7, 0, 0, 0, 0, 0] {
+        return Some(Input::DecodedStrip(u16::from_be_bytes([
+            record[6], record[7],
+        ])));
+    }
     let Some((width, height)) = control else {
         return (record == [4, 0, 0, 0, 0, 0, 0, 0]).then_some(Input::PictureLoss);
     };
@@ -189,7 +195,7 @@ impl Held {
                 }
             }
             Input::Release => self.release(session).await?,
-            Input::Ignore | Input::PictureLoss => {}
+            Input::Ignore | Input::PictureLoss | Input::DecodedStrip(_) => {}
         }
         Ok(())
     }

@@ -2,6 +2,7 @@
 //! Neither connection setup nor the steady-state loop needs a separate executable.
 use super::{
     AppleMediaStartup, AppleVideoStream, AuthenticatedVideoPacket,
+    app_feedback::{AppFeedback, PERIOD},
     sdr::{Layout, SdrSession},
     viewer_input::{Held, Input, MAX_TEXT, PictureLossPacer},
 };
@@ -172,7 +173,10 @@ pub async fn run(
         stream.traffic = traffic.media;
         stream.reports = Some(super::reports::Reports::new(video.remote_ssrc));
         let interval = Duration::from_secs(1);
-        let mut report_due = Instant::now() + interval;
+        let start = Instant::now();
+        let mut report_due = start + interval;
+        let mut rate_due = start + PERIOD;
+        let mut app = AppFeedback::new(start, size);
         output
             .send(Output::Ready {
                 ssrc: video.remote_ssrc,
@@ -189,7 +193,10 @@ pub async fn run(
             if Instant::now() >= report_due {
                 let now = Instant::now();
                 report_due = now + interval;
-                let blocks = stream.reports.as_mut().unwrap().blocks(now);
+                let reports = stream.reports.as_mut().unwrap();
+                let (expected, received) = reports.interval();
+                app.update_loss(expected, received);
+                let blocks = reports.blocks(now);
                 if !blocks.is_empty() {
                     let packet = feedback
                         .receiver_report(&blocks)
@@ -198,7 +205,17 @@ pub async fn run(
                     let _ = timeout(Duration::from_millis(10), stream.send_control(&packet)).await;
                 }
             }
+            if Instant::now() >= rate_due {
+                let now = Instant::now();
+                rate_due = now + PERIOD;
+                if let Some(echo) = stream.reports.as_mut().unwrap().take_echo()
+                    && let Some(packet) = app.rate(now, echo, &mut feedback)
+                {
+                    let _ = timeout(Duration::from_millis(2), stream.send_control(&packet)).await;
+                }
+            }
             let message = tokio::select! {
+                _ = tokio::time::sleep_until(rate_due), if stream.reports.as_ref().unwrap().has_echo() => continue,
                 _ = tokio::time::sleep_until(report_due) => continue,
                 _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
                 packet=stream.recv()=>match packet? {
@@ -209,6 +226,11 @@ pub async fn run(
                     match input {
                         None=>break,
                         Some(Input::PictureLoss)=>pacing.request(),
+                        Some(Input::DecodedStrip(order)) => {
+                            if tiled && let Some(packet) = app.acknowledge(order,&mut feedback) {
+                                let _ = timeout(Duration::from_millis(2), stream.send_control(&packet)).await;
+                            }
+                        }
                         Some(event)=>held.send(&conn.session,event).await?,
                     }
                     continue;

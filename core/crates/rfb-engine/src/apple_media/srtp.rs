@@ -68,6 +68,18 @@ impl VideoFeedback {
         self.protect(packet)
     }
 
+    #[cfg(feature = "portable-media")]
+    pub(super) fn app(&mut self, name: [u8; 4], payload: &[u8]) -> Option<Vec<u8>> {
+        if !matches!(payload.len(), 4 | 20) {
+            return None;
+        }
+        let mut packet = vec![0x80, 204, 0, 2 + (payload.len() / 4) as u8];
+        packet.extend(self.sender.to_be_bytes());
+        packet.extend(name);
+        packet.extend_from_slice(payload);
+        self.protect(packet)
+    }
+
     fn protect(&mut self, mut packet: Vec<u8>) -> Option<Vec<u8>> {
         if self.index >= 1 << 31 {
             return None;

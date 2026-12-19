@@ -63,6 +63,7 @@ impl Source {
 pub(super) struct Reports {
     base: u32,
     sources: [Source; 4],
+    echo: Option<(Instant, u32)>,
 }
 
 impl Reports {
@@ -82,11 +83,9 @@ impl Reports {
         if packet.len() >= 12
             && let Some(s) = self.source(&packet[8..12])
         {
-            s.receive(
-                u16::from_be_bytes([packet[2], packet[3]]),
-                u32::from_be_bytes(packet[4..8].try_into().unwrap()),
-                now,
-            );
+            let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+            s.receive(u16::from_be_bytes([packet[2], packet[3]]), ts, now);
+            self.echo = Some((now, ts));
         }
     }
 
@@ -113,6 +112,26 @@ impl Reports {
             }
             data = tail;
         }
+    }
+
+    pub(super) fn has_echo(&self) -> bool {
+        self.echo.is_some()
+    }
+
+    pub(super) fn take_echo(&mut self) -> Option<(Instant, u32)> {
+        self.echo.take()
+    }
+
+    pub(super) fn interval(&self) -> (u64, u64) {
+        self.sources
+            .iter()
+            .filter_map(|s| {
+                Some((
+                    s.highest - s.first? + 1 - s.previous.0,
+                    s.received - s.previous.1,
+                ))
+            })
+            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
     }
 
     pub(super) fn blocks(&mut self, now: Instant) -> Vec<u8> {
