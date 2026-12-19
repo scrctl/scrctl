@@ -153,6 +153,7 @@ pub async fn run(
     let _ = traffic.control.set(conn.session.traffic());
     let mut held = Held::default();
     let mut control = conn.control;
+    let mut motion = super::app_feedback::MotionRecovery::default();
     let mut pacing = PictureLossPacer::new(Instant::now());
     // Hold the tunnel audio binding alongside video until teardown.
     let (_audio, mut stream) = match conn.sockets {
@@ -187,6 +188,7 @@ pub async fn run(
             .map_err(|_| "closed")?;
         loop {
             if pacing.take_due(Instant::now()) {
+                motion.requested(Instant::now());
                 let packet = feedback.picture_loss().ok_or("feedback exhausted")?;
                 timeout(Duration::from_millis(250), stream.send_feedback(&packet)).await??;
             }
@@ -219,7 +221,12 @@ pub async fn run(
                 _ = tokio::time::sleep_until(report_due) => continue,
                 _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
                 packet=stream.recv()=>match packet? {
-                    AuthenticatedVideoPacket::Rtp(bytes)=> Output::Video(bytes.to_vec()),
+                    AuthenticatedVideoPacket::Rtp(bytes)=> {
+                        if size == (1920, 1080) && motion.packet(bytes, Instant::now()) {
+                            pacing.request();
+                        }
+                        Output::Video(bytes.to_vec())
+                    },
                     AuthenticatedVideoPacket::Rtcp(_)=>continue,
                 },
                 input=commands.recv()=> {

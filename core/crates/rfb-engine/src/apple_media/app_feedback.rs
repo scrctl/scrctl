@@ -88,6 +88,78 @@ impl AppFeedback {
     }
 }
 
+// Mode 5 can drift after sustained large, low-cadence pictures even with
+// continuous RTP sequences. This is a heuristic, not proof of decode loss.
+// Count pictures, not fragments; a normal 60 Hz tick is 400 sender units.
+#[derive(Default)]
+pub(super) struct MotionRecovery {
+    previous: Option<u32>,
+    bytes: usize,
+    delayed: u16,
+    large: u16,
+    remaining: u8,
+    quiet: u8,
+    last_request: Option<Instant>,
+}
+
+impl MotionRecovery {
+    pub(super) fn requested(&mut self, now: Instant) {
+        *self = Self {
+            last_request: Some(now),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn packet(&mut self, packet: &[u8], now: Instant) -> bool {
+        if packet.len() < 12
+            || self
+                .last_request
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(packet.len());
+        if packet[1] & 128 == 0 {
+            return false;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        let Some(prev) = self.previous.replace(ts) else {
+            return false;
+        };
+        let step = ts.wrapping_sub(prev);
+        if step == 0 || step > 6000 {
+            self.delayed = 0;
+            self.large = 0;
+            self.remaining = 0;
+            self.quiet = 0;
+            return false;
+        }
+        self.delayed = ((self.delayed << 1) | u16::from(step >= 800)) & 0xfff;
+        self.large = ((self.large << 1) | u16::from(bytes >= 12000)) & 0xfff;
+        if self.delayed.count_ones() >= 8 && (self.delayed & self.large).count_ones() >= 4 {
+            self.remaining = 48;
+        }
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        self.quiet = if bytes < 5000 && step <= 800 {
+            self.quiet + 1
+        } else {
+            0
+        };
+        if self.quiet >= 6 {
+            self.requested(now);
+            return true;
+        }
+        if self.remaining == 0 {
+            self.quiet = 0;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +168,47 @@ mod tests {
         reports::Reports,
         viewer_input::{Input, parse_record},
     };
+
+    #[test]
+    fn refresh_only_when_sustained_slow_large_frames_settle() {
+        let mut m = MotionRecovery::default();
+        let mut t = u32::MAX - 1200;
+        let now = Instant::now();
+        let mut feed = |step: u32, len: usize, at: Instant| {
+            t = t.wrapping_add(step);
+            let mut p = vec![0; len / 2];
+            p[4..8].copy_from_slice(&t.to_be_bytes());
+            assert!(!m.packet(&p, at));
+            p[1] = 128;
+            m.packet(&p, at)
+        };
+        for (step, len) in [(400, 18000), (800, 1800), (400, 1800)] {
+            for _ in 0..80 {
+                assert!(!feed(step, len, now));
+            }
+        }
+        for _ in 0..20 {
+            assert!(!feed(1200, 16000, now));
+        }
+        for _ in 0..5 {
+            assert!(!feed(400, 2400, now));
+        }
+        assert!(feed(400, 2400, now));
+        for _ in 0..20 {
+            assert!(!feed(1200, 16000, now));
+        }
+        for _ in 0..10 {
+            assert!(!feed(400, 2400, now));
+        }
+        let later = now + Duration::from_secs(6);
+        for _ in 0..20 {
+            assert!(!feed(1200, 16000, later));
+        }
+        assert!(!feed(12000, 16000, later));
+        for _ in 0..10 {
+            assert!(!feed(400, 2400, later));
+        }
+    }
 
     #[test]
     fn decode_receipt_wrap_and_wire_format() {
