@@ -17,11 +17,13 @@ pub(super) struct AppFeedback {
 
 impl AppFeedback {
     pub(super) fn new(now: Instant, size: (u16, u16)) -> Self {
-        // Stay within the previously observed target rates rather than
-        // asking for a large link budget merely because the LAN is fast.
+        // RCTL reports link capacity in kb/s, not the encoder target. On a
+        // clean 1080p LAN, reporting 5490 reduced the target to 3522 and
+        // caused persistent prediction drift on desktop transitions.
+        // 8600 leaves room for overhead while retaining the 5490 target.
         let ceiling = match size.0 {
             3840 => 20771,
-            1920 => 5490,
+            1920 => 8600,
             _ => 3000,
         };
         Self {
@@ -142,7 +144,7 @@ mod tests {
         assert_eq!(
             &body[12..],
             &[
-                133, 0, 0, 4, 3, 5, 0, 0, 0, 0, 0, 50, 0, 51, 0, 0, 0, 0, 21, 114
+                133, 0, 0, 4, 3, 5, 0, 0, 0, 0, 0, 50, 0, 51, 0, 0, 0, 0, 33, 152
             ]
         );
         assert!(
@@ -151,10 +153,10 @@ mod tests {
         );
         app.update_loss(100, 95);
         assert_eq!(app.loss, 5);
-        assert!(app.estimate < 5490);
+        assert_eq!(app.estimate, 6450);
         for _ in 0..100 {
             app.update_loss(100, 100);
         }
-        assert_eq!(app.estimate, 5490);
+        assert_eq!(app.estimate, 8600);
     }
 }
