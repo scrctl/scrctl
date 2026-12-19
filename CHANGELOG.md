@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.2 — 2026-12-19
+
+- Improve Mac High Performance video feedback and acknowledge decoded base strips in 4K sessions.
+- Reduce persistent artifacts during rapid 1080p desktop changes. Request a fresh picture when a sustained burst of large, low-cadence frames settles, without periodic refreshes.
+
 ## 2.3.1 — 2026-12-18
 
 - Expose per-session traffic counters for upload and download rates and totals.
