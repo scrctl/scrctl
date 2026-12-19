@@ -14,6 +14,8 @@ use crate::session::{Event, Session, SessionConfig, SessionError};
 pub mod negotiation;
 pub(crate) mod record;
 pub mod sdr;
+#[cfg(feature = "portable-media")]
+mod reports;
 mod srtp;
 mod video;
 #[cfg(feature = "portable-media")]

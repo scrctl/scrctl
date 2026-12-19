@@ -170,6 +170,9 @@ pub async fn run(
     };
     let pump = async {
         stream.traffic = traffic.media;
+        stream.reports = Some(super::reports::Reports::new(video.remote_ssrc));
+        let interval = Duration::from_secs(1);
+        let mut report_due = Instant::now() + interval;
         output
             .send(Output::Ready {
                 ssrc: video.remote_ssrc,
@@ -183,7 +186,20 @@ pub async fn run(
                 let packet = feedback.picture_loss().ok_or("feedback exhausted")?;
                 timeout(Duration::from_millis(250), stream.send_feedback(&packet)).await??;
             }
+            if Instant::now() >= report_due {
+                let now = Instant::now();
+                report_due = now + interval;
+                let blocks = stream.reports.as_mut().unwrap().blocks(now);
+                if !blocks.is_empty() {
+                    let packet = feedback
+                        .receiver_report(&blocks)
+                        .ok_or("feedback exhausted")?;
+                    // Optional telemetry must not disconnect or block video on congestion.
+                    let _ = timeout(Duration::from_millis(10), stream.send_control(&packet)).await;
+                }
+            }
             let message = tokio::select! {
+                _ = tokio::time::sleep_until(report_due) => continue,
                 _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
                 packet=stream.recv()=>match packet? {
                     AuthenticatedVideoPacket::Rtp(bytes)=> Output::Video(bytes.to_vec()),

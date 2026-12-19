@@ -18,6 +18,8 @@ pub struct AppleVideoStream {
     tiled: bool,
     tiles: Option<Box<TileOrder>>,
     receiver: AppleVideoReceiver,
+    #[cfg(feature = "portable-media")]
+    pub(super) reports: Option<super::reports::Reports>,
     order: Reorder,
     buffer: Vec<u8>,
 }
@@ -110,6 +112,10 @@ impl AppleVideoStream {
         if packet.len() != 26 || !packet.starts_with(&[0x81, 206, 0, 2]) {
             return Err(io::Error::other("invalid video feedback"));
         }
+        self.send_control(packet).await
+    }
+
+    pub(super) async fn send_control(&self, packet: &[u8]) -> io::Result<()> {
         let sent = match &self.socket {
             Input::Udp(socket) => socket.send(packet).await?,
             #[cfg(feature = "portable-media")]
@@ -146,6 +152,8 @@ impl AppleVideoStream {
             tiled: false,
             tiles: None,
             receiver,
+            #[cfg(feature = "portable-media")]
+            reports: None,
             order: Reorder {
                 next: None,
                 pending: Vec::new(),
@@ -200,10 +208,18 @@ impl AppleVideoStream {
             match self.receiver.open(&mut self.buffer[..size]) {
                 None => continue,
                 Some(AuthenticatedVideoPacket::Rtcp(packet)) => {
+                    #[cfg(feature = "portable-media")]
+                    if let Some(stats) = &mut self.reports {
+                        stats.rtcp(packet, Instant::now());
+                    }
                     let len = packet.len();
                     return Ok(AuthenticatedVideoPacket::Rtcp(&self.buffer[..len]));
                 }
                 Some(AuthenticatedVideoPacket::Rtp(packet)) => {
+                    #[cfg(feature = "portable-media")]
+                    if let Some(stats) = &mut self.reports {
+                        stats.rtp(packet, Instant::now());
+                    }
                     let deliver = match self.tiles.as_mut() {
                         Some(tiles) => tiles.accept_now(packet, Instant::now()),
                         None => self.tiled || self.order.accept_now(packet, Instant::now()),

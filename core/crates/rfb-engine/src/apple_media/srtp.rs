@@ -49,6 +49,25 @@ impl VideoFeedback {
         self.protect(packet)
     }
 
+    /// Compound RR + SDES. The random session SSRC is also an ephemeral
+    /// CNAME, never the user's account or device name. Share PLI's index.
+    #[cfg(feature = "portable-media")]
+    pub(super) fn receiver_report(&mut self, blocks: &[u8]) -> Option<Vec<u8>> {
+        if !blocks.len().is_multiple_of(24) || !(24..=96).contains(&blocks.len()) {
+            return None;
+        }
+        let count = (blocks.len() / 24) as u8;
+        let mut packet = vec![0x80 | count, 201, 0, 1 + 6 * count];
+        packet.extend(self.sender.to_be_bytes());
+        packet.extend_from_slice(blocks);
+        packet.extend([0x81, 202, 0, 4]);
+        packet.extend(self.sender.to_be_bytes());
+        packet.extend([1, 8]);
+        packet.extend(format!("{:08x}", self.sender).as_bytes());
+        packet.extend([0, 0]);
+        self.protect(packet)
+    }
+
     fn protect(&mut self, mut packet: Vec<u8>) -> Option<Vec<u8>> {
         if self.index >= 1 << 31 {
             return None;
