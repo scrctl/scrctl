@@ -74,7 +74,9 @@ fn video_settings(ssrc: u32, layout: Layout) -> Message {
     if tiled {
         v.int(6, 4);
     }
-    v.int(7, 1);
+    // Only tiled HEVC supplies the DONL needed for a decoded LTR receipt.
+    // Single-picture streams must not promise acknowledgements we cannot send.
+    v.int(7, u64::from(tiled));
     v.int(8, 255);
     if tiled {
         v.int(9, 1);
@@ -332,6 +334,7 @@ mod tests {
             let enc = unpack(&n.video).unwrap();
             let v = fields(child(&fields(&enc).unwrap(), 5).unwrap()).unwrap();
             assert_eq!(number(&v, 1), Some(n.local_video));
+            assert_eq!(number(&v, 7), Some(if count == 1 { 0 } else { 1 }));
             let (a, b) = reply(count, 100, 14);
             assert_eq!(
                 n.accept(&a, &b),
