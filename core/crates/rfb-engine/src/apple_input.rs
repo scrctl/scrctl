@@ -12,7 +12,7 @@
 //! [0]     0xFF
 //! [1]     1 while the key is down, 0 on release
 //! [2..4]  0
-//! [4..6]  u16 BE "key event" (the Unicode character of the key, 0 if none)
+//! [4..6]  u16 BE "key event" (character or special keysym, 0 if none)
 //! [6..10] u32 BE microseconds since the previous input event
 //! [10..13] 0
 //! [13]    0x2F
@@ -27,7 +27,7 @@
 //!
 //! Note that this differs from the previously assumed layout: the macOS key
 //! code lives at `[14..16]`, while `[4..6]` carries the Unicode character.
-//! Both fields are filled so the message matches VNCKit byte for byte.
+//! BackSpace and Return need X11 keysyms in the event field at the login window.
 //!
 //! # Server pasteboard
 //!
@@ -120,7 +120,7 @@ impl std::error::Error for AppleInputError {}
 /// See the module documentation for the verified field layout.
 pub fn apple_key_header(keysym: u32, down: bool, delta_us: u32) -> Option<[u8; AES_KEY_LEN]> {
     let keycode = keysym_to_apple_keycode(keysym)?;
-    let character = keysym_to_apple_character(keysym).unwrap_or(0);
+    let character = apple_key_event_value(keysym).unwrap_or(0);
 
     let mut header = [0u8; AES_KEY_LEN];
     header[0] = KEY_HEADER_TAG;
@@ -297,18 +297,16 @@ pub fn keysym_to_apple_keycode(keysym: u32) -> Option<u16> {
     Some(code)
 }
 
-/// The Unicode character VNCKit would put in the `key event` field.
-///
-/// Printable Latin-1 keysyms map to themselves. macOS reports function keys
-/// in the `U+F700..U+F70F` range, which is reproduced here so a message is
-/// byte-identical to VNCKit's. Modifier keys report `None` (the field is 0).
-fn keysym_to_apple_character(keysym: u32) -> Option<u16> {
+/// Character or special key symbol for the Apple event field.
+/// The login window interprets DEL and CR as unsupported keysyms even when
+/// the physical key codes are correct. Keep BackSpace and Return intact.
+fn apple_key_event_value(keysym: u32) -> Option<u16> {
     let character = match keysym {
         0x20..=0x7e => keysym as u16,
-        0xff08 => 0x7f,            // BackSpace -> DEL
+        0xff08 => 0xff08,          // BackSpace
         0xff09 => 0x09,            // Tab
         0xff0a => 0x0a,            // Linefeed
-        0xff0d => 0x0d,            // Return
+        0xff0d => 0xff0d,          // Return
         0xff1b => 0x1b,            // Escape
         0xff50 | 0xff58 => 0xf729, // Home
         0xff51 => 0xf702,          // Left
@@ -739,13 +737,21 @@ mod tests {
         assert_eq!(header[13], 0x2f);
         assert_eq!(&header[14..16], &[0x00, 0x00]);
 
-        let return_header = apple_key_header(XK_RETURN, false, 0).unwrap();
-        assert_eq!(&return_header[4..6], &[0x00, 0x0d]);
-        assert_eq!(&return_header[14..16], &[0x00, 0x24]);
-
         let left = apple_key_header(XK_LEFT, true, 7).unwrap();
         assert_eq!(&left[4..6], &[0xf7, 0x02]);
         assert_eq!(&left[14..16], &[0x00, 0x7b]);
+    }
+
+    #[test]
+    fn login_keys_preserve_keysym_and_physical_code_on_both_edges() {
+        for (symbol, code) in [(XK_BACK_SPACE, 51u16), (XK_RETURN, 36u16)] {
+            for down in [true, false] {
+                let header = apple_key_header(symbol, down, 0).unwrap();
+                assert_eq!(header[1], u8::from(down));
+                assert_eq!(&header[4..6], &(symbol as u16).to_be_bytes());
+                assert_eq!(&header[14..16], &code.to_be_bytes());
+            }
+        }
     }
 
     #[test]
