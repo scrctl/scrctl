@@ -1225,7 +1225,15 @@ impl RemoteSession {
 
     /// Copies a sampled BGRA region, serializing the pixels in bulk for display.
     fn frame_pixels_scaled(&self, rect: Rect, scale: u16) -> frame_pixels::FramePixels {
-        frame_pixels::FramePixels(self.copy_region_scaled(rect, scale))
+        use frame_pixels::FramePixels;
+        match &self.session {
+            Backend::Rfb(s) => FramePixels::prefixed(s.copy_region_with_prefix(
+                rect.into(),
+                scale,
+                &FramePixels::PREFIX,
+            )),
+            Backend::Spice(s) => FramePixels::from_pixels(s.copy_region(rect.into(), scale)),
+        }
     }
 }
 

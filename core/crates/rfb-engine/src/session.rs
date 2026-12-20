@@ -1458,6 +1458,17 @@ impl Session {
         copy_region_scaled_from(&framebuffer, rect, scale)
     }
 
+    /// Return a pixel region with space for a transport-specific header.
+    pub fn copy_region_with_prefix(
+        &self,
+        rect: Rect,
+        scale: u16,
+        prefix: &[u8],
+    ) -> Option<Vec<u8>> {
+        let framebuffer = self.framebuffer.lock().ok()?;
+        rfb_codec::copy_region_with_prefix(&framebuffer, rect, scale, prefix)
+    }
+
     /// Wake pending event consumers and finish the writer after accepted input.
     /// A stalled TCP peer must not keep the transport alive indefinitely.
     pub async fn disconnect(&self) {

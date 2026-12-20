@@ -32,24 +32,7 @@ pub struct Framebuffer {
 }
 
 pub fn copy_region_from(framebuffer: &Framebuffer, rect: Rect) -> Option<Vec<u8>> {
-    let width = usize::from(framebuffer.width());
-    let height = usize::from(framebuffer.height());
-    let x = usize::from(rect.x);
-    let y = usize::from(rect.y);
-    let rect_width = usize::from(rect.width);
-    let rect_height = usize::from(rect.height);
-    if rect_width == 0 || rect_height == 0 || x + rect_width > width || y + rect_height > height {
-        return None;
-    }
-
-    let stride = width * 4;
-    let row_bytes = rect_width * 4;
-    let mut out = Vec::with_capacity(row_bytes * rect_height);
-    for row in 0..rect_height {
-        let start = (y + row) * stride + x * 4;
-        out.extend_from_slice(&framebuffer.pixels()[start..start + row_bytes]);
-    }
-    Some(out)
+    copy_region_scaled_from(framebuffer, rect, 1)
 }
 
 pub fn copy_region_scaled_from(
@@ -57,10 +40,16 @@ pub fn copy_region_scaled_from(
     rect: Rect,
     scale: u16,
 ) -> Option<Vec<u8>> {
-    if scale <= 1 {
-        return copy_region_from(framebuffer, rect);
-    }
+    copy_region_with_prefix(framebuffer, rect, scale, &[])
+}
 
+/// Pack sampled BGRA pixels directly after the caller's header in one allocation.
+pub fn copy_region_with_prefix(
+    framebuffer: &Framebuffer,
+    rect: Rect,
+    scale: u16,
+    prefix: &[u8],
+) -> Option<Vec<u8>> {
     let width = usize::from(framebuffer.width());
     let height = usize::from(framebuffer.height());
     let x = usize::from(rect.x);
@@ -71,7 +60,7 @@ pub fn copy_region_scaled_from(
         return None;
     }
 
-    let scale = usize::from(scale);
+    let scale = usize::from(scale.max(1));
     let start_x = x / scale;
     let start_y = y / scale;
     let end_x = (x + rect_width - 1) / scale;
@@ -80,12 +69,33 @@ pub fn copy_region_scaled_from(
     let out_height = end_y - start_y + 1;
 
     let stride = width * 4;
-    let mut out = Vec::with_capacity(out_width * out_height * 4);
+    let mut out = Vec::with_capacity(prefix.len() + out_width * out_height * 4);
+    out.extend_from_slice(prefix);
+    let first = start_x * scale * 4;
+    let last = end_x * scale * 4 + 4;
     for row in start_y..=end_y {
-        let source_row = row * scale * stride;
-        for column in start_x..=end_x {
-            let start = source_row + column * scale * 4;
-            out.extend_from_slice(&framebuffer.pixels()[start..start + 4]);
+        let base = row * scale * stride;
+        let line = &framebuffer.pixels()[base + first..base + last];
+        if scale == 1 {
+            out.extend_from_slice(line);
+        } else if scale == 2 {
+            // Gather eight BGRA samples at a time. The final pixel has no
+            // partner when the sampled region reaches the right edge.
+            let (blocks, tail) = line.as_chunks::<4>().0.as_chunks::<16>();
+            for block in blocks {
+                let sampled = [
+                    block[0], block[2], block[4], block[6], block[8], block[10], block[12],
+                    block[14],
+                ];
+                out.extend_from_slice(sampled.as_flattened());
+            }
+            for pixel in tail.iter().step_by(2) {
+                out.extend_from_slice(pixel);
+            }
+        } else {
+            for pixel in line.as_chunks::<4>().0.iter().step_by(scale) {
+                out.extend_from_slice(pixel);
+            }
         }
     }
     Some(out)
