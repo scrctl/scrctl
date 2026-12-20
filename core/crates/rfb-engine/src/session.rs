@@ -33,7 +33,7 @@ use crate::apple_file_transfer::{self, MAX_TRANSFER_PAYLOAD, RemoteFile};
 use crate::apple_input;
 use crate::apple_media::{AppleMediaSockets, DirectEndpoints};
 use crate::extended_clipboard as ext;
-use crate::frame_policy::{AppleBacklog, AutomaticFrames, BACKLOG_INTERVAL};
+use crate::frame_policy::{AppleBacklog, AutomaticFrames, BACKLOG_INTERVAL, LivePacing};
 use crate::handshake::{self, ClientConfig, HandshakeError};
 use crate::quality::AdaptiveQuality;
 
@@ -517,6 +517,7 @@ struct FrameRequests {
     offer_media: bool,
     apple_auto_update: bool,
     apple_draining: bool,
+    live_pacing: LivePacing,
     offer_continuous: bool,
     continuous: ContinuousState,
 }
@@ -562,7 +563,7 @@ impl FrameRequests {
     fn apple_auto_request(&self, area: Rect) -> [u8; 16] {
         match self.apple_frame_updates {
             AppleFrameUpdateMode::ServerDriven if !self.apple_draining => {
-                apple_auto_update_request(area, 0)
+                apple_auto_update_request(area, self.live_pacing.interval_us())
             }
             _ => {
                 // An empty area keeps cursor messages enabled without subscribing
@@ -1184,6 +1185,7 @@ impl Session {
             offer_media: false,
             apple_auto_update: false,
             apple_draining: false,
+            live_pacing: LivePacing::default(),
             offer_continuous: config.continuous_updates && !apple_session,
             continuous: ContinuousState::Unconfirmed,
         }));
@@ -2411,10 +2413,12 @@ async fn reader_task<R>(
                             }
                             continue;
                         }
-                        let changed = change.mode != requests.apple_frame_updates;
+                        let changed = change.mode != requests.apple_frame_updates
+                            || (change.automatic && (requests.apple_draining || requests.live_pacing.interval_us() != 0));
                         if changed {
                             apple_backlog = AppleBacklog::default();
                             requests.apple_draining = false;
+                            requests.live_pacing = LivePacing::default();
                             requests.apple_frame_updates = change.mode;
                             pull = change.mode == AppleFrameUpdateMode::OnDemand;
                             automatic.clear_transfer_pressure();
@@ -2494,24 +2498,30 @@ async fn reader_task<R>(
                         let queued = transport.pending_tcp_bytes().unwrap_or_default();
                         let waiting = EVENT_CHANNEL_CAPACITY - events.capacity();
                         let mut requests = frame_requests.lock().await;
-                        if !apple_backlog.observe(
-                            tokio::time::Instant::now(),
+                        let now = tokio::time::Instant::now();
+                        let transition = apple_backlog.observe(
+                            now,
                             bytes_read.load(Ordering::Relaxed),
                             queued,
                             waiting,
                             requests.apple_draining,
-                        ) {
-                            continue;
-                        }
+                        );
                         if automatic.is_enabled() {
-                            if automatic_target.is_none() {
+                            if transition && automatic_target.is_none() {
                                 automatic_target = automatic.demote_for_backlog(tokio::time::Instant::now());
                             }
                             continue;
                         }
                         // Keep the user's live preference and the cursor subscription.
                         // Apple sends no stop acknowledgement. Resume only at low water.
-                        requests.apple_draining = !requests.apple_draining;
+                        let pace_changed = !requests.apple_draining
+                            && requests.live_pacing.update(now, &apple_backlog, queued, waiting, transition);
+                        if !transition && !pace_changed {
+                            continue;
+                        }
+                        if transition {
+                            requests.apple_draining = !requests.apple_draining;
+                        }
                         let size = {
                             let fb = framebuffer.lock().expect("framebuffer lock");
                             (fb.width(), fb.height())
@@ -2519,7 +2529,7 @@ async fn reader_task<R>(
                         let mut packet = requests.apple_auto_request(requests.area(size)).to_vec();
                         if requests.apple_draining {
                             transport.live_pause_count.fetch_add(1, Ordering::Relaxed);
-                        } else {
+                        } else if transition {
                             packet.extend_from_slice(&requests.request(true, size));
                         }
                         if commands.send(WriteCommand::Bytes(packet)).await.is_err() {

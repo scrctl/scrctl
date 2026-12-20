@@ -3101,6 +3101,9 @@ async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
         peer.read_exact(&mut auto).await.unwrap();
         assert_eq!(auto,[9,0,0,1,0,0,0,0,0,0,0,0,0,16,0,8]);
         let cursor=[9,0,0,1,0,0x98,0x96,0x80,0,0,0,0,0,0,0,0];
+        // Event pressure first paces the live viewport without a pixel request.
+        peer.read_exact(&mut auto).await.unwrap();
+        assert_eq!(auto,[9,0,0,1,0,0,0x82,0x35,0,0,0,0,0,16,0,8]);
         peer.read_exact(&mut auto).await.unwrap();
         assert_eq!(auto,cursor);
         session.set_frame_diagnostics_enabled(true);
@@ -3114,7 +3117,7 @@ async fn apple_live_drains_and_resumes_only_the_latest_viewport() {
             assert!(matches!(session.next_event().await, Some(Event::Frame{sequence,..}) if sequence == expected));
         }
         peer.read_exact(&mut auto).await.unwrap();
-        assert_eq!(auto,[9,0,0,1,0,0,0,0,0,8,0,0,0,8,0,8]);
+        assert_eq!(auto,[9,0,0,1,0,0,0xc3,0x50,0,8,0,0,0,8,0,8]);
         peer.read_exact(&mut request).await.unwrap();
         assert_eq!(request,[3,1,0,8,0,0,0,8,0,8]);
         let stats=session.frame_diagnostics().unwrap();

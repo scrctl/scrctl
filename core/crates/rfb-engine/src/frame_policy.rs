@@ -129,6 +129,90 @@ impl AppleBacklog {
     }
 }
 
+// Apple AutoFrameBufferUpdate v1 specifies the minimum spacing in microseconds.
+// Only pace explicit live subscriptions. Auto has its own pull/live controller.
+const LIVE_INTERVALS_US: [u32; 5] = [0, 33_333, 50_000, 66_667, 100_000];
+
+#[derive(Default)]
+pub(crate) struct LivePacing {
+    level: usize,
+    pressure: u8,
+    clear: u16,
+    recovery_penalty: u8,
+    last_speedup: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+impl LivePacing {
+    pub(crate) fn interval_us(&self) -> u32 {
+        LIVE_INTERVALS_US[self.level]
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        now: Instant,
+        backlog: &AppleBacklog,
+        queued: u64,
+        waiting: usize,
+        entering_drain: bool,
+    ) -> bool {
+        let high = backlog.budget.high_water();
+        let previous = self.level;
+        // Forget failed probes once unrestricted delivery is stable again.
+        if self.level == 0
+            && self
+                .last_speedup
+                .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(2))
+        {
+            self.last_speedup = None;
+            self.recovery_penalty = 0;
+        }
+        let busy = queued >= high / 2 || waiting >= 2;
+        self.pressure = if busy {
+            self.pressure.saturating_add(1)
+        } else {
+            0
+        };
+        self.clear = if queued <= high / 4 && waiting <= 1 && !entering_drain {
+            self.clear.saturating_add(1)
+        } else {
+            0
+        };
+        // Leave time for a new subscription to take effect before acting on
+        // more bytes already in flight. Never delay an actual drain.
+        if entering_drain
+            || (self.pressure >= 2
+                && self.last_change.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= Duration::from_millis(600)
+                }))
+        {
+            // If the previous speedup immediately overloaded the reader,
+            // wait longer before probing again (3, 6, 12, then 24 seconds).
+            if self
+                .last_speedup
+                .take()
+                .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(2))
+            {
+                self.recovery_penalty = (self.recovery_penalty + 1).min(3);
+            }
+            self.level = (self.level + 1).min(LIVE_INTERVALS_US.len() - 1);
+        } else if self.level > 0 && self.clear >= (30 << self.recovery_penalty) {
+            if self.last_speedup.is_some() {
+                self.recovery_penalty = self.recovery_penalty.saturating_sub(1);
+            }
+            self.last_speedup = Some(now);
+            self.level -= 1;
+        }
+        if previous == self.level {
+            return false;
+        }
+        self.pressure = 0;
+        self.clear = 0;
+        self.last_change = Some(now);
+        true
+    }
+}
+
 pub(crate) struct AutomaticFrames {
     enabled: bool,
     next_change: Instant,
@@ -232,6 +316,61 @@ impl AutomaticFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_pacing_ignores_spikes_limits_churn_and_recovers_in_steps() {
+        let mut pace = LivePacing::default();
+        let backlog = AppleBacklog::default();
+        let start = Instant::now();
+        let mut tick = |n, bytes, drain| {
+            let changed = pace.update(start + BACKLOG_INTERVAL * n, &backlog, bytes, 0, drain);
+            (changed, pace.interval_us())
+        };
+        assert_eq!(tick(0, HIGH_WATER, false), (false, 0));
+        assert_eq!(tick(1, 0, false), (false, 0));
+        assert_eq!(tick(2, HIGH_WATER / 2, false), (false, 0));
+        assert_eq!(tick(3, HIGH_WATER / 2, false), (true, 33_333));
+        for n in 4..9 {
+            assert_eq!(tick(n, HIGH_WATER / 2, false), (false, 33_333));
+        }
+        assert_eq!(tick(9, HIGH_WATER / 2, false), (true, 50_000));
+        assert_eq!(tick(10, HIGH_WATER * 4, true), (true, 66_667));
+        for n in 11..40 {
+            assert_eq!(tick(n, 0, false), (false, 66_667));
+        }
+        assert_eq!(tick(40, 0, false), (true, 50_000));
+        for n in 41..100 {
+            tick(n, 0, false);
+        }
+        assert_eq!(tick(100, 0, false), (true, 0));
+    }
+
+    #[test]
+    fn live_pacing_backs_off_after_failed_speedup() {
+        let mut pace = LivePacing::default();
+        let backlog = AppleBacklog::default();
+        let start = Instant::now();
+        let mut tick = |n, bytes| {
+            pace.update(start + BACKLOG_INTERVAL * n, &backlog, bytes, 0, false);
+            pace.interval_us()
+        };
+        tick(0, HIGH_WATER);
+        assert_eq!(tick(1, HIGH_WATER), 33_333);
+        for n in 2..31 {
+            tick(n, 0);
+        }
+        assert_eq!(tick(31, 0), 0);
+        tick(32, HIGH_WATER);
+        for n in 33..=37 {
+            tick(n, HIGH_WATER);
+        }
+        for n in 38..97 {
+            assert_eq!(tick(n, 0), 33_333);
+        }
+        assert_eq!(tick(97, 0), 0);
+        assert_eq!(tick(120, 0), 0);
+        assert_eq!(pace.recovery_penalty, 0);
+    }
 
     #[test]
     fn apple_backlog_ignores_bursts_and_waits_for_drain() {
