@@ -225,13 +225,18 @@ pub struct AdaptiveDctDecoder {
     quant_y: [u16; 64],
     quant_cbcr: [u16; 64],
     bases: TileBases,
-    refinement_sources: std::collections::HashMap<TilePosition, TilePosition>,
+    // Same dense index as tile_generations. Repeated backgrounds can touch
+    // every tile, so avoid removing and reinserting a hash entry per tile.
+    refinement_sources: Vec<TilePosition>,
     tile_generations: Vec<u32>,
     generation: u32,
     cache: Vec<[i8; 99]>,
     cache_last_write: u16,
     cache_last_read: u16,
 }
+
+// Tile coordinates are bounded by ceil(u16::MAX / 8).
+const NO_SOURCE: TilePosition = (u16::MAX, u16::MAX);
 
 impl AdaptiveDctDecoder {
     pub fn new(width: u16, height: u16, pixel_format: PixelFormat) -> Self {
@@ -492,8 +497,10 @@ impl AdaptiveDctDecoder {
                 }
 
                 let key = (tile_x as u16, tile_y as u16);
-                self.refinement_sources.remove(&key);
                 let index = self.tile_index(key);
+                if command != 1 && command != 2 && !self.refinement_sources.is_empty() {
+                    self.refinement_sources[index] = NO_SOURCE;
+                }
                 self.tile_generations[index] = self.generation;
                 if command != 5 {
                     self.bases.set(index, None);
@@ -513,7 +520,7 @@ impl AdaptiveDctDecoder {
                         let source_column = (source % rect_tiles_x) as usize;
                         let source_row = (source / rect_tiles_x) as usize;
                         let source = (left + source_column as u16, top + source_row as u16);
-                        self.refinement_sources.insert(key, source);
+                        self.set_source(index, source);
                         if ACCEL {
                             batch
                                 .as_mut()
@@ -534,7 +541,7 @@ impl AdaptiveDctDecoder {
                                 "adaptive DCT copy tile above the framebuffer",
                             ));
                         }
-                        self.refinement_sources.insert(key, (key.0, key.1 - 1));
+                        self.set_source(index, (key.0, key.1 - 1));
                         if ACCEL {
                             batch
                                 .as_mut()
@@ -761,11 +768,21 @@ impl AdaptiveDctDecoder {
                 let key = (x as u16, y as u16);
                 let index = self.tile_index(key);
                 self.bases.set(index, None);
-                self.refinement_sources.remove(&key);
+                if let Some(source) = self.refinement_sources.get_mut(index) {
+                    *source = NO_SOURCE;
+                }
                 // Also invalidate copies whose source was overwritten.
                 self.tile_generations[index] = 0;
             }
         }
+    }
+
+    fn set_source(&mut self, index: usize, source: TilePosition) {
+        if self.refinement_sources.is_empty() {
+            self.refinement_sources
+                .resize(self.tile_generations.len(), NO_SOURCE);
+        }
+        self.refinement_sources[index] = source;
     }
 
     fn tile_index(&self, (x, y): TilePosition) -> usize {
@@ -814,9 +831,11 @@ impl AdaptiveDctDecoder {
                     2 => {
                         // A missing source or a source overwritten by a later
                         // base update leaves this tile unchanged.
-                        if let Some(&source @ (x, y)) = self.refinement_sources.get(&key)
+                        let index = self.tile_index(key);
+                        if let Some(&source @ (x, y)) = self.refinement_sources.get(index)
+                            && source != NO_SOURCE
                             && self.tile_generations[self.tile_index(source)]
-                                == self.tile_generations[self.tile_index(key)]
+                                == self.tile_generations[index]
                         {
                             let mut tile = [0; TILE_BYTES];
                             self.read_tile(usize::from(x), usize::from(y), &mut tile);
@@ -2807,6 +2826,45 @@ mod tests {
             .decode_message(&[1, 0, 0, 0xc0, 0, 0x20], bottom)
             .unwrap();
         assert_eq!(&decoder.framebuffer()[8 * 8 * 4..], cached);
+    }
+
+    #[test]
+    fn repeat_sources_follow_subrectangles_invalidation_and_resize() {
+        let mut decoder = AdaptiveDctDecoder::new(32, 16, PixelFormat::bgra8888());
+        let pair = Rect {
+            x: 8,
+            y: 8,
+            width: 16,
+            height: 8,
+        };
+        let repeat = [0, 15, 25, 0, 0, 8, 0x51, 0, 0, 0x10, 0, 0];
+        decoder.decode_message(&repeat, pair).unwrap();
+        assert_eq!(decoder.refinement_sources[6], (1, 1));
+        decoder.invalidate_region(Rect {
+            x: 16,
+            width: 8,
+            ..pair
+        });
+        assert_eq!(
+            decoder
+                .decode_message_damage(&[1, 0, 0, 0x20], pair)
+                .unwrap(),
+            None
+        );
+        decoder.decode_message(&repeat, pair).unwrap();
+        decoder.resize(16, 8);
+        assert_eq!(
+            decoder
+                .decode_message_damage(&[1, 0, 0, 0x20], rect(16, 8))
+                .unwrap(),
+            None
+        );
+        decoder.decode_message(&repeat, rect(16, 8)).unwrap();
+        assert_eq!(decoder.refinement_sources[1], (0, 0));
+        decoder
+            .decode_message(&[0, 15, 25, 0, 0, 7, 0, 0], Rect { x: 8, ..rect(8, 8) })
+            .unwrap();
+        assert_eq!(decoder.refinement_sources[1], NO_SOURCE);
     }
 
     #[test]
