@@ -514,7 +514,9 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .pixels()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[3] == 255)
         );
     }
@@ -566,7 +568,9 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .pixels()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[2] > 215 && p[1] < 40 && p[0] < 40 && p[3] == 255)
         );
         let first = d.frame.as_ref().unwrap().pixels().as_ptr();

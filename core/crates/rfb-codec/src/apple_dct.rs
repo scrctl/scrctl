@@ -2471,10 +2471,10 @@ mod tests {
                 .filter(|&col| d.framebuffer[usize::from(y * 48 + col) * 4] != 255)
                 .collect();
             assert!(stale.is_empty(), "stale columns {stale:?}");
-            for (i, pixel) in d.framebuffer.chunks_exact(4).enumerate() {
+            for (i, pixel) in d.framebuffer.as_chunks::<4>().0.iter().enumerate() {
                 let inside = (x..x + 40).contains(&(i as u16 % 48))
                     && (y..y + 16).contains(&(i as u16 / 48));
-                assert_eq!(pixel, [if inside { 255 } else { 0x65 }; 4]);
+                assert_eq!(*pixel, [if inside { 255 } else { 0x65 }; 4]);
             }
 
             // Refine the first tile, then propagate it across and down.

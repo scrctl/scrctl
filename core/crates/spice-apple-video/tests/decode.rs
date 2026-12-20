@@ -67,7 +67,7 @@ fn decodes_sequential_i_and_p_access_units() {
     );
     for frame in &decoded {
         assert_eq!(frame.len(), 64 * 48 * 4);
-        assert!(frame.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(frame.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
     assert_ne!(decoded[0], decoded[1], "P frame should contain motion");
     assert_ne!(
