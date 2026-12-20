@@ -1074,14 +1074,12 @@ impl AdaptiveDctDecoder {
                     0 => self.framebuffer[dst..dst + len].fill(255),
                     1 => {
                         let line = &mut self.framebuffer[dst..dst + len];
-                        let mut filled = len.min(TILE * 4);
-                        let src = dy * TILE * 4;
-                        line[..filled].copy_from_slice(&tile[src..src + filled]);
-                        while filled < len {
-                            let copy = filled.min(len - filled);
-                            line.copy_within(..copy, filled);
-                            filled += copy;
-                        }
+                        // Reuse the predictor directly rather than repeatedly
+                        // reading the growing destination for doubling copies.
+                        let pattern = &tile.as_chunks::<{ TILE * 4 }>().0[dy];
+                        let (blocks, tail) = line.as_chunks_mut::<{ TILE * 4 }>();
+                        blocks.fill(*pattern);
+                        tail.copy_from_slice(&pattern[..tail.len()]);
                     }
                     _ => {
                         let src = dst - TILE * stride;
