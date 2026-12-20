@@ -29,6 +29,7 @@ const TILE: usize = 8;
 const TILE_PIXELS: usize = TILE * TILE;
 const TILE_BYTES: usize = TILE_PIXELS * 4;
 const MAX_MESSAGE_LENGTH: usize = 100_000_000;
+const REPLAY_PAGE: usize = 256;
 const MAX_CACHE_INDEX: u16 = 64_999;
 
 /// Default luma quantisation table (`_vnc_adaptive_quality_default_quantisation_y`).
@@ -53,6 +54,8 @@ const ZIGZAG: [usize; 64] = [
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+type ReplayPage = Box<[Option<[u8; TILE_BYTES]>]>;
 
 /// A decoded tile: Y, Cb and Cr planes in natural order.
 type Planes = [i16; 3 * 64];
@@ -232,6 +235,9 @@ pub struct AdaptiveDctDecoder {
     refinement_damage: Vec<Rect>,
     generation: u32,
     cache: Vec<[i8; 99]>,
+    // Cache reconstructed pixels by protocol slot. Allocate a page only on
+    // replay, keeping the packed coefficients for quantisation table changes.
+    rendered: Vec<Option<ReplayPage>>,
     cache_last_write: u16,
     cache_last_read: u16,
 }
@@ -266,6 +272,7 @@ impl AdaptiveDctDecoder {
             ],
             generation: 0,
             cache: Vec::new(),
+            rendered: Vec::new(),
             cache_last_write: 0,
             cache_last_read: 0,
         }
@@ -416,6 +423,7 @@ impl AdaptiveDctDecoder {
                 "adaptive DCT type 2 message must be 129 bytes",
             ));
         }
+        self.rendered.clear();
         for (dst, src) in self.quant_y.iter_mut().zip(&message[1..65]) {
             *dst = u16::from(*src);
         }
@@ -954,6 +962,9 @@ impl AdaptiveDctDecoder {
             self.cache.push(packed);
         } else {
             self.cache[slot] = packed;
+            if let Some(Some(page)) = self.rendered.get_mut(slot / REPLAY_PAGE) {
+                page[slot % REPLAY_PAGE] = None;
+            }
         }
     }
 
@@ -968,13 +979,32 @@ impl AdaptiveDctDecoder {
             .checked_sub(1)
             .and_then(|slot| self.cache.get(usize::from(slot)))
             .ok_or(DecodeError::InvalidData("missing adaptive DCT cache entry"))?;
-        let mut planes = [0; 192];
-        for (plane, src) in [(0, 0..64), (64, 64..84), (128, 84..99)] {
-            for (i, src) in src.enumerate() {
-                planes[plane + ZIGZAG[i]] = i16::from(packed[src]);
+        let slot = usize::from(index - 1);
+        let page = slot / REPLAY_PAGE;
+        let offset = slot % REPLAY_PAGE;
+        let tile = if let Some(tile) = self
+            .rendered
+            .get(page)
+            .and_then(Option::as_ref)
+            .and_then(|p| p[offset])
+        {
+            tile
+        } else {
+            let mut planes = [0; 192];
+            for (plane, src) in [(0, 0..64), (64, 64..84), (128, 84..99)] {
+                for (i, src) in src.enumerate() {
+                    planes[plane + ZIGZAG[i]] = i16::from(packed[src]);
+                }
             }
-        }
-        self.blit_tile(rect, column, row, &self.idct_tile(&planes, false));
+            let tile = self.idct_tile(&planes, false);
+            if self.rendered.len() <= page {
+                self.rendered.resize_with(page + 1, || None);
+            }
+            self.rendered[page].get_or_insert_with(|| vec![None; REPLAY_PAGE].into_boxed_slice())
+                [offset] = Some(tile);
+            tile
+        };
+        self.blit_tile(rect, column, row, &tile);
         self.cache_last_read = index;
         Ok(())
     }
@@ -3092,6 +3122,33 @@ mod tests {
         assert_eq!(decoder.framebuffer(), first_row.repeat(8));
         decoder.invalidate_refinement_bases();
         assert!(decoder.decode_message(&first, rect).is_err());
+    }
+
+    #[test]
+    fn replay_pixels_follow_quantisation_and_ring_overwrite() {
+        let mut d = AdaptiveDctDecoder::new(8, 8, PixelFormat::bgra8888());
+        let area = rect(8, 8);
+        let mut planes = [0; 192];
+        planes[0] = 16;
+        d.store_refined(&planes);
+        d.copy_from_cache(1, area, 0, 0).unwrap();
+        let original = d.framebuffer.clone();
+        d.framebuffer.fill(0);
+        d.copy_from_cache(1, area, 0, 0).unwrap();
+        assert_eq!(d.framebuffer, original);
+        let mut tables = [1; 129];
+        tables[0] = 2;
+        tables[1] = 3;
+        d.decode_type2(&tables).unwrap();
+        d.copy_from_cache(1, area, 0, 0).unwrap();
+        assert_eq!(d.framebuffer(), d.idct_tile(&planes, false));
+        assert_ne!(d.framebuffer, original);
+        d.cache_last_write = MAX_CACHE_INDEX;
+        planes[0] = -16;
+        d.store_refined(&planes);
+        d.copy_from_cache(1, area, 0, 0).unwrap();
+        assert_eq!(d.framebuffer(), d.idct_tile(&planes, false));
+        assert!(d.copy_from_cache(2, area, 0, 0).is_err());
     }
 
     #[test]
