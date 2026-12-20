@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.4 — 2026-12-20
+
+- Transfer files and exchange clipboard text over the existing Mac High Performance session without signing in again.
+- Accept the four-byte success status sent by macOS when a download finishes and reject malformed completion messages.
+
 ## 2.3.3 — 2026-12-20
 
 - Fix repeating stripes in Mac VNC sessions when Adaptive DCT updates start between tile boundaries.
