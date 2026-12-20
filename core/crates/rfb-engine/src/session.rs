@@ -725,6 +725,9 @@ pub struct FrameDiagnostics {
 
 #[derive(Default)]
 struct DiagnosticCounters {
+    // Shared by the reader and display consumer even when metrics are off.
+    // Zero means the current pixel stream is not Adaptive DCT.
+    latest_dct_base: AtomicU64,
     enabled: AtomicBool,
     received: AtomicU64,
     published: AtomicU64,
@@ -825,6 +828,7 @@ struct EventReceiver {
     queue: mpsc::Receiver<Event>,
     deferred: Option<Event>,
     last_delivery: Option<tokio::time::Instant>,
+    refinement_window: std::time::Duration,
 }
 
 impl EventReceiver {
@@ -847,12 +851,21 @@ impl EventReceiver {
             return Some(first);
         }
 
-        // Only group rapid live bursts. A first frame, an idle refinement, or
-        // a consumer already paced by its own renderer never waits for a timer.
-        let deadline = self
-            .last_delivery
-            .filter(|last| pace && last.elapsed() < std::time::Duration::from_millis(6))
-            .map(|last| last + std::time::Duration::from_millis(8));
+        // Never hold a fresh DCT base for later refinements. Batch the
+        // refinement burst against the previous delivery, so time already
+        // spent rendering counts towards the window. Keep the previous
+        // short burst policy for other live encodings.
+        let base = diagnostics.latest_dct_base.load(Ordering::Relaxed);
+        let mut deadline = self.last_delivery.filter(|_| pace).and_then(|last| {
+            if base == 0 {
+                (last.elapsed() < std::time::Duration::from_millis(6))
+                    .then(|| last + std::time::Duration::from_millis(8))
+            } else if matches!(&first, Event::Frame { sequence, .. } if *sequence > base) {
+                Some(last + self.refinement_window)
+            } else {
+                None
+            }
+        });
         // Keep the accumulated damage in the receiver across awaits: cancelling
         // a foreign-language poll must not consume a partial desktop update.
         self.deferred = Some(first);
@@ -883,6 +896,11 @@ impl EventReceiver {
                         merge_damage(rects, rect);
                     }
                     *sequence = newer;
+                    if deadline.is_some()
+                        && diagnostics.latest_dct_base.load(Ordering::Relaxed) != base
+                    {
+                        deadline = None;
+                    }
                     if diagnostics.enabled.load(Ordering::Relaxed) {
                         diagnostics
                             .coalesced_updates
@@ -1326,6 +1344,9 @@ impl Session {
                 queue: event_rx,
                 deferred: None,
                 last_delivery: None,
+                refinement_window: std::time::Duration::from_millis(u64::from(
+                    config.frame_interval_ms.min(16),
+                )),
             }),
             apple_media_control: apple_media_control.downgrade(),
             encrypted_media: encrypted,
@@ -3871,6 +3892,12 @@ where
                 .unwrap_or_else(|e| e.into_inner())
                 .publish(*sequence);
         }
+        if state.apple_session && !cursor_or_refinement_only {
+            state
+                .diagnostics
+                .latest_dct_base
+                .store(if dct_base { *sequence } else { 0 }, Ordering::Relaxed);
+        }
         events
             .send(Event::Frame {
                 sequence: *sequence,
@@ -4291,6 +4318,59 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn live_dct_batches_only_refinements_and_wakes_for_new_base() {
+        use tokio::time::{Duration, Instant, timeout};
+        let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let diagnostics = DiagnosticCounters::default();
+        let mut rx = EventReceiver {
+            queue,
+            deferred: None,
+            last_delivery: None,
+            refinement_window: Duration::from_millis(16),
+        };
+        let frame = |sequence| Event::Frame {
+            sequence,
+            rects: vec![Rect {
+                x: 2,
+                y: 0,
+                width: 32,
+                height: 16,
+            }],
+        };
+        let start = Instant::now();
+        for seq in [1, 2] {
+            diagnostics.latest_dct_base.store(seq, Ordering::Relaxed);
+            send.try_send(frame(seq)).unwrap();
+            assert_eq!(rx.next_display(&diagnostics, true).await, Some(frame(seq)));
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+        tokio::time::advance(Duration::from_millis(9)).await;
+        send.try_send(frame(3)).unwrap();
+        send.try_send(frame(4)).unwrap();
+        assert_eq!(rx.next_display(&diagnostics, true).await, Some(frame(4)));
+        assert_eq!(start.elapsed(), Duration::from_millis(16));
+        send.try_send(frame(5)).unwrap();
+        let publish = async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            diagnostics.latest_dct_base.store(6, Ordering::Relaxed);
+            send.try_send(frame(6)).unwrap();
+        };
+        let (got, ()) = tokio::join!(
+            timeout(
+                Duration::from_millis(5),
+                rx.next_display(&diagnostics, true)
+            ),
+            publish
+        );
+        assert_eq!(got.unwrap(), Some(frame(6)));
+        send.try_send(frame(7)).unwrap();
+        send.try_send(Event::Bell).unwrap();
+        assert_eq!(rx.next_display(&diagnostics, true).await, Some(frame(7)));
+        assert_eq!(rx.next_display(&diagnostics, true).await, Some(Event::Bell));
+        assert_eq!(start.elapsed(), Duration::from_millis(18));
+    }
+
     #[tokio::test]
     async fn display_delivery_keeps_latest_damage_without_crossing_a_resize() {
         let (send, queue) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -4300,6 +4380,7 @@ mod tests {
             queue,
             deferred: None,
             last_delivery: None,
+            refinement_window: std::time::Duration::ZERO,
         };
         let left = Rect {
             x: 0,
@@ -4398,6 +4479,7 @@ mod tests {
             queue,
             deferred: None,
             last_delivery: None,
+            refinement_window: std::time::Duration::ZERO,
         };
         let rect = |x| Rect {
             x,
