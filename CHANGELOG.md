@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.6 — 2026-12-20
+
+- Keep special key symbols intact for Apple screen sharing so Backspace, Return, Tab and navigation keys work at the Mac login window.
+
 ## 2.3.4 — 2026-12-20
 
 - Transfer files and exchange clipboard text over the existing Mac High Performance session without signing in again.

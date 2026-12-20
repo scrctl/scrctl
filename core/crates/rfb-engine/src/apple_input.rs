@@ -25,9 +25,8 @@
 //! The clear 2-byte prefix is `[0x10, direction ^ 1]` with direction 0 for
 //! keys, so wire byte 1 is 1.
 //!
-//! Note that this differs from the previously assumed layout: the macOS key
-//! code lives at `[14..16]`, while `[4..6]` carries the Unicode character.
-//! BackSpace and Return need X11 keysyms in the event field at the login window.
+//! The login window interprets [4..6] as a keysym. Keep special symbols
+//! intact even when a control character or Cocoa function key exists.
 //!
 //! # Server pasteboard
 //!
@@ -120,12 +119,12 @@ impl std::error::Error for AppleInputError {}
 /// See the module documentation for the verified field layout.
 pub fn apple_key_header(keysym: u32, down: bool, delta_us: u32) -> Option<[u8; AES_KEY_LEN]> {
     let keycode = keysym_to_apple_keycode(keysym)?;
-    let character = apple_key_event_value(keysym).unwrap_or(0);
+    let event = u16::try_from(keysym).ok()?;
 
     let mut header = [0u8; AES_KEY_LEN];
     header[0] = KEY_HEADER_TAG;
     header[1] = u8::from(down);
-    header[4..6].copy_from_slice(&character.to_be_bytes());
+    header[4..6].copy_from_slice(&event.to_be_bytes());
     header[6..10].copy_from_slice(&delta_us.to_be_bytes());
     header[13] = KEY_HEADER_MARKER;
     header[14..16].copy_from_slice(&keycode.to_be_bytes());
@@ -295,42 +294,6 @@ pub fn keysym_to_apple_keycode(keysym: u32) -> Option<u16> {
         _ => return None,
     };
     Some(code)
-}
-
-/// Character or special key symbol for the Apple event field.
-/// The login window interprets DEL and CR as unsupported keysyms even when
-/// the physical key codes are correct. Keep BackSpace and Return intact.
-fn apple_key_event_value(keysym: u32) -> Option<u16> {
-    let character = match keysym {
-        0x20..=0x7e => keysym as u16,
-        0xff08 => 0xff08,          // BackSpace
-        0xff09 => 0x09,            // Tab
-        0xff0a => 0x0a,            // Linefeed
-        0xff0d => 0xff0d,          // Return
-        0xff1b => 0x1b,            // Escape
-        0xff50 | 0xff58 => 0xf729, // Home
-        0xff51 => 0xf702,          // Left
-        0xff52 => 0xf700,          // Up
-        0xff53 => 0xf703,          // Right
-        0xff54 => 0xf701,          // Down
-        0xff55 => 0xf72c,          // Page_Up
-        0xff56 => 0xf72d,          // Page_Down
-        0xff57 => 0xf72b,          // End
-        0xff63 => 0xf727,          // Insert
-        0xffff => 0xf728,          // Forward Delete
-        0xffbe..=0xffc9 => 0xf704 + (keysym - 0xffbe) as u16,
-        0xff8d => 0x03, // KP_Enter
-        0xffaa => 0x2a, // KP_Multiply
-        0xffab => 0x2b, // KP_Add
-        0xffac => 0x2c, // KP_Separator
-        0xffad => 0x2d, // KP_Subtract
-        0xffae => 0x2e, // KP_Decimal
-        0xffaf => 0x2f, // KP_Divide
-        0xffb0..=0xffb9 => 0x30 + (keysym - 0xffb0) as u16,
-        0xffbd => 0x3d, // KP_Equal
-        _ => return None,
-    };
-    Some(character)
 }
 
 /// Decodes a server pasteboard message or its compressed payload.
@@ -738,13 +701,16 @@ mod tests {
         assert_eq!(&header[14..16], &[0x00, 0x00]);
 
         let left = apple_key_header(XK_LEFT, true, 7).unwrap();
-        assert_eq!(&left[4..6], &[0xf7, 0x02]);
+        assert_eq!(&left[4..6], &[0xff, 0x51]);
         assert_eq!(&left[14..16], &[0x00, 0x7b]);
     }
 
     #[test]
     fn login_keys_preserve_keysym_and_physical_code_on_both_edges() {
-        for (symbol, code) in [(XK_BACK_SPACE, 51u16), (XK_RETURN, 36u16)] {
+        for symbol in 0xfe00..=0xffff {
+            let Some(code) = keysym_to_apple_keycode(symbol) else {
+                continue;
+            };
             for down in [true, false] {
                 let header = apple_key_header(symbol, down, 0).unwrap();
                 assert_eq!(header[1], u8::from(down));
