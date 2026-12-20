@@ -880,10 +880,7 @@ impl EventReceiver {
                     rects: damage,
                 } if rects.len() + damage.len() <= 64 => {
                     for rect in damage {
-                        if !rects.iter().any(|previous| contains_rect(*previous, rect)) {
-                            rects.retain(|previous| !contains_rect(rect, *previous));
-                            rects.push(rect);
-                        }
+                        merge_damage(rects, rect);
                     }
                     *sequence = newer;
                     if diagnostics.enabled.load(Ordering::Relaxed) {
@@ -903,6 +900,46 @@ impl EventReceiver {
         self.last_delivery = pace.then(Instant::now);
         std::mem::replace(&mut self.deferred, following)
     }
+}
+
+// Merge only gap-free spans. Do not introduce extra pixels between
+// separated text updates or across a layout/cursor boundary.
+fn merge_damage(rects: &mut Vec<Rect>, mut rect: Rect) {
+    if rects.iter().any(|&old| contains_rect(old, rect)) {
+        return;
+    }
+    rects.retain(|&old| {
+        if contains_rect(rect, old) {
+            return false;
+        }
+        let (x, y) = (old.x.min(rect.x), old.y.min(rect.y));
+        let right = (u32::from(old.x) + u32::from(old.width))
+            .max(u32::from(rect.x) + u32::from(rect.width));
+        let bottom = (u32::from(old.y) + u32::from(old.height))
+            .max(u32::from(rect.y) + u32::from(rect.height));
+        let w = right - u32::from(x);
+        let h = bottom - u32::from(y);
+        if old.y == rect.y
+            && old.height == rect.height
+            && w <= u32::from(old.width) + u32::from(rect.width)
+            && let Ok(width) = u16::try_from(w)
+        {
+            rect.x = x;
+            rect.width = width;
+            return false;
+        }
+        if old.x == rect.x
+            && old.width == rect.width
+            && h <= u32::from(old.height) + u32::from(rect.height)
+            && let Ok(height) = u16::try_from(h)
+        {
+            rect.y = y;
+            rect.height = height;
+            return false;
+        }
+        true
+    });
+    rects.push(rect);
 }
 
 fn contains_rect(outer: Rect, inner: Rect) -> bool {
@@ -3666,16 +3703,31 @@ where
                     if let Some(damage) = damage {
                         dct_base |= kind == Some(0);
                         let stride = usize::from(frame_width) * 4;
-                        let row_bytes = usize::from(damage.width) * 4;
                         let source = decoder.framebuffer();
                         let mut framebuffer =
                             state.framebuffer.lock().map_err(|_| SessionError::Closed)?;
                         let pixels = framebuffer.pixels_mut();
-                        for row in 0..usize::from(damage.height) {
-                            let offset =
-                                (usize::from(damage.y) + row) * stride + usize::from(damage.x) * 4;
-                            pixels[offset..offset + row_bytes]
-                                .copy_from_slice(&source[offset..offset + row_bytes]);
+                        let regions = if refinement && !decoder.refinement_damage().is_empty() {
+                            decoder.refinement_damage()
+                        } else {
+                            std::slice::from_ref(&damage)
+                        };
+                        for region in regions {
+                            let row_bytes = usize::from(region.width) * 4;
+                            for row in 0..usize::from(region.height) {
+                                let offset = (usize::from(region.y) + row) * stride
+                                    + usize::from(region.x) * 4;
+                                pixels[offset..offset + row_bytes]
+                                    .copy_from_slice(&source[offset..offset + row_bytes]);
+                            }
+                        }
+                        drop(framebuffer);
+                        if damaged.len() + regions.len() <= 64 {
+                            for &region in regions {
+                                merge_damage(&mut damaged, region);
+                            }
+                        } else {
+                            damaged.push(damage);
                         }
                         if collect_encodings {
                             pixel_encodings |= pixel_encoding_bit(encoding);
@@ -3683,7 +3735,6 @@ where
                         // Apple can keep refining an old image during a stall.
                         pull_progress |= !refinement
                             && progress_area.is_some_and(|area| rects_overlap(area, damage));
-                        damaged.push(damage);
                     }
                 }
                 Err(_) => {
@@ -4286,6 +4337,47 @@ mod tests {
         assert_eq!(diagnostics.snapshot().unwrap().coalesced_updates, 4);
     }
 
+    #[test]
+    fn merging_screen_damage_does_not_cover_gaps() {
+        let mut dirty = Vec::new();
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        merge_damage(&mut dirty, tile);
+        merge_damage(&mut dirty, Rect { x: 16, ..tile });
+        assert_eq!(dirty.len(), 2);
+        merge_damage(&mut dirty, Rect { x: 8, ..tile });
+        assert_eq!(dirty, [Rect { width: 24, ..tile }]);
+        merge_damage(
+            &mut dirty,
+            Rect {
+                width: 24,
+                y: 8,
+                ..tile
+            },
+        );
+        assert_eq!(
+            dirty,
+            [Rect {
+                width: 24,
+                height: 16,
+                ..tile
+            }]
+        );
+        merge_damage(
+            &mut dirty,
+            Rect {
+                x: 16,
+                y: 16,
+                ..tile
+            },
+        );
+        assert_eq!(dirty.len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn live_delivery_groups_bursts_without_stranding_final_damage() {
         use tokio::time::{Duration, Instant, timeout};
@@ -4323,7 +4415,13 @@ mod tests {
         send.try_send(frame(3, vec![rect(3)])).unwrap();
         assert_eq!(
             rx.next_display(&diagnostics, true).await,
-            Some(frame(3, vec![rect(2), rect(3)]))
+            Some(frame(
+                3,
+                vec![Rect {
+                    width: 3,
+                    ..rect(2)
+                }]
+            ))
         );
         assert_eq!(start.elapsed(), Duration::from_millis(8));
 

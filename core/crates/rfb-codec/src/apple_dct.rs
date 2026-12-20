@@ -229,6 +229,7 @@ pub struct AdaptiveDctDecoder {
     // every tile, so avoid removing and reinserting a hash entry per tile.
     refinement_sources: Vec<TilePosition>,
     tile_generations: Vec<u32>,
+    refinement_damage: Vec<Rect>,
     generation: u32,
     cache: Vec<[i8; 99]>,
     cache_last_write: u16,
@@ -257,6 +258,7 @@ impl AdaptiveDctDecoder {
             quant_cbcr,
             bases: Default::default(),
             refinement_sources: Default::default(),
+            refinement_damage: Vec::new(),
             tile_generations: vec![
                 0;
                 usize::from(width).div_ceil(TILE)
@@ -485,6 +487,20 @@ impl AdaptiveDctDecoder {
             // VNCKit clamps an over-long final run to the remaining tiles.
             let count = count.min((total - tiles_done) as usize);
 
+            // Keep the scalar path for clipped origins, short runs and GPU
+            // commands. A row boundary can change the horizontal predictor.
+            if !ACCEL
+                && command <= 2
+                && count >= 4
+                && rect.x.is_multiple_of(8)
+                && rect.y.is_multiple_of(8)
+                && (command == 0 || tiles_done > 0)
+                && (command != 2 || top > 0 || tiles_done >= rect_tiles_x)
+            {
+                self.blit_run(rect, command, tiles_done as usize, count);
+                tiles_done += count as u32;
+                continue;
+            }
             for run_index in 0..count {
                 let column = (tiles_done % rect_tiles_x) as usize;
                 let row = (tiles_done / rect_tiles_x) as usize;
@@ -806,6 +822,12 @@ impl AdaptiveDctDecoder {
         Ok(())
     }
 
+    /// Exact spans for the most recent successful type-1 message. An empty
+    /// slice means use its bounding damage (including fragmented updates).
+    pub fn refinement_damage(&self) -> &[Rect] {
+        &self.refinement_damage
+    }
+
     fn decode_type1(&mut self, message: &[u8], rect: Rect) -> Result<Option<Rect>, DecodeError> {
         if message.len() < 4 {
             return Err(DecodeError::Incomplete);
@@ -815,11 +837,26 @@ impl AdaptiveDctDecoder {
         let rows = usize::from(rect.height).div_ceil(TILE);
         let (mut first_col, mut first_row) = (cols, rows);
         let (mut last_col, mut last_row) = (0, 0);
+        self.refinement_damage.clear();
+        let mut fragmented = false;
         for row in 0..rows {
-            for col in 0..cols {
+            let mut next = 0;
+            while next < cols {
+                // Tag 00 doesn't touch predictors or caches. Count only
+                // complete tags in the valid part of the bit window.
+                bits.ensure(2)?;
+                let zeros = bits.window.leading_zeros().min(u32::from(bits.available));
+                let skipped = (zeros as usize / 2).min(cols - next);
+                if skipped != 0 {
+                    bits.window <<= skipped * 2;
+                    bits.available -= (skipped * 2) as u8;
+                    next += skipped;
+                    continue;
+                }
+                let col = next;
+                next += 1;
                 let key = (rect.x / 8 + col as u16, rect.y / 8 + row as u16);
                 match bits.read(2)? {
-                    0 => continue,
                     1 => {
                         let base = self.bases.get(self.tile_index(key)).ok_or(
                             DecodeError::InvalidData("adaptive DCT refinement without a base tile"),
@@ -853,6 +890,29 @@ impl AdaptiveDctDecoder {
                         self.copy_from_cache(index, rect, col, row)?;
                     }
                     _ => unreachable!(),
+                }
+                if !fragmented {
+                    let (tx, ty) = tile_origin(rect, col, row);
+                    let x = tx.max(usize::from(rect.x));
+                    let y = ty.max(usize::from(rect.y));
+                    let end = (tx + TILE).min(usize::from(rect.x) + usize::from(rect.width));
+                    let bottom = (ty + TILE).min(usize::from(rect.y) + usize::from(rect.height));
+                    if let Some(last) = self.refinement_damage.last_mut()
+                        && usize::from(last.y) == y
+                        && usize::from(last.x) + usize::from(last.width) == x
+                    {
+                        last.width = (end - usize::from(last.x)) as u16;
+                    } else if self.refinement_damage.len() < 64 {
+                        self.refinement_damage.push(Rect {
+                            x: x as u16,
+                            y: y as u16,
+                            width: (end - x) as u16,
+                            height: (bottom - y) as u16,
+                        });
+                    } else {
+                        self.refinement_damage.clear();
+                        fragmented = true;
+                    }
                 }
                 first_col = first_col.min(col);
                 first_row = first_row.min(row);
@@ -960,6 +1020,73 @@ impl AdaptiveDctDecoder {
                 pixels[..width_bytes]
                     .copy_from_slice(&self.framebuffer[offset..offset + width_bytes]);
             }
+        }
+    }
+
+    // The caller has checked the rectangle and the initial source. Re-read
+    // the previous tile at each row start, including a clipped right edge.
+    fn blit_run(&mut self, rect: Rect, command: u8, mut start: usize, mut count: usize) {
+        let cols = usize::from(rect.width).div_ceil(TILE);
+        let stride = usize::from(self.width) * 4;
+        let right = usize::from(rect.x) + usize::from(rect.width);
+        let bottom = usize::from(rect.y) + usize::from(rect.height);
+        if command != 0 && self.refinement_sources.is_empty() {
+            self.refinement_sources
+                .resize(self.tile_generations.len(), NO_SOURCE);
+        }
+        while count > 0 {
+            let col = start % cols;
+            let row = start / cols;
+            let n = count.min(cols - col);
+            let (x, y) = tile_origin(rect, col, row);
+            let index = self.tile_index(((x / TILE) as u16, (y / TILE) as u16));
+            self.tile_generations[index..index + n].fill(self.generation);
+            if !self.bases.pages.is_empty() {
+                for i in index..index + n {
+                    self.bases.set(i, None);
+                }
+            }
+            let mut tile = [0; TILE_BYTES];
+            if command == 1 {
+                let (px, py) = tile_origin(rect, (start - 1) % cols, (start - 1) / cols);
+                self.read_tile(px / TILE, py / TILE, &mut tile);
+                self.refinement_sources[index] = ((px / TILE) as u16, (py / TILE) as u16);
+                for i in 1..n {
+                    self.refinement_sources[index + i] =
+                        ((x / TILE + i - 1) as u16, (y / TILE) as u16);
+                }
+            } else if command == 2 {
+                for i in 0..n {
+                    self.refinement_sources[index + i] =
+                        ((x / TILE + i) as u16, (y / TILE - 1) as u16);
+                }
+            } else if !self.refinement_sources.is_empty() {
+                self.refinement_sources[index..index + n].fill(NO_SOURCE);
+            }
+            let len = (right - x).min(n * TILE) * 4;
+            for dy in 0..TILE.min(bottom - y) {
+                let dst = (y + dy) * stride + x * 4;
+                match command {
+                    0 => self.framebuffer[dst..dst + len].fill(255),
+                    1 => {
+                        let line = &mut self.framebuffer[dst..dst + len];
+                        let mut filled = len.min(TILE * 4);
+                        let src = dy * TILE * 4;
+                        line[..filled].copy_from_slice(&tile[src..src + filled]);
+                        while filled < len {
+                            let copy = filled.min(len - filled);
+                            line.copy_within(..copy, filled);
+                            filled += copy;
+                        }
+                    }
+                    _ => {
+                        let src = dst - TILE * stride;
+                        self.framebuffer.copy_within(src..src + len, dst);
+                    }
+                }
+            }
+            start += n;
+            count -= n;
         }
     }
 
@@ -2286,6 +2413,105 @@ mod tests {
         assert_eq!(DEFAULT_QUANT_CBCR[63], 0x63);
         assert_eq!(DEFAULT_QUANT_Y.len(), 64);
         assert_eq!(DEFAULT_QUANT_CBCR.len(), 64);
+    }
+
+    #[test]
+    fn bulk_runs_match_single_commands_for_text_and_clipped_edges() {
+        for command in 0..=2 {
+            for width in [33, 39, 40] {
+                for height in [17, 23, 24] {
+                    let area = Rect {
+                        x: 8,
+                        y: 8,
+                        width,
+                        height,
+                    };
+                    let decode = |bulk| {
+                        let mut d = AdaptiveDctDecoder::new(53, 35, PixelFormat::bgra8888());
+                        for (i, b) in d.framebuffer.iter_mut().enumerate() {
+                            *b = i as u8;
+                        }
+                        let mut cmds = Bits::new();
+                        let mut data = Bits::new();
+                        push_skip_bit(&mut cmds);
+                        push_command(&mut cmds, 3, 5);
+                        for i in 0..5 {
+                            data.push(0x81, 8);
+                            for row in 1..7 {
+                                data.push(255 ^ (1 << ((row + i) % 8)), 8);
+                            }
+                        }
+                        if bulk {
+                            push_command(&mut cmds, command, 10);
+                        } else {
+                            for _ in 0..10 {
+                                push_command(&mut cmds, command, 1);
+                            }
+                        }
+                        d.decode_message(&make_type0(&cmds, &data), area).unwrap();
+                        d
+                    };
+                    let mut bulk = decode(true);
+                    let mut single = decode(false);
+                    assert_eq!(bulk.framebuffer(), single.framebuffer());
+                    assert_eq!(bulk.refinement_sources, single.refinement_sources);
+                    assert_eq!(bulk.tile_generations, single.tile_generations);
+                    for d in [&mut bulk, &mut single] {
+                        d.decode_message(&[1, 0, 0, 0, 0x2a, 0xaa, 0xa8], area)
+                            .unwrap();
+                    }
+                    assert_eq!(bulk.framebuffer(), single.framebuffer());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_refinement_preserves_gaps_and_detects_short_tails() {
+        let mut d = AdaptiveDctDecoder::new(321, 16, PixelFormat::bgra8888());
+        let area = rect(321, 16);
+        d.framebuffer[..321 * 8 * 4].fill(255);
+        d.set_source(41, (0, 0));
+        d.set_source(81, (40, 0));
+        let mut tags = Bits::new();
+        for i in 0..82 {
+            tags.push(if i == 41 || i == 81 { 2 } else { 0 }, 2);
+        }
+        let mut msg = vec![1, 0, 0];
+        msg.extend(tags.bytes());
+        assert_eq!(
+            d.decode_message_damage(&msg, area).unwrap(),
+            Some(Rect {
+                x: 0,
+                y: 8,
+                width: 321,
+                height: 8
+            })
+        );
+        assert_eq!(
+            d.refinement_damage(),
+            &[
+                Rect {
+                    x: 0,
+                    y: 8,
+                    width: 8,
+                    height: 8
+                },
+                Rect {
+                    x: 320,
+                    y: 8,
+                    width: 1,
+                    height: 8
+                }
+            ]
+        );
+        assert!(
+            d.framebuffer[321 * 8 * 4 + 32..321 * 9 * 4 - 4]
+                .iter()
+                .all(|b| *b == 0)
+        );
+        msg.pop();
+        assert!(d.decode_message(&msg, area).is_err());
     }
 
     #[test]
