@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.3 — 2026-12-20
+
+- Fix repeating stripes in Mac VNC sessions when Adaptive DCT updates start between tile boundaries.
+- Reduce latency during scrolling and desktop changes by reusing decoded tiles, pacing live updates under pressure and presenting base frames before refinements.
+
 ## 2.3.2 — 2026-12-19
 
 - Improve Mac High Performance video feedback and acknowledge decoded base strips in 4K sessions.
