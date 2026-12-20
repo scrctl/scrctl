@@ -702,7 +702,7 @@ impl ConnectionAttempt {
                     MacSessionTarget::Guest => MacSessionChoice::Guest,
                 });
                 let session = Session::connect(config).await.map_err(to_failure)?;
-                Ok(Arc::new(RemoteSession { session: Backend::Rfb(Box::new(session)) }))
+                Ok(Arc::new(RemoteSession { session: Backend::Rfb(Arc::new(session), None) }))
             } => result
         }
     }
@@ -746,7 +746,10 @@ pub struct SpiceAudioPacket {
     pub pcm: Vec<u8>,
 }
 enum Backend {
-    Rfb(Box<Session>),
+    Rfb(
+        Arc<Session>,
+        Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<EngineEvent>>>,
+    ),
     Spice(spice_engine::Session),
 }
 impl RemoteSession {
@@ -759,7 +762,7 @@ impl RemoteSession {
     }
     fn rfb(&self) -> Result<&Session, SessionFailure> {
         match &self.session {
-            Backend::Rfb(session) => Ok(session),
+            Backend::Rfb(session, _) => Ok(session),
             Backend::Spice(_) => Err(SessionFailure::Session {
                 kind: SessionFailureKind::InvalidInput,
                 reason: "This control requires an RFB session".into(),
@@ -785,7 +788,7 @@ impl RemoteSession {
     pub async fn connect(config: SessionConfig) -> Result<Arc<Self>, SessionFailure> {
         let session = Session::connect(config.into()).await.map_err(to_failure)?;
         Ok(Arc::new(Self {
-            session: Backend::Rfb(Box::new(session)),
+            session: Backend::Rfb(Arc::new(session), None),
         }))
     }
 
@@ -797,7 +800,7 @@ impl RemoteSession {
         config.mac_session_choice = Some(rfb_engine::handshake::MacSessionChoice::Share);
         let session = Session::connect(config).await.map_err(to_failure)?;
         Ok(Arc::new(Self {
-            session: Backend::Rfb(Box::new(session)),
+            session: Backend::Rfb(Arc::new(session), None),
         }))
     }
 
@@ -809,13 +812,13 @@ impl RemoteSession {
         config.mac_session_choice = Some(rfb_engine::handshake::MacSessionChoice::Personal);
         let session = Session::connect(config).await.map_err(to_failure)?;
         Ok(Arc::new(Self {
-            session: Backend::Rfb(Box::new(session)),
+            session: Backend::Rfb(Arc::new(session), None),
         }))
     }
 
     pub fn traffic_totals(&self) -> TrafficTotals {
         match &self.session {
-            Backend::Rfb(s) => s.traffic().totals(),
+            Backend::Rfb(s, _) => s.traffic().totals(),
             Backend::Spice(s) => s.traffic(),
         }
         .into()
@@ -826,7 +829,7 @@ impl RemoteSession {
 
     pub fn size(&self) -> Option<SessionSize> {
         match &self.session {
-            Backend::Rfb(s) => s.size(),
+            Backend::Rfb(s, _) => s.size(),
             Backend::Spice(s) => s.size(),
         }
         .map(|(width, height)| SessionSize { width, height })
@@ -834,7 +837,7 @@ impl RemoteSession {
 
     pub async fn disconnect(&self) {
         match &self.session {
-            Backend::Rfb(s) => s.disconnect().await,
+            Backend::Rfb(s, _) => s.disconnect().await,
             Backend::Spice(s) => s.disconnect(),
         }
     }
@@ -863,7 +866,8 @@ impl RemoteSession {
 
     pub async fn next_event(&self) -> Option<SessionEvent> {
         match &self.session {
-            Backend::Rfb(s) => s.next_display_event().await.map(Into::into),
+            Backend::Rfb(_, Some(events)) => events.lock().await.recv().await.map(Into::into),
+            Backend::Rfb(s, None) => s.next_display_event().await.map(Into::into),
             Backend::Spice(s) => s.next_event().await.map(Into::into),
         }
     }
@@ -938,7 +942,7 @@ impl RemoteSession {
     }
     pub async fn send_pointer(&self, mask: u8, x: u16, y: u16) -> Result<(), SessionFailure> {
         match &self.session {
-            Backend::Rfb(s) => s.send_pointer(mask, x, y).await.map_err(to_failure),
+            Backend::Rfb(s, _) => s.send_pointer(mask, x, y).await.map_err(to_failure),
             Backend::Spice(s) => s.send_pointer(mask, x, y).await.map_err(spice::failure),
         }
     }
@@ -951,7 +955,7 @@ impl RemoteSession {
         steps_y: i32,
     ) -> Result<(), SessionFailure> {
         match &self.session {
-            Backend::Rfb(s) => s
+            Backend::Rfb(s, _) => s
                 .send_scroll(x, y, steps_x, steps_y)
                 .await
                 .map_err(to_failure),
@@ -964,7 +968,7 @@ impl RemoteSession {
 
     pub async fn send_key(&self, down: bool, keysym: u32) -> Result<(), SessionFailure> {
         match &self.session {
-            Backend::Rfb(s) => s.send_key(down, keysym).await.map_err(to_failure),
+            Backend::Rfb(s, _) => s.send_key(down, keysym).await.map_err(to_failure),
             Backend::Spice(s) => s.send_key(down, keysym).await.map_err(spice::failure),
         }
     }
@@ -1167,7 +1171,7 @@ impl RemoteSession {
     pub fn supports_desktop_resize(&self) -> bool {
         match &self.session {
             Backend::Spice(s) => s.supports_desktop_resize(),
-            Backend::Rfb(s) => s.supports_desktop_resize(),
+            Backend::Rfb(s, _) => s.supports_desktop_resize(),
         }
     }
 
@@ -1218,7 +1222,7 @@ impl RemoteSession {
     /// Returns a region sampled every `scale` pixels for a downscaled display.
     pub fn copy_region_scaled(&self, rect: Rect, scale: u16) -> Option<Vec<u8>> {
         match &self.session {
-            Backend::Rfb(s) => s.copy_region_scaled(rect.into(), scale),
+            Backend::Rfb(s, _) => s.copy_region_scaled(rect.into(), scale),
             Backend::Spice(s) => s.copy_region(rect.into(), scale),
         }
     }
@@ -1227,7 +1231,7 @@ impl RemoteSession {
     fn frame_pixels_scaled(&self, rect: Rect, scale: u16) -> frame_pixels::FramePixels {
         use frame_pixels::FramePixels;
         match &self.session {
-            Backend::Rfb(s) => FramePixels::prefixed(s.copy_region_with_prefix(
+            Backend::Rfb(s, _) => FramePixels::prefixed(s.copy_region_with_prefix(
                 rect.into(),
                 scale,
                 &FramePixels::PREFIX,

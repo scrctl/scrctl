@@ -35,6 +35,7 @@ pub enum HpEvent {
 
 #[derive(uniffi::Object)]
 pub struct HpSession {
+    services: std::sync::Weak<viewer::Services>,
     traffic: viewer::Traffic,
     size: (u16, u16),
     runtime: &'static Runtime,
@@ -106,6 +107,8 @@ impl HpSession {
         let (cancel, stop) = oneshot::channel();
         let traffic = viewer::Traffic::default();
         let counters = traffic.clone();
+        let services = Arc::new(viewer::Services::default());
+        let weak = Arc::downgrade(&services);
         // Keep the media reader and its local notification handler on one
         // thread. Neither needs to be Sync or move across executor workers.
         std::thread::Builder::new()
@@ -117,12 +120,13 @@ impl HpSession {
                     (username, password),
                     route,
                     rx,
-                    (tx, counters),
+                    (tx, counters, services),
                     stop,
                 ));
             })
             .map_err(|_| invalid())?;
         Ok(Arc::new(Self {
+            services: weak,
             traffic,
             size: (w, h),
             runtime,
@@ -130,6 +134,20 @@ impl HpSession {
             events: Mutex::new(events),
             cancel: Mutex::new(Some(cancel)),
             closed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Claim once after Ready. Shares the authenticated transport and its lifetime.
+    pub fn take_services(&self) -> Option<Arc<super::RemoteSession>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let services = self.services.upgrade()?;
+        let session = services.session.get()?.clone();
+        let (tx, events) = mpsc::channel(128);
+        services.events.set(tx).ok()?;
+        Some(Arc::new(super::RemoteSession {
+            session: super::Backend::Rfb(session, Some(tokio::sync::Mutex::new(events))),
         }))
     }
 
@@ -210,6 +228,7 @@ mod tests {
         let (tx, events) = mpsc::channel(1);
         let (cancel, stop) = oneshot::channel();
         let hp = Arc::new(HpSession {
+            services: Default::default(),
             traffic: Default::default(),
             size: (1280, 720),
             runtime,

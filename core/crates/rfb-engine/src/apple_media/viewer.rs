@@ -128,16 +128,23 @@ impl Traffic {
         (rx + a, tx + b)
     }
 }
+/// The media pump remains the only reader of the RFB connection.
+#[derive(Default)]
+pub struct Services {
+    pub session: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::session::Session>>>,
+    pub events: std::sync::OnceLock<mpsc::Sender<Event>>,
+}
+
 pub async fn run(
     addr: Ipv4Addr,
     size: (u16, u16),
     credentials: (String, String),
     route: Route,
     mut commands: mpsc::Receiver<Input>,
-    channel: (mpsc::Sender<Output>, Traffic),
+    channel: (mpsc::Sender<Output>, Traffic, std::sync::Arc<Services>),
     mut stop: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let (output, traffic) = channel;
+    let (output, traffic, services) = channel;
     let configured = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
@@ -149,8 +156,10 @@ pub async fn run(
         receiver,
         mut feedback,
     } = configured;
+    let session = std::sync::Arc::new(conn.session);
+    let _ = services.session.set(session.clone());
     let tiled = size.0 == 3840;
-    let _ = traffic.control.set(conn.session.traffic());
+    let _ = traffic.control.set(session.traffic());
     let mut held = Held::default();
     let mut control = conn.control;
     let mut motion = super::app_feedback::MotionRecovery::default();
@@ -238,7 +247,7 @@ pub async fn run(
                                 let _ = timeout(Duration::from_millis(2), stream.send_control(&packet)).await;
                             }
                         }
-                        Some(event)=>held.send(&conn.session,event).await?,
+                        Some(event)=>held.send(&session,event).await?,
                     }
                     continue;
                 }
@@ -246,12 +255,18 @@ pub async fn run(
                     if matches!(MediaControl::parse(&body?),Some(MediaControl::Error{..})){break}
                     continue;
                 }
-                event=conn.session.next_event()=>match event {
+                event=session.next_event()=>match event {
                     None | Some(Event::Disconnected{..}) => break,
                     Some(Event::Clipboard{text}) if held.sharing!=0 && !text.is_empty() && text.len()<=MAX_TEXT && !text.contains('\0') =>
                         Output::Clipboard{generation:held.sharing,text:Some(text)},
                     Some(Event::ClipboardRequest) if held.sharing!=0 =>
                         Output::Clipboard{generation:held.sharing,text:None},
+                    Some(event @ (Event::UploadRequest{..} | Event::DragOutInfo{..} |
+                        Event::FileTransfer{..} | Event::DownloadProgress{..} |
+                        Event::DownloadComplete{..} | Event::Clipboard{..} | Event::ClipboardRequest)) => {
+                        if let Some(tx) = services.events.get() && tx.send(event).await.is_err() { break; }
+                        continue;
+                    }
                     _=>continue,
                 }
             };
@@ -262,8 +277,8 @@ pub async fn run(
         Ok(())
     };
     let result = tokio::select! {biased; _=&mut stop=>Ok(()),result=pump=>result};
-    let _ = timeout(Duration::from_millis(500), held.release(&conn.session)).await;
-    conn.session.disconnect().await;
+    let _ = timeout(Duration::from_millis(500), held.release(&session)).await;
+    session.disconnect().await;
     result
 }
 

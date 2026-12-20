@@ -437,7 +437,9 @@ impl DownloadTransfer {
 
     fn complete_message(&mut self, payload: &[u8]) -> Result<DownloadEvent, DownloadError> {
         self.require_summary()?;
-        if !payload.is_empty() {
+        // macOS also sends a four-byte zero status on successful HP downloads.
+        // Never accept a non-zero status or a partial word as completion.
+        if !matches!(payload, [] | [0, 0, 0, 0]) {
             return Err(DownloadError::BadDataLength);
         }
         self.finish_current()?;
@@ -933,6 +935,31 @@ mod tests {
         assert_eq!(transfer.state(), DownloadState::Completed);
         assert_eq!(transfer.stats().symlinks_skipped, 1);
         assert!(!dir.path().join("link").exists());
+    }
+
+    #[test]
+    fn mac_completion_status_is_strict() {
+        for payload in [vec![0; 4], vec![0; 3], vec![0; 5], vec![0, 0, 0, 1]] {
+            let dir = TestDir::new();
+            let mut transfer = DownloadTransfer::new(dir.path());
+            push(&mut transfer, upload_summary(HANDLE, 5, 1, 0)).unwrap();
+            push(
+                &mut transfer,
+                entry_container(EntryKind::File, "done.txt", 5, 0),
+            )
+            .unwrap();
+            push(&mut transfer, upload_data(HANDLE, b"hello").unwrap()).unwrap();
+            let result = transfer.handle_message(SUBTYPE_COMPLETE, HANDLE, &payload);
+            if payload == [0; 4] {
+                assert!(matches!(result, Ok(DownloadEvent::Completed(_))));
+                assert_eq!(
+                    std::fs::read(dir.path().join("done.txt")).unwrap(),
+                    b"hello"
+                );
+            } else {
+                assert!(matches!(result, Err(DownloadError::BadDataLength)));
+            }
+        }
     }
 
     #[test]

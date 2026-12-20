@@ -2052,8 +2052,14 @@ impl Session {
         if self.apple_session && self.input_key.is_some() {
             self.ensure_apple_client_version().await?;
             let (width, height) = self.size().ok_or(SessionError::Closed)?;
-            let x = width / 2;
-            let y = height / 2;
+            // Virtual desktops often open with a window covering the centre.
+            // Aim near the lower left, clear of the Dock and menu bar. The
+            // server must still supply the actual destination before upload.
+            let (x, y) = if self.encrypted_media {
+                (width / 10, height - height / 5)
+            } else {
+                (width / 2, height / 2)
+            };
             self.send_pointer(0, x, y).await?;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             for offset in [0u16, 20, 40, 60] {
