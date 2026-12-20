@@ -487,13 +487,11 @@ impl AdaptiveDctDecoder {
             // VNCKit clamps an over-long final run to the remaining tiles.
             let count = count.min((total - tiles_done) as usize);
 
-            // Keep the scalar path for clipped origins, short runs and GPU
+            // Keep the scalar path for short runs and GPU
             // commands. A row boundary can change the horizontal predictor.
             if !ACCEL
                 && command <= 2
                 && count >= 4
-                && rect.x.is_multiple_of(8)
-                && rect.y.is_multiple_of(8)
                 && (command == 0 || tiles_done > 0)
                 && (command != 2 || top > 0 || tiles_done >= rect_tiles_x)
             {
@@ -547,7 +545,12 @@ impl AdaptiveDctDecoder {
                             continue;
                         }
                         let mut tile = [0u8; TILE_BYTES];
-                        self.read_tile(usize::from(source.0), usize::from(source.1), &mut tile);
+                        self.read_tile(
+                            rect,
+                            usize::from(source.0),
+                            usize::from(source.1),
+                            &mut tile,
+                        );
                         self.blit_tile(rect, column, row, &tile);
                     }
                     2 => {
@@ -569,6 +572,7 @@ impl AdaptiveDctDecoder {
                         }
                         let mut tile = [0u8; TILE_BYTES];
                         self.read_tile(
+                            rect,
                             usize::from(rect.x) / TILE + column,
                             source_y - 1,
                             &mut tile,
@@ -875,7 +879,7 @@ impl AdaptiveDctDecoder {
                                 == self.tile_generations[index]
                         {
                             let mut tile = [0; TILE_BYTES];
-                            self.read_tile(usize::from(x), usize::from(y), &mut tile);
+                            self.read_tile(rect, usize::from(x), usize::from(y), &mut tile);
                             self.blit_tile(rect, col, row, &tile);
                         } else {
                             continue;
@@ -997,9 +1001,9 @@ impl AdaptiveDctDecoder {
         tile
     }
 
-    fn read_tile(&self, tile_x: usize, tile_y: usize, tile: &mut [u8; TILE_BYTES]) {
-        let origin_x = tile_x * TILE;
-        let origin_y = tile_y * TILE;
+    fn read_tile(&self, rect: Rect, tile_x: usize, tile_y: usize, tile: &mut [u8; TILE_BYTES]) {
+        let origin_x = tile_x * TILE + usize::from(rect.x) % TILE;
+        let origin_y = tile_y * TILE + usize::from(rect.y) % TILE;
         let stride = usize::from(self.width) * 4;
         let fb_right = usize::from(self.width);
         let fb_bottom = usize::from(self.height);
@@ -1049,7 +1053,7 @@ impl AdaptiveDctDecoder {
             let mut tile = [0; TILE_BYTES];
             if command == 1 {
                 let (px, py) = tile_origin(rect, (start - 1) % cols, (start - 1) / cols);
-                self.read_tile(px / TILE, py / TILE, &mut tile);
+                self.read_tile(rect, px / TILE, py / TILE, &mut tile);
                 self.refinement_sources[index] = ((px / TILE) as u16, (py / TILE) as u16);
                 for i in 1..n {
                     self.refinement_sources[index + i] =
@@ -1215,10 +1219,12 @@ pub fn decode_apple_dct_message(
     Ok(decoder.framebuffer().to_vec())
 }
 
+// The grid starts at the update origin. Global tile indices are storage
+// keys only. Rounding down here repeats stale edge pixels in every copy.
 fn tile_origin(rect: Rect, column: usize, row: usize) -> (usize, usize) {
     (
-        (usize::from(rect.x) / TILE + column) * TILE,
-        (usize::from(rect.y) / TILE + row) * TILE,
+        usize::from(rect.x) + column * TILE,
+        usize::from(rect.y) + row * TILE,
     )
 }
 
@@ -2020,7 +2026,7 @@ mod tests {
                     assert_eq!(decoder.framebuffer, expected);
 
                     let mut actual = [0xff; TILE_BYTES];
-                    decoder.read_tile(left / TILE, top / TILE, &mut actual);
+                    decoder.read_tile(rect, left / TILE, top / TILE, &mut actual);
                     for (i, rgba) in actual.as_chunks::<4>().0.iter().enumerate() {
                         let (x, y) = (left + i % TILE, top + i / TILE);
                         if x < usize::from(width) && y < usize::from(height) {
@@ -2416,13 +2422,77 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_repeats_do_not_propagate_stale_columns() {
+        for (x, y) in [(2, 0), (2, 3), (7, 7)] {
+            let mut d = AdaptiveDctDecoder::new(48, 24, PixelFormat::bgra8888());
+            d.framebuffer.fill(0x65);
+            let area = Rect {
+                x,
+                y,
+                width: 40,
+                height: 16,
+            };
+            let mut cmds = Bits::new();
+            push_skip_bit(&mut cmds);
+            push_command(&mut cmds, 0, 1);
+            push_command(&mut cmds, 1, 4);
+            push_command(&mut cmds, 2, 5);
+            d.decode_message(&make_type0(&cmds, &Bits::new()), area)
+                .unwrap();
+            let stale: Vec<_> = (x..x + 40)
+                .filter(|&col| d.framebuffer[usize::from(y * 48 + col) * 4] != 255)
+                .collect();
+            assert!(stale.is_empty(), "stale columns {stale:?}");
+            for (i, pixel) in d.framebuffer.chunks_exact(4).enumerate() {
+                let inside = (x..x + 40).contains(&(i as u16 % 48))
+                    && (y..y + 16).contains(&(i as u16 / 48));
+                assert_eq!(pixel, [if inside { 255 } else { 0x65 }; 4]);
+            }
+
+            // Refine the first tile, then propagate it across and down.
+            let first = usize::from(y * 48 + x) * 4;
+            d.framebuffer[first] = 17;
+            d.decode_message(&[1, 0, 0, 0x2a, 0xaa, 0xa0], area)
+                .unwrap();
+            assert_eq!(
+                d.refinement_damage(),
+                &[
+                    Rect {
+                        x: x + 8,
+                        y,
+                        width: 32,
+                        height: 8
+                    },
+                    Rect {
+                        x,
+                        y: y + 8,
+                        width: 40,
+                        height: 8
+                    }
+                ]
+            );
+            for row in 0..2 {
+                for col in 0..5 {
+                    assert_eq!(d.framebuffer[first + (row * 48 + col) * 8 * 4], 17);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bulk_runs_match_single_commands_for_text_and_clipped_edges() {
         for command in 0..=2 {
-            for width in [33, 39, 40] {
+            for (x, y, width) in [
+                (8, 8, 33),
+                (8, 8, 39),
+                (8, 8, 40),
+                (10, 11, 40),
+                (10, 11, 39),
+            ] {
                 for height in [17, 23, 24] {
                     let area = Rect {
-                        x: 8,
-                        y: 8,
+                        x,
+                        y,
                         width,
                         height,
                     };
