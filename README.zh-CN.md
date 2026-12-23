@@ -122,8 +122,7 @@ iPadOS 18.7.8 的 iPad mini 5 已有截图轮询与控制记录，但设备拒�
 - 研究笔记和验收日志保留原文：[协议研究](docs/coredevice.md)、
   [重构记录](docs/REFACTOR.md)、[历史 README 与验证详情](docs/README_HISTORY.zh-CN.md)。
 
-命令行语言仍按系统区域设置选择（`--lang auto`），可用 `--lang en` 或
-`--lang zh-CN` 覆盖。文档默认使用英文。
+命令行默认按系统区域设置选择语言（`--lang auto`）。繁体中文及台湾、香港、澳门的中文环境自动使用繁体。可用 `--lang zh-Hant`、`--lang zh-CN` 或 `--lang en` 手动指定。文档默认使用英文。
 
 ## VNC 与 Mac 屏幕共享
 

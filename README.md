@@ -139,8 +139,7 @@ player once; resume playback on the device if necessary.
   [protocol notes](docs/coredevice.md), [refactoring notes](docs/REFACTOR.md),
   [historical README and validation details](docs/README_HISTORY.zh-CN.md).
 
-The CLI language remains locale-based (`--lang auto`); `--lang en` or
-`--lang zh-CN` overrides it. English is the default documentation language.
+The CLI selects Traditional Chinese for zh-Hant, Taiwan, Hong Kong and Macao locales in `--lang auto` mode. Use `--lang zh-Hant`, `--lang zh-CN` or `--lang en` to override the locale. English is the default documentation language.
 
 ## VNC and Mac Screen Sharing
 

@@ -29,8 +29,8 @@ struct Options {
     target: crate::device_cli::Target,
     #[command(flatten)]
     commands: crate::device_cli::Commands,
-    /// Message language: auto, en, zh-CN
-    #[arg(long, value_parser = ["auto", "en", "zh-CN"])]
+    /// Message language: auto, en, zh-CN, zh-Hant, zh-TW, zh-HK, zh-MO
+    #[arg(long, value_parser = ["auto", "en", "zh-CN", "zh-Hant", "zh-TW", "zh-HK", "zh-MO"])]
     lang: Option<String>,
     #[arg(long, help = "Show version")]
     version: bool,
@@ -552,29 +552,34 @@ pub fn run_cli(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     };
     let mut options = Options::from_arg_matches(&matches)?;
     let explicit = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
-    let chinese = match options.lang.as_deref() {
-        Some("en") => false,
-        Some("zh-CN") => true,
-        _ => ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let locale = match options.lang.as_deref() {
+        Some("auto") | None => ["LC_ALL", "LC_MESSAGES", "LANG"]
             .into_iter()
             .filter_map(|name| std::env::var(name).ok())
             .find(|locale| !locale.is_empty())
-            .is_some_and(|locale| {
-                locale
-                    .split(['_', '.', '@', '-'])
-                    .next()
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("zh"))
-            }),
+            .unwrap_or_default(),
+        Some(lang) => lang.to_owned(),
     };
+    let locale = locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut tags = locale.split(['_', '-']);
+    let chinese = tags.next() == Some("zh");
+    // An explicit script takes precedence over the region.
+    let traditional = matches!(tags.next(), Some("hant" | "tw" | "hk" | "mo"));
     if options.help {
         if chinese {
-            command = crate::help::localize_chinese(command);
+            command = crate::help::localize_chinese(command, traditional);
         }
         command.print_long_help()?;
         return Ok(0);
     }
     let invalid = |message: &str| {
-        if chinese {
+        if chinese && traditional {
+            eprintln!("參數錯誤：{message}");
+        } else if chinese {
             eprintln!("参数错误：{message}");
         } else {
             eprintln!("{message}");

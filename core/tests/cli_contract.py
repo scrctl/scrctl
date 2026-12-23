@@ -36,6 +36,14 @@ for args, locale, chinese in (
     assert "--play " not in result.stdout, result
 
 
+for locale in ("zh_TW.UTF-8", "zh_HK", "zh-MO", "zh-Hant-CN"):
+    result = run(["--help"], LC_ALL=locale)
+    assert result.returncode == 0 and "顯示說明" in result.stdout, result
+for lang in ("zh-Hant", "zh-TW", "zh-HK", "zh-MO"):
+    result = run(["--help", "--lang", lang], LC_ALL="zh_CN")
+    assert result.returncode == 0 and "顯示說明" in result.stdout, result
+assert "显示帮助" in run(["--help"], LC_ALL="zh-Hans-TW").stdout
+
 for args, option in (
     (["--definitely-invalid"], "--definitely-invalid"),
     (["--play", "probe.hevc"], "--play"),
