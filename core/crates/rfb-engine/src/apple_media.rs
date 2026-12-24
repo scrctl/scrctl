@@ -13,14 +13,14 @@ use crate::session::{Event, Session, SessionConfig, SessionError};
 #[cfg(feature = "portable-media")]
 mod app_feedback;
 #[cfg(feature = "portable-media")]
-mod stall;
-#[cfg(feature = "portable-media")]
 pub mod negotiation;
 pub(crate) mod record;
 #[cfg(feature = "portable-media")]
 mod reports;
 pub mod sdr;
 mod srtp;
+#[cfg(feature = "portable-media")]
+mod stall;
 mod video;
 #[cfg(feature = "portable-media")]
 pub mod viewer;

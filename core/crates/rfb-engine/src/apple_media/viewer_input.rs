@@ -162,6 +162,7 @@ pub struct Held {
 }
 
 impl Held {
+    #[cfg(feature = "portable-media")]
     pub(super) fn idle(&self) -> bool {
         self.keys.is_empty() && self.pointer.is_none()
     }
