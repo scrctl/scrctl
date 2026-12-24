@@ -284,10 +284,14 @@ pub async fn run(
                                     let _ = timeout(Duration::from_millis(2), stream.send_control(&packet)).await;
                                 }
                             }
-                            Some(Input::Orientation(portrait)) => {
-                                if dynamic && portrait != (size.0<size.1) {
-                                    let factor=if hidpi {2} else {1};
-                                    let (width,height)=(size.1,size.0);
+                            Some(change @ (Input::Orientation(_) | Input::Resize(_, _))) => {
+                                let factor=if hidpi {2} else {1};
+                                let (width,height)=match change {
+                                    Input::Orientation(portrait) if portrait != (size.0<size.1) => (size.1,size.0),
+                                    Input::Resize(w,h) if w.min(h)>=320*factor => (w,h),
+                                    _=>size,
+                                };
+                                if dynamic && size!=(width,height) {
                                     session.resize_hp(DisplayMode{width:width/factor,height:height/factor,hidpi}).await?;
                                     size=(width,height);
                                     // The old UDP endpoints are retired as soon as the Mac
@@ -385,5 +389,10 @@ fn custom_display_limits_and_orientation() {
         parse_record(&[8, 1, 0, 0, 0, 0, 0, 0], (320, 640)),
         Some(Input::Orientation(true))
     );
+    assert_eq!(
+        parse_record(&[9, 0, 5, 0, 3, 0, 0, 0], (2160, 2160)),
+        Some(Input::Resize(1280, 768))
+    );
+    assert_eq!(parse_record(&[9, 0, 8, 0, 8, 0, 0, 0], (2160, 2160)), None);
     assert_eq!(parse_record(&[8, 2, 0, 0, 0, 0, 0, 0], (320, 640)), None);
 }

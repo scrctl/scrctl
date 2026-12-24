@@ -22,6 +22,7 @@ pub enum Input {
     Release,
     PictureLoss,
     Orientation(bool),
+    Resize(u16, u16),
     DecodedStrip(u16),
     Paste(String),
     Sharing(u32),
@@ -82,6 +83,16 @@ pub const MAX_TEXT: usize = 4088;
 pub fn parse_record(mut data: &[u8], size: (u16, u16)) -> Option<Input> {
     if let [8, portrait @ 0..=1, 0, 0, 0, 0, 0, 0] = data {
         return Some(Input::Orientation(*portrait == 1));
+    }
+    if let [9, 0, a, b, c, d, 0, 0] = data {
+        let w = u16::from_be_bytes([*a, *b]);
+        let h = u16::from_be_bytes([*c, *d]);
+        return (w.min(h) >= 320
+            && w.max(h) <= 2560
+            && w % 2 == 0
+            && h % 2 == 0
+            && u32::from(w) * u32::from(h) <= 3_145_728)
+            .then_some(Input::Resize(w, h));
     }
     let event = read_event(&mut data, Some(size))?;
     data.is_empty().then_some(event)
@@ -199,8 +210,11 @@ impl Held {
                 }
             }
             Input::Release => self.release(session).await?,
-            Input::Orientation(_) | Input::Ignore | Input::PictureLoss | Input::DecodedStrip(_) => {
-            }
+            Input::Orientation(_)
+            | Input::Resize(_, _)
+            | Input::Ignore
+            | Input::PictureLoss
+            | Input::DecodedStrip(_) => {}
         }
         Ok(())
     }

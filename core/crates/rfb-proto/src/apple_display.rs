@@ -66,7 +66,7 @@ impl SingleSdrDisplay<'_> {
         // macOS allocates the backing store only once. Reserve both
         // orientations before the first mode is applied.
         if self.dynamic_resolution && self.modes.len() == 1 {
-            max_w = max_w.max(max_h);
+            max_w = max_w.max(max_h).max(2560);
             max_h = max_w;
         }
         let mm = |pixels| ((f64::from(pixels) * MM_PER_PIXEL) as f32).to_be_bytes();

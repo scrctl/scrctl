@@ -131,7 +131,7 @@ impl HpSession {
             services: weak,
             traffic,
             size: if dynamic {
-                (w.max(h), w.max(h))
+                (w.max(h).max(2560), w.max(h).max(2560))
             } else {
                 (w, h)
             },
