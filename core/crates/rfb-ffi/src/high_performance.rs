@@ -155,6 +155,16 @@ impl HpSession {
         }))
     }
 
+    /// 0 automatic, 1 economy, 2 quality, or 1000..60000 kb/s.
+    pub fn set_bandwidth_preference(&self, value: u16) {
+        self.traffic.preference.store(value, Ordering::Relaxed);
+    }
+
+    /// Last RCTL estimate sent, zero until the first report.
+    pub fn reported_kbps(&self) -> u16 {
+        self.traffic.reported.load(Ordering::Relaxed)
+    }
+
     pub fn traffic_totals(&self) -> crate::TrafficTotals {
         self.traffic.totals().into()
     }

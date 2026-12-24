@@ -151,6 +151,8 @@ async fn connect(
 /// Dropping the one-shot sender also cancels the session.
 #[derive(Default, Clone)]
 pub struct Traffic {
+    pub preference: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    pub reported: std::sync::Arc<std::sync::atomic::AtomicU16>,
     pub media: rfb_io::traffic::Traffic,
     pub control: std::sync::Arc<std::sync::OnceLock<rfb_io::traffic::Traffic>>,
 }
@@ -265,11 +267,14 @@ pub async fn run(
                 if Instant::now() >= rate_due {
                     let now = Instant::now();
                     rate_due = now + PERIOD;
+                    use std::sync::atomic::Ordering;
+                    let estimate = app.apply_preference(traffic.preference.load(Ordering::Relaxed));
                     if let Some(echo) = stream.reports.as_mut().unwrap().take_echo()
                         && let Some(packet) = app.rate(now, echo, &mut feedback)
                     {
-                        let _ =
-                            timeout(Duration::from_millis(2), stream.send_control(&packet)).await;
+                        if matches!(timeout(Duration::from_millis(2), stream.send_control(&packet)).await, Ok(Ok(_))) {
+                            traffic.reported.store(estimate, Ordering::Relaxed);
+                        }
                     }
                 }
                 let message = tokio::select! {

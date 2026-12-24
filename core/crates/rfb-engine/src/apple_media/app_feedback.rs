@@ -10,6 +10,7 @@ pub(super) const PERIOD: Duration = Duration::from_millis(50);
 pub(super) struct AppFeedback {
     start: Instant,
     last: Option<u16>,
+    automatic: u16,
     ceiling: u16,
     estimate: u16,
     loss: u16,
@@ -35,10 +36,28 @@ impl AppFeedback {
         Self {
             start: now,
             last: None,
+            automatic: ceiling,
             ceiling,
             estimate: ceiling,
             loss: 0,
         }
+    }
+
+    // 0 = automatic, 1 = economy, 2 = quality, otherwise decimal kb/s.
+    // Preserve the current loss backoff when a preference changes.
+    pub(super) fn apply_preference(&mut self, value: u16) -> u16 {
+        let ceiling = match value {
+            1 => self.automatic / 2,
+            2 => self.automatic * 2,
+            1000..=60000 => value,
+            _ => self.automatic,
+        };
+        if ceiling != self.ceiling {
+            self.estimate =
+                (u32::from(self.estimate) * u32::from(ceiling) / u32::from(self.ceiling)) as u16;
+            self.ceiling = ceiling;
+        }
+        self.estimate
     }
 
     // Only the base strip has an acknowledgement path. The number must
@@ -212,6 +231,18 @@ mod tests {
         reports::Reports,
         viewer_input::{Input, parse_record},
     };
+
+    #[test]
+    fn preference_respects_congestion_and_wire_limit() {
+        let mut app = AppFeedback::new(Instant::now(), (1920, 1080));
+        assert_eq!(app.apply_preference(1), 4300);
+        assert_eq!(app.apply_preference(2), 17200);
+        assert_eq!(app.apply_preference(60000), 60000);
+        app.update_loss(100, 90);
+        assert_eq!(app.apply_preference(60000), 45000);
+        assert_eq!(app.apply_preference(0), 6450);
+        assert_eq!(app.apply_preference(65535), 6450);
+    }
 
     #[test]
     fn drag_release_refreshes_fast_large_motion_once() {
