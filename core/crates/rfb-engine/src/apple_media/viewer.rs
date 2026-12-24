@@ -198,6 +198,8 @@ pub async fn run(
             } = next;
             let tiled = size == (3840, 2160) && !dynamic;
             let mut control = conn.control;
+            let mut received_video = false;
+            let mut stall = super::stall::Stall::default();
             let mut motion = super::app_feedback::MotionRecovery::default();
             let mut pacing = PictureLossPacer::new(Instant::now());
             // Hold the tunnel audio binding alongside video until teardown.
@@ -230,7 +232,10 @@ pub async fn run(
                 })
                 .await
                 .map_err(|_| "closed")?;
-            loop {
+            let (width, height) = loop {
+                if stall.restart(Instant::now(), held.idle()) {
+                    break size;
+                }
                 if pacing.take_due(Instant::now()) {
                     motion.requested(Instant::now());
                     let packet = feedback.picture_loss().ok_or("feedback exhausted")?;
@@ -264,10 +269,13 @@ pub async fn run(
                 }
                 let message = tokio::select! {
                     _ = tokio::time::sleep_until(rate_due), if stream.reports.as_ref().unwrap().has_echo() => continue,
+                    _ = tokio::time::sleep_until(stall.deadline.unwrap_or(report_due)), if stall.deadline.is_some() => continue,
                     _ = tokio::time::sleep_until(report_due) => continue,
                     _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
                     packet=stream.recv()=>match packet? {
                         AuthenticatedVideoPacket::Rtp(bytes)=> {
+                            received_video = true;
+                            stall.video();
                             if size == (1920, 1080) && motion.packet(bytes, Instant::now()) {
                                 pacing.request();
                             }
@@ -277,7 +285,8 @@ pub async fn run(
                     },
                     input=commands.recv()=> {
                         match input {
-                            None=>break,
+                            None=>break 'media Ok(()),
+                            Some(Input::Refresh)=>{ if stall.probe(Instant::now()){ pacing.request(); } }
                             Some(Input::PictureLoss)=>pacing.request(),
                             Some(Input::DecodedStrip(order)) => {
                                 if tiled && let Some(packet) = app.acknowledge(order,&mut feedback) {
@@ -292,35 +301,30 @@ pub async fn run(
                                     _=>size,
                                 };
                                 if dynamic && size!=(width,height) {
-                                    session.resize_hp(DisplayMode{width:width/factor,height:height/factor,hidpi}).await?;
-                                    size=(width,height);
-                                    // The old UDP endpoints are retired as soon as the Mac
-                                    // starts reconfiguring. Do not send PLI or read a stale
-                                    // socket while waiting for its replacement.
-                                    drop(stream);
-                                    drop(_audio);
-                                    let startup=AppleMediaStartup{session:session.clone(),inbox:control,on_event:None};
-                                    next=timeout(Duration::from_secs(15),async {
-                                        startup.prepare_with(async |session,a,v|bind(session,&route,addr,a,v).await).await?.negotiate_sdr(Layout::Single).await
-                                    }).await?.map_err(|e|format!("resize: {e:?}"))?;
-                                    continue 'media;
+                                    break (width,height);
                                 }
                             }
                             Some(Input::Pointer{x,y,..}) if x>=size.0 || y>=size.1=>(),
-                            Some(event)=>held.send(&session,event).await?,
+                            Some(event)=>{
+                                if let Input::Pointer{buttons:0,x,y,dx:0,dy:0} = &event
+                                    && received_video && held.idle() && stall.moved(Instant::now(),(*x,*y)) {
+                                    pacing.request();
+                                }
+                                held.send(&session,event).await?;
+                            }
                         }
                         continue;
                     }
                     body=control.recv()=> {
                         let body=body?;
                         match MediaControl::parse(&body) {
-                            Some(MediaControl::Error{..})=>break,
+                            Some(MediaControl::Error{..})=>break 'media Ok(()),
                             _=>()
                         }
                         continue;
                     }
                     event=session.next_event()=>match event {
-                        None | Some(Event::Disconnected{..}) => break,
+                        None | Some(Event::Disconnected{..}) => break 'media Ok(()),
                         Some(Event::Clipboard{text}) if held.sharing!=0 && !text.is_empty() && text.len()<=MAX_TEXT && !text.contains('\0') =>
                             Output::Clipboard{generation:held.sharing,text:Some(text)},
                         Some(Event::ClipboardRequest) if held.sharing!=0 =>
@@ -328,17 +332,51 @@ pub async fn run(
                         Some(event @ (Event::UploadRequest{..} | Event::DragOutInfo{..} |
                             Event::FileTransfer{..} | Event::DownloadProgress{..} |
                             Event::DownloadComplete{..} | Event::Clipboard{..} | Event::ClipboardRequest)) => {
-                            if let Some(tx) = services.events.get() && tx.send(event).await.is_err() { break; }
+                            if let Some(tx) = services.events.get() && tx.send(event).await.is_err() { break 'media Ok(()); }
                             continue;
                         }
                         _=>continue,
                     }
                 };
                 if output.send(message).await.is_err() {
-                    break;
+                    break 'media Ok(());
                 }
-            }
-            break Ok(());
+            };
+            let factor = if hidpi { 2 } else { 1 };
+            session
+                .resize_hp(
+                    DisplayMode {
+                        width: width / factor,
+                        height: height / factor,
+                        hidpi,
+                    },
+                    dynamic,
+                )
+                .await?;
+            size = (width, height);
+            // The old UDP endpoints are retired as soon as the Mac
+            // starts reconfiguring. Do not send PLI or read a stale
+            // socket while waiting for its replacement.
+            drop(stream);
+            drop(_audio);
+            let startup = AppleMediaStartup {
+                session: session.clone(),
+                inbox: control,
+                on_event: None,
+            };
+            next = timeout(Duration::from_secs(15), async {
+                startup
+                    .prepare_with(async |session, a, v| bind(session, &route, addr, a, v).await)
+                    .await?
+                    .negotiate_sdr(if tiled {
+                        Layout::FourStrips
+                    } else {
+                        Layout::Single
+                    })
+                    .await
+            })
+            .await?
+            .map_err(|e| format!("resize: {e:?}"))?;
         }
     };
     let result = tokio::select! {biased; _=&mut stop=>Ok(()),result=pump=>result};

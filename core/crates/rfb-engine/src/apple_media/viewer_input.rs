@@ -21,6 +21,7 @@ pub enum Input {
     },
     Release,
     PictureLoss,
+    Refresh,
     Orientation(bool),
     Resize(u16, u16),
     DecodedStrip(u16),
@@ -81,6 +82,9 @@ pub const MAX_TEXT: usize = 4088;
 
 /// Accept exactly one complete input record. Never borrow bytes from another event.
 pub fn parse_record(mut data: &[u8], size: (u16, u16)) -> Option<Input> {
+    if data == [10, 0, 0, 0, 0, 0, 0, 0] {
+        return Some(Input::Refresh);
+    }
     if let [8, portrait @ 0..=1, 0, 0, 0, 0, 0, 0] = data {
         return Some(Input::Orientation(*portrait == 1));
     }
@@ -150,6 +154,10 @@ pub struct Held {
 }
 
 impl Held {
+    pub(super) fn idle(&self) -> bool {
+        self.keys.is_empty() && self.pointer.is_none()
+    }
+
     pub async fn send(&mut self, session: &Session, event: Input) -> Result<(), SessionError> {
         match event {
             Input::Pointer {
@@ -213,6 +221,7 @@ impl Held {
             Input::Orientation(_)
             | Input::Resize(_, _)
             | Input::Ignore
+            | Input::Refresh
             | Input::PictureLoss
             | Input::DecodedStrip(_) => {}
         }
@@ -262,6 +271,20 @@ impl PictureLossPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_refresh_is_distinct_from_loss() {
+        let size = (1920, 1080);
+        assert_eq!(
+            parse_record(&[10, 0, 0, 0, 0, 0, 0, 0], size),
+            Some(Input::Refresh)
+        );
+        assert_eq!(parse_record(&[10, 0, 0, 0, 0, 0, 0, 1], size), None);
+        assert_eq!(
+            parse_record(&[4, 0, 0, 0, 0, 0, 0, 0], size),
+            Some(Input::PictureLoss)
+        );
+    }
+
     #[test]
     fn paste_is_a_single_control_only_utf8_commit() {
         let size = (1920, 1080);

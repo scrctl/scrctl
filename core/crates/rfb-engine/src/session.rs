@@ -2173,10 +2173,11 @@ impl Session {
     pub(crate) async fn resize_hp(
         &self,
         mode: rfb_proto::apple_display::DisplayMode,
+        dynamic_resolution: bool,
     ) -> Result<(), SessionError> {
         let display = rfb_proto::apple_display::SingleSdrDisplay {
             modes: &[mode],
-            dynamic_resolution: true,
+            dynamic_resolution,
         };
         self.send(
             display
