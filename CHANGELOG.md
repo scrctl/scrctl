@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.9 — 2026-12-25
+
+- Support custom HP desktop sizes, HiDPI and live virtual display resizing for compatible clients.
+
 ## 2.3.7 — 2026-12-24
 
 - Add Traditional Chinese CLI help with automatic selection for Taiwan, Hong Kong and Macao, or use `--lang zh-Hant`.

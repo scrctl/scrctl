@@ -7,7 +7,7 @@ if(POLICY CMP0135)
 endif()
 
 project(scrctl
-        VERSION 2.3.7
+        VERSION 2.3.9
         DESCRIPTION "iOS screen mirroring and remote desktop control"
         LANGUAGES CXX)
 
