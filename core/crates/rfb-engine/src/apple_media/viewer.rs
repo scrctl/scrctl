@@ -271,10 +271,12 @@ pub async fn run(
                     let estimate = app.apply_preference(traffic.preference.load(Ordering::Relaxed));
                     if let Some(echo) = stream.reports.as_mut().unwrap().take_echo()
                         && let Some(packet) = app.rate(now, echo, &mut feedback)
+                        && matches!(
+                            timeout(Duration::from_millis(2), stream.send_control(&packet)).await,
+                            Ok(Ok(_))
+                        )
                     {
-                        if matches!(timeout(Duration::from_millis(2), stream.send_control(&packet)).await, Ok(Ok(_))) {
-                            traffic.reported.store(estimate, Ordering::Relaxed);
-                        }
+                        traffic.reported.store(estimate, Ordering::Relaxed);
                     }
                 }
                 let message = tokio::select! {
@@ -341,9 +343,8 @@ pub async fn run(
                     }
                     body=control.recv()=> {
                         let body=body?;
-                        match MediaControl::parse(&body) {
-                            Some(MediaControl::Error{..})=>break 'media Ok(()),
-                            _=>()
+                        if let Some(MediaControl::Error { .. }) = MediaControl::parse(&body) {
+                            break 'media Ok(());
                         }
                         continue;
                     }
