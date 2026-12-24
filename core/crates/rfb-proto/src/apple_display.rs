@@ -63,6 +63,12 @@ impl SingleSdrDisplay<'_> {
             dst[16..24].copy_from_slice(&60_f64.to_be_bytes());
             // Leave HDR and other mode flags clear.
         }
+        // macOS allocates the backing store only once. Reserve both
+        // orientations before the first mode is applied.
+        if self.dynamic_resolution && self.modes.len() == 1 {
+            max_w = max_w.max(max_h);
+            max_h = max_w;
+        }
         let mm = |pixels| ((f64::from(pixels) * MM_PER_PIXEL) as f32).to_be_bytes();
         display[130..134].copy_from_slice(&mm(max_w));
         display[134..138].copy_from_slice(&mm(max_h));
@@ -132,4 +138,22 @@ mod tests {
         );
         assert_eq!(encode(&[HD; 200]).unwrap().len(), 5768);
     }
+}
+
+#[test]
+fn dynamic_single_mode_reserves_both_orientations() {
+    let modes = [DisplayMode {
+        width: 720,
+        height: 1536,
+        hidpi: true,
+    }];
+    let packet = SingleSdrDisplay {
+        modes: &modes,
+        dynamic_resolution: true,
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(&packet[150..154], &3072_u32.to_be_bytes());
+    assert_eq!(&packet[154..158], &3072_u32.to_be_bytes());
+    assert_eq!(&packet[168..172], &1440_u32.to_be_bytes());
 }

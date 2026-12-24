@@ -94,6 +94,8 @@ impl HpSession {
             kind: super::SessionFailureKind::InvalidInput,
             reason: "Unsupported Mac high performance session".into(),
         };
+        let dynamic = size.ends_with('d');
+        let hidpi = size.contains("@2");
         let (addr, w, h) = viewer::target(&host, &size).map_err(|_| invalid())?;
         if [&username, &password]
             .iter()
@@ -116,7 +118,7 @@ impl HpSession {
             .spawn(move || {
                 let _ = runtime.block_on(viewer::run(
                     addr,
-                    (w, h),
+                    ((w, h), hidpi, dynamic),
                     (username, password),
                     route,
                     rx,
@@ -128,7 +130,11 @@ impl HpSession {
         Ok(Arc::new(Self {
             services: weak,
             traffic,
-            size: (w, h),
+            size: if dynamic {
+                (w.max(h), w.max(h))
+            } else {
+                (w, h)
+            },
             runtime,
             commands,
             events: Mutex::new(events),

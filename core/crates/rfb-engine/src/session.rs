@@ -2169,6 +2169,22 @@ impl Session {
             .await
     }
 
+    #[cfg(feature = "portable-media")]
+    pub(crate) async fn resize_hp(
+        &self,
+        mode: rfb_proto::apple_display::DisplayMode,
+    ) -> Result<(), SessionError> {
+        let display = rfb_proto::apple_display::SingleSdrDisplay {
+            modes: &[mode],
+            dynamic_resolution: true,
+        };
+        self.send(
+            display
+                .encode()
+                .ok_or(SessionError::InvalidInput("invalid size"))?,
+        )
+        .await
+    }
     async fn send(&self, bytes: Vec<u8>) -> Result<(), SessionError> {
         self.commands
             .send(WriteCommand::Bytes(bytes))

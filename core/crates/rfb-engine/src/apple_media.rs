@@ -107,7 +107,7 @@ async fn video_burst_reservation_keeps_existing_capacity() {
 /// A direct Apple session with an inbox registered before the RFB reader starts.
 /// The media backend must still arrange the virtual display and supply its offers.
 pub struct AppleMediaStartup {
-    pub session: Session,
+    pub session: std::sync::Arc<Session>,
     inbox: broadcast::Receiver<Vec<u8>>,
     on_event: Option<Box<dyn FnMut(Event) + Send>>,
 }
@@ -127,7 +127,7 @@ pub struct SingleVideoAnswer {
 }
 
 pub struct AppleMediaConnection<S = AppleMediaSockets> {
-    pub session: Session,
+    pub session: std::sync::Arc<Session>,
     pub sockets: S,
     pub answer: SingleVideoAnswer,
     pub control: broadcast::Receiver<Vec<u8>>,
@@ -185,7 +185,7 @@ impl AppleMediaStartup {
         let (sender, inbox) = broadcast::channel(8);
         let session = Session::connect_encrypted_media(config, sender, route).await?;
         Ok(Self {
-            session,
+            session: session.into(),
             inbox,
             on_event: None,
         })
@@ -204,7 +204,7 @@ impl AppleMediaStartup {
         let (sender, inbox) = broadcast::channel(8);
         let session = Session::connect_inner(config, Some(sender)).await?;
         Ok(Self {
-            session,
+            session: session.into(),
             inbox,
             on_event: None,
         })
@@ -228,7 +228,7 @@ impl AppleMediaStartup {
         let (sender, inbox) = broadcast::channel(8);
         let session = Session::connect_media_stream(stream, config, sender).await?;
         Ok(Self {
-            session,
+            session: session.into(),
             inbox,
             on_event: None,
         })
