@@ -223,6 +223,7 @@ pub async fn run(
             let start = Instant::now();
             let mut report_due = start + interval;
             let mut rate_due = start + PERIOD;
+            let mut desktop = size;
             let mut app = AppFeedback::new(start, size);
             output
                 .send(Output::Ready {
@@ -235,6 +236,10 @@ pub async fn run(
             let (width, height) = loop {
                 if stall.restart(Instant::now(), held.idle()) {
                     break size;
+                }
+                if motion.settle_at.is_some_and(|t| Instant::now() >= t) {
+                    motion.requested(Instant::now());
+                    pacing.request();
                 }
                 if pacing.take_due(Instant::now()) {
                     motion.requested(Instant::now());
@@ -270,13 +275,14 @@ pub async fn run(
                 let message = tokio::select! {
                     _ = tokio::time::sleep_until(rate_due), if stream.reports.as_ref().unwrap().has_echo() => continue,
                     _ = tokio::time::sleep_until(stall.deadline.unwrap_or(report_due)), if stall.deadline.is_some() => continue,
+                    _ = tokio::time::sleep_until(motion.settle_at.unwrap_or(report_due)), if motion.settle_at.is_some() => continue,
                     _ = tokio::time::sleep_until(report_due) => continue,
                     _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
                     packet=stream.recv()=>match packet? {
                         AuthenticatedVideoPacket::Rtp(bytes)=> {
                             received_video = true;
                             stall.video();
-                            if size == (1920, 1080) && motion.packet(bytes, Instant::now()) {
+                            if !tiled && motion.packet(bytes, Instant::now()) {
                                 pacing.request();
                             }
                             Output::Video(bytes.to_vec())
@@ -286,6 +292,12 @@ pub async fn run(
                     input=commands.recv()=> {
                         match input {
                             None=>break 'media Ok(()),
+                            Some(Input::Desktop(w,h))=>{
+                                if !tiled && desktop != (w,h) {
+                                    desktop = (w,h);
+                                    app = AppFeedback::new(start, desktop);
+                                }
+                            }
                             Some(Input::Refresh)=>{ if stall.probe(Instant::now()){ pacing.request(); } }
                             Some(Input::PictureLoss)=>pacing.request(),
                             Some(Input::DecodedStrip(order)) => {
@@ -304,7 +316,7 @@ pub async fn run(
                                     break (width,height);
                                 }
                             }
-                            Some(Input::Pointer{x,y,..}) if x>=size.0 || y>=size.1=>(),
+                            Some(Input::Pointer{x,y,..}) if x>=desktop.0 || y>=desktop.1=>(),
                             Some(event)=>{
                                 if let Input::Pointer{buttons:0,x,y,dx:0,dy:0} = &event
                                     && received_video && held.idle() && stall.moved(Instant::now(),(*x,*y)) {

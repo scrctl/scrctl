@@ -21,11 +21,17 @@ impl AppFeedback {
         // clean 1080p LAN, reporting 5490 reduced the target to 3522 and
         // caused persistent prediction drift on desktop transitions.
         // 8600 leaves room for overhead while retaining the 5490 target.
-        let ceiling = match size.0 {
-            3840 => 20771,
-            1920 => 8600,
-            _ => 3000,
-        };
+        // Interpolate between the measured operating points by pixel count.
+        // Portrait and landscape must signal the same link capacity.
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let hd = 1280 * 720;
+        let full = 1920 * 1080;
+        let ultra = 3840 * 2160;
+        let ceiling = if pixels <= full {
+            3000 + pixels.saturating_sub(hd) * 5600 / (full - hd)
+        } else {
+            8600 + (pixels.min(ultra) - full) * 12171 / (ultra - full)
+        } as u16;
         Self {
             start: now,
             last: None,
@@ -100,6 +106,7 @@ pub(super) struct MotionRecovery {
     remaining: u8,
     quiet: u8,
     last_request: Option<Instant>,
+    pub(super) settle_at: Option<Instant>,
 }
 
 impl MotionRecovery {
@@ -118,6 +125,7 @@ impl MotionRecovery {
         {
             return false;
         }
+        self.settle_at = None;
         self.bytes = self.bytes.saturating_add(packet.len());
         if packet[1] & 128 == 0 {
             return false;
@@ -143,6 +151,9 @@ impl MotionRecovery {
         if self.remaining == 0 {
             return false;
         }
+        // A drag can end on a completely static desktop, with no six
+        // quiet frames to trigger the normal recovery path.
+        self.settle_at = Some(now + Duration::from_millis(180));
         self.remaining -= 1;
         self.quiet = if bytes < 5000 && step <= 800 {
             self.quiet + 1
@@ -168,6 +179,34 @@ mod tests {
         reports::Reports,
         viewer_input::{Input, parse_record},
     };
+
+    #[test]
+    fn idle_refresh_only_arms_after_sustained_motion() {
+        let mut m = MotionRecovery::default();
+        let now = Instant::now();
+        let mut p = vec![0; 15000];
+        p[1] = 128;
+        for i in 0..12u32 {
+            p[4..8].copy_from_slice(&(i * 1200).to_be_bytes());
+            assert!(!m.packet(&p, now));
+            if i < 8 {
+                assert!(m.settle_at.is_none());
+            }
+        }
+        assert!(m.settle_at.unwrap() > now);
+        m.requested(now);
+        assert!(m.settle_at.is_none());
+    }
+
+    #[test]
+    fn capacity_tracks_pixel_count_in_both_orientations() {
+        let rate = |w, h| AppFeedback::new(Instant::now(), (w, h)).estimate;
+        assert_eq!(rate(720, 1280), 3000);
+        assert_eq!(rate(1080, 1920), 8600);
+        assert_eq!(rate(3840, 2160), 20771);
+        assert_eq!(rate(1216, 2528), rate(2528, 1216));
+        assert!(rate(1216, 2528) > 8600);
+    }
 
     #[test]
     fn refresh_only_when_sustained_slow_large_frames_settle() {

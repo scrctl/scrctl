@@ -130,11 +130,9 @@ impl HpSession {
         Ok(Arc::new(Self {
             services: weak,
             traffic,
-            size: if dynamic {
-                (w.max(h).max(2560), w.max(h).max(2560))
-            } else {
-                (w, h)
-            },
+            // The serial viewer validates each pointer against the latest
+            // decoded desktop. A server may substitute even a fixed size.
+            size: (3840, 3840),
             runtime,
             commands,
             events: Mutex::new(events),

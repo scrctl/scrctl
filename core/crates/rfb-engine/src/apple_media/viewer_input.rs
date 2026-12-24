@@ -24,6 +24,7 @@ pub enum Input {
     Refresh,
     Orientation(bool),
     Resize(u16, u16),
+    Desktop(u16, u16),
     DecodedStrip(u16),
     Paste(String),
     Sharing(u32),
@@ -87,6 +88,13 @@ pub fn parse_record(mut data: &[u8], size: (u16, u16)) -> Option<Input> {
     }
     if let [8, portrait @ 0..=1, 0, 0, 0, 0, 0, 0] = data {
         return Some(Input::Orientation(*portrait == 1));
+    }
+    // Local decoder report only. Never send a resize for this record.
+    if let [11, 0, a, b, c, d, 0, 0] = data {
+        let w = u16::from_be_bytes([*a, *b]);
+        let h = u16::from_be_bytes([*c, *d]);
+        return ((1..=2160).contains(&w.min(h)) && w.max(h) <= 3840)
+            .then_some(Input::Desktop(w, h));
     }
     if let [9, 0, a, b, c, d, 0, 0] = data {
         let w = u16::from_be_bytes([*a, *b]);
@@ -219,6 +227,7 @@ impl Held {
             }
             Input::Release => self.release(session).await?,
             Input::Orientation(_)
+            | Input::Desktop(_, _)
             | Input::Resize(_, _)
             | Input::Ignore
             | Input::Refresh
@@ -279,6 +288,11 @@ mod tests {
             Some(Input::Refresh)
         );
         assert_eq!(parse_record(&[10, 0, 0, 0, 0, 0, 0, 1], size), None);
+        assert_eq!(
+            parse_record(&[11, 0, 6, 64, 4, 192, 0, 0], size),
+            Some(Input::Desktop(1600, 1216))
+        );
+        assert_eq!(parse_record(&[11, 0, 0, 0, 4, 192, 0, 0], size), None);
         assert_eq!(
             parse_record(&[4, 0, 0, 0, 0, 0, 0, 0], size),
             Some(Input::PictureLoss)
