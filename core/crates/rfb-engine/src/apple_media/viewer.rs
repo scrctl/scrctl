@@ -322,7 +322,14 @@ pub async fn run(
                                     && received_video && held.idle() && stall.moved(Instant::now(),(*x,*y)) {
                                     pacing.request();
                                 }
+                                let refresh = match &event {
+                                    Input::Pointer{buttons,x,y,..} if !tiled =>
+                                        motion.pointer((*buttons != 0).then_some((*x,*y)),Instant::now()),
+                                    Input::Release if !tiled => motion.pointer(None,Instant::now()),
+                                    _ => false,
+                                };
                                 held.send(&session,event).await?;
+                                if refresh { pacing.request(); }
                             }
                         }
                         continue;

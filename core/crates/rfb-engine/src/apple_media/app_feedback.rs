@@ -100,6 +100,10 @@ impl AppFeedback {
 #[derive(Default)]
 pub(super) struct MotionRecovery {
     previous: Option<u32>,
+    pointer: Option<(u16, u16)>,
+    moves: u8,
+    drag_large: u8,
+    last_large: Option<Instant>,
     bytes: usize,
     delayed: u16,
     large: u16,
@@ -117,6 +121,31 @@ impl MotionRecovery {
         };
     }
 
+    // A fast drag can corrupt prediction even at full cadence. Release
+    // explicitly ends the burst, so do not wait for six more pictures.
+    pub(super) fn pointer(&mut self, position: Option<(u16, u16)>, now: Instant) -> bool {
+        if let Some(xy) = position {
+            if self.pointer.is_some_and(|old| old != xy) {
+                self.moves = self.moves.saturating_add(1);
+            }
+            self.pointer = position;
+            return false;
+        }
+        let refresh = self.moves >= 8
+            && self.drag_large >= 4
+            && self
+                .last_large
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
+        self.pointer = None;
+        self.moves = 0;
+        self.drag_large = 0;
+        self.last_large = None;
+        if refresh {
+            self.requested(now);
+        }
+        refresh
+    }
+
     pub(super) fn packet(&mut self, packet: &[u8], now: Instant) -> bool {
         if packet.len() < 12
             || self
@@ -131,6 +160,10 @@ impl MotionRecovery {
             return false;
         }
         let bytes = std::mem::take(&mut self.bytes);
+        if self.pointer.is_some() && bytes >= 12000 {
+            self.drag_large = self.drag_large.saturating_add(1);
+            self.last_large = Some(now);
+        }
         let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
         let Some(prev) = self.previous.replace(ts) else {
             return false;
@@ -179,6 +212,28 @@ mod tests {
         reports::Reports,
         viewer_input::{Input, parse_record},
     };
+
+    #[test]
+    fn drag_release_refreshes_fast_large_motion_once() {
+        let mut m = MotionRecovery::default();
+        let now = Instant::now();
+        let mut p = vec![0; 15000];
+        p[1] = 128;
+        for (count, bytes, expected) in [
+            (1, 15000, false),
+            (20, 900, false),
+            (20, 15000, true),
+            (20, 15000, false),
+        ] {
+            for i in 0..count {
+                assert!(!m.pointer(Some((i, 20)), now));
+                p[4..8].copy_from_slice(&(u32::from(i) * 400).to_be_bytes());
+                assert!(!m.packet(&p[..bytes], now));
+            }
+            assert_eq!(m.pointer(None, now), expected);
+            assert!(!m.pointer(None, now));
+        }
+    }
 
     #[test]
     fn idle_refresh_only_arms_after_sustained_motion() {
