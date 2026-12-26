@@ -123,6 +123,7 @@ pub(super) struct MotionRecovery {
     moves: u8,
     drag_large: u8,
     last_large: Option<Instant>,
+    partial_timestamp: Option<u32>,
     bytes: usize,
     delayed: u16,
     large: u16,
@@ -173,17 +174,29 @@ impl MotionRecovery {
         {
             return false;
         }
-        self.settle_at = None;
+        const SETTLE: Duration = Duration::from_millis(180);
+        let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        // A missing marker must not inflate the next picture's size.
+        if self.partial_timestamp != Some(ts) {
+            self.bytes = 0;
+        }
         self.bytes = self.bytes.saturating_add(packet.len());
         if packet[1] & 128 == 0 {
+            self.partial_timestamp = Some(ts);
+            // Fragments defer an armed refresh, but cannot cancel it:
+            // the last marker may be lost just as the desktop goes idle.
+            if let Some(deadline) = &mut self.settle_at {
+                *deadline = now + SETTLE;
+            }
             return false;
         }
+        self.partial_timestamp = None;
+        self.settle_at = None;
         let bytes = std::mem::take(&mut self.bytes);
         if self.pointer.is_some() && bytes >= 12000 {
             self.drag_large = self.drag_large.saturating_add(1);
             self.last_large = Some(now);
         }
-        let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
         let Some(prev) = self.previous.replace(ts) else {
             return false;
         };
@@ -205,7 +218,7 @@ impl MotionRecovery {
         }
         // A drag can end on a completely static desktop, with no six
         // quiet frames to trigger the normal recovery path.
-        self.settle_at = Some(now + Duration::from_millis(180));
+        self.settle_at = Some(now + SETTLE);
         self.remaining -= 1;
         self.quiet = if bytes < 5000 && step <= 800 {
             self.quiet + 1
@@ -282,6 +295,46 @@ mod tests {
         assert!(m.settle_at.unwrap() > now);
         m.requested(now);
         assert!(m.settle_at.is_none());
+    }
+
+    #[test]
+    fn incomplete_tail_preserves_armed_refresh_until_fragments_stop() {
+        let mut m = MotionRecovery::default();
+        let start = Instant::now();
+        let mut p = vec![0; 15000];
+        p[1] = 128;
+        for i in 0..12u32 {
+            p[4..8].copy_from_slice(&(i * 1200).to_be_bytes());
+            assert!(!m.packet(&p, start + Duration::from_millis(u64::from(i) * 50)));
+        }
+        assert!(m.settle_at.is_some());
+        p[1] = 0;
+        p[4..8].copy_from_slice(&14400u32.to_be_bytes());
+        for offset in [600, 700, 800] {
+            let now = start + Duration::from_millis(offset);
+            assert!(m.settle_at.unwrap() > now);
+            assert!(!m.packet(&p[..1200], now));
+            assert_eq!(m.settle_at, Some(now + Duration::from_millis(180)));
+        }
+        let due = m.settle_at.unwrap();
+        m.requested(due);
+        assert!(!m.packet(&p[..1200], due + Duration::from_millis(1)));
+        assert!(m.settle_at.is_none());
+    }
+
+    #[test]
+    fn missing_markers_cannot_merge_small_drag_pictures_into_large_ones() {
+        let mut m = MotionRecovery::default();
+        let now = Instant::now();
+        let mut p = vec![0; 7000];
+        for i in 0..12u16 {
+            assert!(!m.pointer(Some((i, 3)), now));
+            p[4..8].copy_from_slice(&(u32::from(i) * 400).to_be_bytes());
+            p[1] = if i % 2 == 0 { 0 } else { 128 };
+            assert!(!m.packet(&p, now));
+            assert!(m.settle_at.is_none());
+        }
+        assert!(!m.pointer(None, now));
     }
 
     #[test]
