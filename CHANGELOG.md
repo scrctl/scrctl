@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.3.10 — 2026-12-27
+
+- Adjust single-display HP negotiation to reduce visual corruption during window changes and improve recovery after video stalls.
+- Apply the selected VNC quality during initial encoding negotiation.
+
 ## 2.3.9 — 2026-12-25
 
 - Support custom HP desktop sizes, HiDPI and live virtual display resizing for compatible clients.
