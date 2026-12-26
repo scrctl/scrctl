@@ -11,9 +11,57 @@ struct Source {
     transit: Option<(Instant, u32)>,
     jitter: f64,
     sender_report: Option<(u32, Instant)>,
+    clock_anchor: Option<(u64, u32)>,
+    clock_hz: Option<u32>,
+    candidate_hz: Option<u32>,
 }
 
 impl Source {
+    fn clock_hz(&self) -> u32 {
+        self.clock_hz.unwrap_or(90_000)
+    }
+
+    // HP single-picture video can use 24 kHz. Only trust two consecutive
+    // sender-side RTP/NTP intervals, never the spacing of local arrivals.
+    fn update_clock(&mut self, ntp: u64, ts: u32) {
+        const SECOND: u64 = 1 << 32;
+        if ntp == 0 {
+            self.clock_anchor = None;
+            self.candidate_hz = None;
+            return;
+        }
+        let Some((last_ntp, last_ts)) = self.clock_anchor else {
+            self.clock_anchor = Some((ntp, ts));
+            return;
+        };
+        let elapsed = ntp.wrapping_sub(last_ntp);
+        if (elapsed as i64).unsigned_abs() > 30 * SECOND {
+            // Re-anchor after a clock jump. A bad future timestamp must
+            // not prevent subsequent valid reports from being sampled.
+            self.clock_anchor = Some((ntp, ts));
+            self.candidate_hz = None;
+            return;
+        }
+        if (elapsed as i64) < (SECOND / 10) as i64 {
+            return; // Ignore reordered, duplicate or too closely spaced SRs.
+        }
+        self.clock_anchor = Some((ntp, ts));
+        let ticks = f64::from(ts.wrapping_sub(last_ts));
+        let rate = ticks * SECOND as f64 / elapsed as f64;
+        let candidate = [24_000, 90_000]
+            .into_iter()
+            .find(|&hz| (rate - f64::from(hz)).abs() <= f64::from(hz) * 0.01);
+        if let Some(hz) = candidate
+            && self.candidate_hz == candidate
+            && self.clock_hz() != hz
+        {
+            self.clock_hz = candidate;
+            self.transit = None;
+            self.jitter = 0.0;
+        }
+        self.candidate_hz = candidate;
+    }
+
     fn receive(&mut self, seq: u16, timestamp: u32, now: Instant) {
         if self.first.is_none() {
             self.highest = u64::from(seq);
@@ -26,7 +74,7 @@ impl Source {
         }
         self.received += 1;
         if let Some((last, ts)) = self.transit.replace((now, timestamp)) {
-            let elapsed = now.duration_since(last).as_secs_f64() * 90_000.0;
+            let elapsed = now.duration_since(last).as_secs_f64() * f64::from(self.clock_hz());
             let difference = elapsed - f64::from(timestamp.wrapping_sub(ts) as i32);
             self.jitter += (difference.abs() - self.jitter) / 16.0;
         }
@@ -107,8 +155,10 @@ impl Reports {
                 && body >= 28 + usize::from(packet[0] & 31) * 24
                 && let Some(s) = self.source(&packet[4..8])
             {
-                let ntp = u32::from_be_bytes(packet[10..14].try_into().unwrap());
-                s.sender_report = Some((ntp, now));
+                let ntp = u64::from_be_bytes(packet[8..16].try_into().unwrap());
+                let ts = u32::from_be_bytes(packet[16..20].try_into().unwrap());
+                s.sender_report = Some(((ntp >> 16) as u32, now));
+                s.update_clock(ntp, ts);
             }
             data = tail;
         }
@@ -155,6 +205,64 @@ mod tests {
         p.extend(ts.to_be_bytes());
         p.extend(ssrc.to_be_bytes());
         p
+    }
+
+    fn sr(ssrc: u32, ntp: u64, ts: u32) -> Vec<u8> {
+        let mut p = vec![128, 200, 0, 6];
+        p.extend(ssrc.to_be_bytes());
+        p.extend(ntp.to_be_bytes());
+        p.extend(ts.to_be_bytes());
+        p.extend([0; 8]);
+        p
+    }
+
+    #[test]
+    fn sender_clocks_are_per_source_and_do_not_change_loss_or_lsr() {
+        let mut r = Reports::new(7);
+        let now = Instant::now();
+        // Simultaneous local arrivals, NTP and RTP both wrap during the first interval.
+        let start = u64::MAX - (1 << 30);
+        for i in 0..3u32 {
+            let ntp = start.wrapping_add(u64::from(i) << 32);
+            for (id, rate) in [(7, 24_000), (8, 90_000)] {
+                r.rtcp(&sr(id, ntp, (i * rate).wrapping_sub(500)), now);
+            }
+        }
+        for (id, step) in [(7, 240), (8, 900)] {
+            r.rtp(&rtp(id, 0, 0), now);
+            r.rtp(&rtp(id, 2, step), now + Duration::from_millis(10));
+        }
+        assert_eq!(r.interval(), (6, 4));
+        let blocks = r.blocks(now + Duration::from_millis(500));
+        assert_eq!(blocks.len(), 48);
+        for block in blocks.as_chunks::<24>().0 {
+            assert_eq!(&block[4..8], &[85, 0, 0, 1]);
+            assert_eq!(&block[12..16], &[0; 4]);
+            assert_eq!(&block[16..], &[0, 1, 191, 255, 0, 0, 128, 0]);
+        }
+    }
+
+    #[test]
+    fn sender_clock_requires_two_consistent_intervals_to_switch_either_way() {
+        let mut r = Reports::new(7);
+        let now = Instant::now();
+        let mut tick = |second: u32, timestamp| {
+            r.rtcp(&sr(7, u64::from(second) << 32, timestamp), now);
+            r.sources[0].clock_hz()
+        };
+        assert_eq!(tick(1, 0), 90_000);
+        assert_eq!(tick(2, 24_000), 90_000);
+        assert_eq!(tick(3, 100), 90_000); // Discontinuous RTP.
+        assert_eq!(tick(4, 24_100), 90_000);
+        assert_eq!(tick(3, 100), 90_000); // Reordered SR.
+        assert_eq!(tick(5, 48_100), 24_000);
+        assert_eq!(tick(6, 138_100), 24_000);
+        assert_eq!(tick(7, 228_100), 90_000);
+        assert_eq!(tick(8, 252_100), 90_000);
+        assert_eq!(tick(10_000, 32), 90_000); // Bogus future NTP.
+        assert_eq!(tick(9, 276_100), 90_000);
+        assert_eq!(tick(10, 300_100), 90_000);
+        assert_eq!(tick(11, 324_100), 24_000);
     }
 
     #[test]
