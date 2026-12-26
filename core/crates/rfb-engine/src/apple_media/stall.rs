@@ -1,4 +1,5 @@
 //! Detect a stopped sender independently of decoder loss and RTCP keepalives.
+use super::viewer_input::Input;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -8,7 +9,7 @@ pub(super) struct Stall {
     last: Option<Instant>,
     position: Option<(u16, u16)>,
     changes: u8,
-    pub(super) deadline: Option<Instant>,
+    deadline: Option<Instant>,
 }
 
 impl Stall {
@@ -24,8 +25,15 @@ impl Stall {
         true
     }
 
+    // Probing with PLI is safe during a drag. Only a media restart must wait
+    // for all buttons and keys to be released.
+    pub(super) fn pointer(&mut self, now: Instant, event: &Input) -> bool {
+        matches!(event, Input::Pointer { x, y, dx: 0, dy: 0, .. }
+            if self.moved(now, (*x, *y)))
+    }
+
     // A silent desktop is legal. Only probe after sustained, distinct input.
-    pub(super) fn moved(&mut self, now: Instant, xy: (u16, u16)) -> bool {
+    fn moved(&mut self, now: Instant, xy: (u16, u16)) -> bool {
         if self.deadline.is_some() || self.position == Some(xy) {
             return false;
         }
@@ -44,12 +52,18 @@ impl Stall {
             && self.probe(now)
     }
 
+    // Keep the pending probe while input is held, but do not poll an
+    // expired timer in select! until an input event releases the hold.
+    pub(super) fn wake_at(&self, idle: bool) -> Option<Instant> {
+        self.deadline.filter(|_| idle)
+    }
+
     pub(super) fn restart(&mut self, now: Instant, idle: bool) -> bool {
-        if self.deadline.is_none_or(|due| now < due) {
+        if self.wake_at(idle).is_none_or(|due| now < due) {
             return false;
         }
         self.video();
-        idle
+        true
     }
 }
 
@@ -80,7 +94,7 @@ mod tests {
         assert!(!s.restart(t + Duration::from_secs(60), true));
     }
     #[test]
-    fn video_or_held_input_cancels_restart() {
+    fn video_cancels_restart_even_while_holding_input() {
         let mut s = Stall::default();
         let t = Instant::now();
         assert!(s.probe(t));
@@ -89,6 +103,42 @@ mod tests {
         assert!(!s.restart(t + Duration::from_secs(3), true));
         assert!(s.probe(t));
         assert!(!s.restart(t + Duration::from_secs(3), false));
+        s.video();
         assert!(!s.restart(t + Duration::from_secs(4), true));
+    }
+
+    #[test]
+    fn expired_probe_restarts_once_on_release_without_further_motion() {
+        let mut s = Stall::default();
+        let t = Instant::now();
+        assert!(s.probe(t));
+        assert_eq!(s.wake_at(true), Some(t + Duration::from_secs(2)));
+        assert_eq!(s.wake_at(false), None);
+        assert!(!s.restart(t + Duration::from_secs(2), false));
+        assert!(!s.restart(t + Duration::from_secs(3), false));
+        assert!(s.restart(t + Duration::from_secs(4), true));
+        assert!(!s.restart(t + Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn sustained_drag_probes_once_but_scrolling_does_not() {
+        let mut s = Stall::default();
+        let t = Instant::now();
+        let drag = |x, dy| Input::Pointer {
+            buttons: 1,
+            x,
+            y: 4,
+            dx: 0,
+            dy,
+        };
+        for i in 0..10 {
+            assert!(!s.pointer(t + Duration::from_millis(i * 300), &drag(i as u16, 1)));
+        }
+        for i in 0..16 {
+            let now = t + Duration::from_millis(3000 + i * 300);
+            assert!(!s.restart(now, false));
+            assert_eq!(s.pointer(now, &drag(i as u16, 0)), i == 5);
+        }
+        assert!(s.restart(t + Duration::from_secs(8), true));
     }
 }

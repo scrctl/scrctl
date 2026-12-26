@@ -236,7 +236,8 @@ pub async fn run(
                 .await
                 .map_err(|_| "closed")?;
             let (width, height) = loop {
-                if stall.restart(Instant::now(), held.idle()) {
+                let idle = held.idle();
+                if stall.restart(Instant::now(), idle) {
                     break size;
                 }
                 if motion.settle_at.is_some_and(|t| Instant::now() >= t) {
@@ -279,9 +280,10 @@ pub async fn run(
                         traffic.reported.store(estimate, Ordering::Relaxed);
                     }
                 }
+                let restart_at = stall.wake_at(idle);
                 let message = tokio::select! {
                     _ = tokio::time::sleep_until(rate_due), if stream.reports.as_ref().unwrap().has_echo() => continue,
-                    _ = tokio::time::sleep_until(stall.deadline.unwrap_or(report_due)), if stall.deadline.is_some() => continue,
+                    _ = tokio::time::sleep_until(restart_at.unwrap_or(report_due)), if restart_at.is_some() => continue,
                     _ = tokio::time::sleep_until(motion.settle_at.unwrap_or(report_due)), if motion.settle_at.is_some() => continue,
                     _ = tokio::time::sleep_until(report_due) => continue,
                     _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
@@ -325,8 +327,7 @@ pub async fn run(
                             }
                             Some(Input::Pointer{x,y,..}) if x>=desktop.0 || y>=desktop.1=>(),
                             Some(event)=>{
-                                if let Input::Pointer{buttons:0,x,y,dx:0,dy:0} = &event
-                                    && received_video && held.idle() && stall.moved(Instant::now(),(*x,*y)) {
+                                if received_video && stall.pointer(Instant::now(), &event) {
                                     pacing.request();
                                 }
                                 let refresh = match &event {
