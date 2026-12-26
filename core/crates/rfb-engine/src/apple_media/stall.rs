@@ -121,6 +121,28 @@ mod tests {
     }
 
     #[test]
+    fn drag_and_release_with_live_video_never_probe() {
+        let mut stall = Stall::default();
+        let start = Instant::now();
+        for i in 0..=200 {
+            let now = start + Duration::from_millis(i * 30);
+            let event = Input::Pointer {
+                buttons: u8::from(i < 200),
+                x: i as u16,
+                y: 4,
+                dx: 0,
+                dy: 0,
+            };
+            assert!(!stall.pointer(now, &event));
+            if i % 3 == 0 {
+                stall.video();
+            }
+        }
+        assert!(stall.wake_at(true).is_none());
+        assert!(!stall.restart(start + Duration::from_secs(10), true));
+    }
+
+    #[test]
     fn sustained_drag_probes_once_but_scrolling_does_not() {
         let mut s = Stall::default();
         let t = Instant::now();

@@ -202,7 +202,6 @@ pub async fn run(
             let mut control = conn.control;
             let mut received_video = false;
             let mut stall = super::stall::Stall::default();
-            let mut motion = super::app_feedback::MotionRecovery::default();
             let mut pacing = PictureLossPacer::new(Instant::now());
             // Hold the tunnel audio binding alongside video until teardown.
             let (_audio, mut stream) = match conn.sockets {
@@ -240,12 +239,7 @@ pub async fn run(
                 if stall.restart(Instant::now(), idle) {
                     break size;
                 }
-                if motion.settle_at.is_some_and(|t| Instant::now() >= t) {
-                    motion.requested(Instant::now());
-                    pacing.request();
-                }
                 if pacing.take_due(Instant::now()) {
-                    motion.requested(Instant::now());
                     let packet = feedback.picture_loss().ok_or("feedback exhausted")?;
                     timeout(Duration::from_millis(250), stream.send_feedback(&packet)).await??;
                 }
@@ -284,16 +278,12 @@ pub async fn run(
                 let message = tokio::select! {
                     _ = tokio::time::sleep_until(rate_due), if stream.reports.as_ref().unwrap().has_echo() => continue,
                     _ = tokio::time::sleep_until(restart_at.unwrap_or(report_due)), if restart_at.is_some() => continue,
-                    _ = tokio::time::sleep_until(motion.settle_at.unwrap_or(report_due)), if motion.settle_at.is_some() => continue,
                     _ = tokio::time::sleep_until(report_due) => continue,
                     _ = tokio::time::sleep_until(pacing.next), if pacing.pending => continue,
                     packet=stream.recv()=>match packet? {
                         AuthenticatedVideoPacket::Rtp(bytes)=> {
                             received_video = true;
                             stall.video();
-                            if !tiled && motion.packet(bytes, Instant::now()) {
-                                pacing.request();
-                            }
                             Output::Video(bytes.to_vec())
                         },
                         AuthenticatedVideoPacket::Rtcp(_)=>continue,
@@ -330,14 +320,7 @@ pub async fn run(
                                 if received_video && stall.pointer(Instant::now(), &event) {
                                     pacing.request();
                                 }
-                                let refresh = match &event {
-                                    Input::Pointer{buttons,x,y,..} if !tiled =>
-                                        motion.pointer((*buttons != 0).then_some((*x,*y)),Instant::now()),
-                                    Input::Release if !tiled => motion.pointer(None,Instant::now()),
-                                    _ => false,
-                                };
                                 held.send(&session,event).await?;
-                                if refresh { pacing.request(); }
                             }
                         }
                         continue;
