@@ -1417,9 +1417,16 @@ async fn apple_handshake_with_init(server: &mut DuplexStream, init: Vec<u8>) {
 #[tokio::test]
 async fn quality_changes_refresh_the_viewport_without_reconnecting() {
     timeout(Duration::from_secs(3), async {
-        for (apple, adaptive_dct) in [(false, true), (true, false), (true, true)] {
+        for (apple, adaptive_dct, quality) in [
+            (false, true, 9),
+            (true, false, 9),
+            (true, true, 9),
+            (true, true, 6),
+            (true, true, 3),
+        ] {
             let (client, mut server) = duplex(4096);
             let mut config = SessionConfig::new("mock", 5900);
+            config.quality = quality;
             config.apple_session = apple;
             config.adaptive_dct = adaptive_dct;
             let task = tokio::spawn(Session::connect_stream(client, config));
@@ -1432,7 +1439,8 @@ async fn quality_changes_refresh_the_viewport_without_reconnecting() {
             }
             let dct = rfb_proto::encoding::Encoding::AppleAdaptiveDct.to_id();
             let dct_available = apple && adaptive_dct;
-            assert_eq!(read_setup(&mut server).await.contains(&dct), dct_available);
+            let initial = read_setup(&mut server).await;
+            assert_eq!(initial.contains(&dct), dct_available && quality == 9);
             let session = task.await.unwrap().unwrap();
             assert_eq!(session.is_apple_remote(), apple);
             assert!(!session.supports_file_upload());
@@ -1463,6 +1471,9 @@ async fn quality_changes_refresh_the_viewport_without_reconnecting() {
                     rfb_proto::encoding::Encoding::Tight.to_id()
                 };
                 assert_eq!(encodings[0], preferred);
+                if level == quality {
+                    assert_eq!(initial, encodings);
+                }
                 assert!(encodings.contains(&rfb_proto::encoding::Encoding::Zrle.to_id()));
                 server.read_exact(&mut request).await.unwrap();
                 assert_eq!(request, refresh);

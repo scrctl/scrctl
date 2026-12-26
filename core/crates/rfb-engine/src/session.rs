@@ -68,9 +68,8 @@ const APPLE_CLIENT_VERSION: [u8; 66] = [
 /// JPEG quality pseudo-encoding is inserted per session, before these move
 /// on to pseudo-encodings.
 const BASE_ENCODINGS: [i32; 9] = [
-    // Prefer lossless ZRLE for the initial connection.
-    Encoding::Zrle.to_id(),
     Encoding::Tight.to_id(),
+    Encoding::Zrle.to_id(),
     Encoding::Hextile.to_id(),
     Encoding::CopyRect.to_id(),
     Encoding::Raw.to_id(),
@@ -523,6 +522,10 @@ struct FrameRequests {
 }
 
 impl FrameRequests {
+    fn wants_dct(level: u8, available: bool) -> bool {
+        available && level == 9
+    }
+
     fn advertised_encodings(&self, level: u8, offer_dct: bool) -> Vec<i32> {
         let mut encodings = encodings(self.local_cursor, level, self.apple_session, offer_dct);
         if self.offer_media {
@@ -1221,13 +1224,16 @@ impl Session {
         let height = handshake.server_init.height;
         let name = handshake.server_init.name.clone();
         let framebuffer = Arc::new(Mutex::new(Framebuffer::new(width, height)));
+        let level = config.quality.min(9);
+        let dct_available = config.adaptive_dct && apple_session;
+        let offer_dct = FrameRequests::wants_dct(level, dct_available);
         let frame_requests = Arc::new(AsyncMutex::new(FrameRequests {
             viewport: None,
             adaptive: Some(AdaptiveQuality::new(
                 config.quality,
                 std::time::Instant::now(),
             )),
-            level: config.quality.min(9),
+            level,
             local_cursor: config.local_cursor && apple_session,
             apple_session,
             apple_frame_updates: if config.automatic_frame_updates {
@@ -1235,8 +1241,8 @@ impl Session {
             } else {
                 config.apple_frame_updates
             },
-            adaptive_dct_available: config.adaptive_dct && apple_session,
-            offer_dct: config.adaptive_dct && apple_session,
+            adaptive_dct_available: dct_available,
+            offer_dct,
             offer_media: false,
             apple_auto_update: false,
             apple_draining: false,
@@ -1298,7 +1304,7 @@ impl Session {
                 &frame_requests
                     .lock()
                     .await
-                    .advertised_encodings(config.quality, config.adaptive_dct && apple_session),
+                    .advertised_encodings(level, offer_dct),
             ));
             initial.extend_from_slice(&framebuffer_update_request(false, 0, 0, width, height));
             command_tx
@@ -1326,7 +1332,7 @@ impl Session {
             dct_selection.clone(),
             displays.clone(),
             apple_session,
-            config.adaptive_dct && apple_session,
+            dct_available,
             bytes_read.clone(),
             ready_bytes,
             config.automatic_frame_updates,
@@ -1895,16 +1901,8 @@ impl Session {
         let size = self.size().ok_or(SessionError::Closed)?;
         // Lower presets temporarily withdraw Adaptive DCT. Keep its decoder
         // available so High can re-advertise it and decode updates in flight.
-        let offer_dct = level == 9 && requests.adaptive_dct_available;
-        let mut encodings = requests.advertised_encodings(level, offer_dct);
-        if !offer_dct {
-            // Prefer Tight when selecting a JPEG quality.
-            let tight = encodings
-                .iter()
-                .position(|&id| id == Encoding::Tight.to_id())
-                .unwrap();
-            encodings[usize::from(requests.offer_media)..=tight].rotate_right(1);
-        }
+        let offer_dct = FrameRequests::wants_dct(level, requests.adaptive_dct_available);
+        let encodings = requests.advertised_encodings(level, offer_dct);
         let mut packet = set_encodings(&encodings);
         packet.extend_from_slice(&requests.request(false, size));
         self.send(packet).await?;
@@ -2365,7 +2363,7 @@ async fn reader_task<R>(
 
     let dct_startup_deadline = tokio::time::sleep(APPLE_DCT_STARTUP_TIMEOUT);
     tokio::pin!(dct_startup_deadline);
-    let mut dct_startup = if adaptive_dct {
+    let mut dct_startup = if frame_requests.lock().await.offer_dct {
         DctStartup::FirstFrame
     } else {
         DctStartup::Done
