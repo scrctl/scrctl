@@ -59,7 +59,10 @@ fn video_settings(ssrc: u32, layout: Layout) -> Message {
             "FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;SW:0;AR:16/9,5/8;XR:16/9,5/8;",
         ]
     } else {
-        ["FLS;SW:1;", "FLS;VRAE:0;SW:1;"]
+        // With VRAE:0, macOS can switch the embedded picture size inside
+        // a P-frame chain without new parameter sets. Standard HEVC decoders
+        // then show the same corrupted blocks despite continuous RTP and POC.
+        ["FLS;SW:1;"; 2]
     };
     for (pt, kind, count, feature) in [(123, 1, 4, features[0]), (100, 14, 2, features[1])] {
         let mut codec = Message::fields(&[(1, pt)]);
@@ -334,6 +337,21 @@ mod tests {
             let enc = unpack(&n.video).unwrap();
             let v = fields(child(&fields(&enc).unwrap(), 5).unwrap()).unwrap();
             assert_eq!(number(&v, 1), Some(n.local_video));
+            let hevc = v
+                .iter()
+                .find_map(|(id, field)| match (id, field) {
+                    (3, Field::Bytes(codec)) => {
+                        let codec = fields(codec)?;
+                        (number(&codec, 1) == Some(100)).then(|| child(&codec, 3))?
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            if layout == Layout::Single {
+                assert_eq!(hevc, b"FLS;SW:1;");
+            } else {
+                assert!(hevc.starts_with(b"FLS;LF:-1;POS:5;"));
+            }
             assert_eq!(number(&v, 7), Some(if count == 1 { 0 } else { 1 }));
             let (a, b) = reply(count, 100, 14);
             assert_eq!(
