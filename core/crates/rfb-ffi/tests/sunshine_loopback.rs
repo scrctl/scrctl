@@ -23,10 +23,18 @@ fn play(address: &str, identity: &[u8], app_id: u32, resume: bool) {
     .unwrap();
     let (mut ready, mut paused, mut playing, mut refreshed) = (false, false, false, false);
     let (mut frames, mut blocks, mut last_pts) = (0, 0, None);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let stress = !resume && env::var("SCRCTL_SUNSHINE_LAB_STRESS").as_deref() == Ok("1");
+    let deadline = Instant::now() + Duration::from_secs(if stress { 65 } else { 20 });
+    let mut last_video = Instant::now();
+    let mut outage = None;
+    let mut recoveries = 0;
     #[cfg(target_os = "macos")]
     let (mut decoder, mut green, mut blue) = (spice_apple_video::Decoder::new(), false, false);
-    while frames < 75 || blocks < 100 || !refreshed {
+    while frames < 75
+        || blocks < 100
+        || !refreshed
+        || (stress && last_pts.unwrap_or(0) < 58_000_000)
+    {
         assert!(
             Instant::now() < deadline,
             "media timeout at {frames} frames, {blocks} PCM blocks"
@@ -43,8 +51,16 @@ fn play(address: &str, identity: &[u8], app_id: u32, resume: bool) {
             }
             GsEvent::InputPaused { paused: value } => {
                 assert!(ready);
+                if stress && value && playing && last_video.elapsed() >= Duration::from_secs(1) {
+                    outage = Some((frames, blocks));
+                }
                 if !value {
                     assert!(paused && frames > 0);
+                    if let Some((before, audio)) = outage.take() {
+                        assert!(frames > before, "input resumed before a recovery frame");
+                        assert!(blocks > audio, "audio stopped during video outage");
+                        recoveries += 1;
+                    }
                     if playing {
                         refreshed = true;
                     }
@@ -61,6 +77,7 @@ fn play(address: &str, identity: &[u8], app_id: u32, resume: bool) {
                 assert!(data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1]));
                 assert!(last_pts.is_none_or(|previous| previous < pts_us));
                 last_pts = Some(pts_us);
+                last_video = Instant::now();
                 frames += 1;
                 #[cfg(target_os = "macos")]
                 {
@@ -117,6 +134,13 @@ fn play(address: &str, identity: &[u8], app_id: u32, resume: bool) {
         }
     }
     assert!(!paused);
+    if stress {
+        assert_eq!(recoveries, 3, "missing automatic video pause/recovery");
+        assert!(
+            frames >= 3000 && blocks >= 11_400,
+            "only {frames} frames and {blocks} audio blocks"
+        );
+    }
     #[cfg(target_os = "macos")]
     assert!(green && blue, "no transition in the decoded test chart");
     eprintln!(

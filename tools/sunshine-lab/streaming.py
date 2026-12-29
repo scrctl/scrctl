@@ -137,13 +137,24 @@ class MediaSink(asyncio.DatagramProtocol):
             rate = 200
         clock = asyncio.get_running_loop().time
         start = clock()
-        for index in range(rate * 30):
+        sent = 0
+        for index in range(rate * (60 if self.owner.stress else 30)):
             if session is not self.owner.session:
                 return
-            for packet in next(packets):
+            batch = next(packets)
+            if self.owner.stress:
+                # Advance sequence numbers even while dropping packets. Keep
+                # both repair packets for the missing Opus frame in each 20.
+                if self.kind == "audio" and index % 20 == 10:
+                    batch = []
+                if self.kind == "video" and index // rate % 20 in (7, 8):
+                    batch = []
+            for packet in batch:
                 self.transport.sendto(packet, addr)
+            if batch:
+                sent += 1
             if not index or (index + 1) % (rate * 5) == 0:
-                self.owner.event(self.kind, count=index + 1)
+                self.owner.event(self.kind, count=sent)
             await asyncio.sleep(max(0, start + (index + 1) / rate - clock()))
 
 
@@ -153,6 +164,7 @@ class Streams:
         self.session = None
         self.tasks = set()
         self.enet_enabled = False
+        self.stress = False
         self.used_key_hashes = set()
 
     @property

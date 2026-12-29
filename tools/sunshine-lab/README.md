@@ -71,8 +71,22 @@ SCRCTL_SUNSHINE_LAB_PORT=51589 cargo test --offline --locked -p rfb-ffi --featur
 - `control_connect` 应为 `valid=true`。开启 ENet 时，主机等到成功验证控制 v2 的 `0x0302` 和 `0x0307` 后才发送媒体。仅将首次出现的控制消息类型写入事件，丢弃输入载荷。
 - `ping` 分别确认视频和音频端口。`video` 与 `audio` 统计发送帧数，接收和解码结果应在客户端另行断言。`control_disconnect` 停止发送，模拟应用保留供恢复。
 
+## 弱网与断流回归
+
+用全新主机执行以下两条命令，分别在仓库根目录的两个终端运行。先等主机输出 `ready` 再启动客户端。
+
+```sh
+python3 -B tools/sunshine-lab/host.py --port 51589 --pin 1234 --enet tools/sunshine-lab/build/lab-enet --stress
+```
+
+```sh
+SCRCTL_SUNSHINE_LAB_STRESS=1 SCRCTL_SUNSHINE_LAB_PORT=51589 cargo test --manifest-path core/Cargo.toml --offline --locked -p rfb-ffi --features mac-hp --test sunshine_loopback -- --ignored --nocapture
+```
+
+主机在压力模式下最多发送 60 秒。每 20 个 Opus 数据包丢弃 1 个，保留纠错包。视频从第 7、27、47 秒开始各中断 2 秒，序列号和媒体时间戳持续推进。客户端检查至少 58 秒的媒体时间线，要求三次中断均触发输入暂停，期间仍收到音频，且在新关键帧到达后自动恢复输入。随后断开并恢复同一个应用。此测试仅在回环主机发送端模拟丢包，不修改系统网络配置。
+
 ## 覆盖边界
 
-模拟主机只提供一款合成应用，要求 `rtspenc` 和加密标志 7。画面为每秒交替背景色、中心带白块的 H.264 IDR 帧，支持 64×64 到 1920×1080 的偶数尺寸、1–120 fps。视频只发数据包，不生成视频纠错冗余。音频为 5 ms 的 48 kHz 双声道 Opus 静音，4 个数据包附 2 个修复包。每路最多发送 30 秒，主进程继续等待恢复或 Ctrl+C。测试覆盖本地协议互操作，真实 Sunshine 的权限、编码器、画面变化、丢包恢复和网络表现需要单独验证。
+模拟主机只提供一款合成应用，要求 `rtspenc` 和加密标志 7。画面为每秒交替背景色、中心带白块的 H.264 IDR 帧，支持 64×64 到 1920×1080 的偶数尺寸、1–120 fps。视频只发数据包，不生成视频纠错冗余。音频为 5 ms 的 48 kHz 双声道 Opus 静音，4 个数据包附 2 个修复包。默认每路最多发送 30 秒，主进程继续等待恢复或 Ctrl+C。测试覆盖本地协议互操作，真实 Sunshine 的权限、编码器、画面变化、丢包恢复和网络表现需要单独验证。
 
 协议字段参考 [Sunshine v2026.914.233613](https://github.com/LizardByte/Sunshine/tree/63d35f702ee9e362e43263742981836ec0710384) 的 GameStream 线协议。模拟主机运行时不链接 Sunshine、Moonlight 或 Scrctl 客户端代码。

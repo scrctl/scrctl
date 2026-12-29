@@ -209,6 +209,7 @@ def main():
     parser.add_argument("--pin", required=True, help="four-digit synthetic test PIN")
     parser.add_argument("--events", type=Path, help="also append events to JSONL")
     parser.add_argument("--enet", type=Path, help="path to the compiled lab-enet helper")
+    parser.add_argument("--stress", action="store_true", help="send 60 s of media with deterministic loss and video outages")
     options = parser.parse_args()
     if not 1029 <= options.port <= 65514 or not re.fullmatch("[0-9]{4}", options.pin):
         parser.error("expected a four-digit test PIN and a base port in 1029..65514")
@@ -221,7 +222,9 @@ def main():
                 print(line, file=sink)
 
     try:
-        asyncio.run(Host(options.port, options.pin, event).serve(options.enet))
+        host = Host(options.port, options.pin, event)
+        host.streams.stress = options.stress
+        asyncio.run(host.serve(options.enet))
     except KeyboardInterrupt:
         pass
 
