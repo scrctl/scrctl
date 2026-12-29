@@ -1,0 +1,18 @@
+[package]
+name = "gamestream-video"
+description = "Sunshine RTP video reception, forward error correction and Annex B assembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+zeroize = "1"
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unsafe_code = "deny"

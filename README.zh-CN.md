@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[原生客户端的 Sunshine 串流与手柄支持](docs/SUNSHINE.md)
+
 通过 USB 或 Wi-Fi，在原生桌面窗口中镜像和控制 iOS 设备。命令行与快捷键参考
 scrcpy，支持视频、音频、鼠标与键盘控制、显式剪贴板粘贴，以及不重编码的录制。
 

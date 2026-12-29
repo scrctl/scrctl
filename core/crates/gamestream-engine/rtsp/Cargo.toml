@@ -1,0 +1,15 @@
+[package]
+name = "gamestream-rtsp"
+description = "Encrypted Sunshine GameStream session negotiation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,17 @@
+[package]
+name = "gamestream-audio"
+description = "Sunshine RTP audio reception, loss recovery and stereo Opus decoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["zeroize"] }
+rusty-opus = "=1.2.4"
+zeroize = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -14,6 +14,8 @@ use rfb_engine::session::{
 };
 
 mod frame_pixels;
+mod gamestream;
+pub use gamestream::{GsApp, GsCatalog, GsConfig, GsError, GsEvent, GsGamepad, GsHost, GsSession};
 #[cfg(feature = "mac-hp")]
 mod high_performance;
 #[cfg(feature = "mac-hp")]

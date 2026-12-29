@@ -1,0 +1,21 @@
+[package]
+name = "gamestream-engine"
+description = "Sunshine GameStream client session for Scrctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gamestream-audio = { path = "audio" }
+gamestream-control = { path = "control" }
+gamestream-host = { path = "host" }
+gamestream-rtsp = { path = "rtsp" }
+gamestream-video = { path = "video" }
+socket2 = "0.6"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "net"] }
+
+[lints.rust]
+unsafe_code = "forbid"

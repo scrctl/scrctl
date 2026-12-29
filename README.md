@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[Sunshine streaming in the native clients](docs/SUNSHINE.md)
+
 Mirror and control iOS devices over USB or Wi-Fi from a native desktop window.
 Inspired by scrcpy, with video, audio, mouse and keyboard control, explicit
 clipboard paste, and recording without re-encoding.

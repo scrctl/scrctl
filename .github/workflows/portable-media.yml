@@ -13,6 +13,8 @@ on:
       - 'core/crates/rfb-engine/Cargo.toml'
       - 'core/crates/rfb-ffi/src/high_performance.rs'
       - 'core/crates/rfb-ffi/Cargo.toml'
+      - 'core/crates/gamestream-engine/**'
+      - 'core/crates/rfb-ffi/src/gamestream.rs'
       - 'core/Cargo.lock'
 
 permissions:
@@ -33,6 +35,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
+      - name: Check Sunshine client
+        working-directory: core
+        run: |
+          cargo test --locked -p 'gamestream-*'
+          cargo clippy --locked -p 'gamestream-*' --all-targets -- -D warnings
       - name: Check optional media code
         working-directory: core
         run: cargo clippy --locked -p rfb-engine --features portable-media --lib --bins --examples --tests -- -D warnings
