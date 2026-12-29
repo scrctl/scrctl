@@ -505,6 +505,7 @@ enum WriteCommand {
 /// Serializes display requests from the UI and the reader. Encoding changes
 /// and their refresh share a single writer command.
 struct FrameRequests {
+    paused: bool,
     viewport: Option<Rect>,
     adaptive: Option<AdaptiveQuality>,
     level: u8,
@@ -563,9 +564,41 @@ impl FrameRequests {
         }
     }
 
+    // The reader owns policy transitions. Keep consuming replies already on
+    // the wire, but withdraw any subscription and never reissue pending pulls.
+    fn pause_packet(&mut self, paused: bool, size: (u16, u16), has_frame: bool) -> Vec<u8> {
+        self.paused = paused;
+        self.apple_draining = false;
+        let mut packet = Vec::new();
+        if paused {
+            if self.continuous == ContinuousState::Live {
+                packet.extend_from_slice(&continuous_update_request(false, self.area(size)));
+            }
+            if self.continuous != ContinuousState::Unconfirmed {
+                // A late EndOfContinuousUpdates is now just an acknowledgement.
+                self.continuous = ContinuousState::Pull;
+            }
+        } else {
+            packet.extend_from_slice(&self.request(false, size));
+            if has_frame
+                && self.continuous == ContinuousState::Pull
+                && self.apple_frame_updates == AppleFrameUpdateMode::ServerDriven
+            {
+                packet.extend_from_slice(&self.resume_standard_updates(true, size));
+            }
+            self.apple_auto_update = self.local_cursor && has_frame;
+        }
+        if self.apple_auto_update
+            && (!paused || self.apple_frame_updates == AppleFrameUpdateMode::ServerDriven)
+        {
+            packet.extend_from_slice(&self.apple_auto_request(self.area(size)));
+        }
+        packet
+    }
+
     fn apple_auto_request(&self, area: Rect) -> [u8; 16] {
         match self.apple_frame_updates {
-            AppleFrameUpdateMode::ServerDriven if !self.apple_draining => {
+            AppleFrameUpdateMode::ServerDriven if !self.paused && !self.apple_draining => {
                 apple_auto_update_request(area, self.live_pacing.interval_us())
             }
             _ => {
@@ -819,6 +852,11 @@ impl DiagnosticCounters {
     }
 }
 
+enum FrameCommand {
+    Mode(FrameUpdateChange),
+    Pause(bool, oneshot::Sender<()>),
+}
+
 struct FrameUpdateChange {
     mode: AppleFrameUpdateMode,
     automatic: bool,
@@ -978,7 +1016,7 @@ type DctSelection = Arc<Mutex<Option<DctProvider>>>;
 /// A connected RFB session.
 pub struct Session {
     dct_selection: DctSelection,
-    frame_update_changes: mpsc::Sender<FrameUpdateChange>,
+    frame_update_changes: mpsc::Sender<FrameCommand>,
     commands: mpsc::Sender<WriteCommand>,
     events: AsyncMutex<EventReceiver>,
     apple_media_control: broadcast::WeakSender<Vec<u8>>,
@@ -1228,6 +1266,7 @@ impl Session {
         let dct_available = config.adaptive_dct && apple_session;
         let offer_dct = FrameRequests::wants_dct(level, dct_available);
         let frame_requests = Arc::new(AsyncMutex::new(FrameRequests {
+            paused: false,
             viewport: None,
             adaptive: Some(AdaptiveQuality::new(
                 config.quality,
@@ -1529,6 +1568,9 @@ impl Session {
     /// Returns whether a live update subscription is active.
     pub async fn frame_updates_live(&self) -> bool {
         let requests = self.frame_requests.lock().await;
+        if requests.paused {
+            return false;
+        }
         if requests.apple_session {
             requests.apple_auto_update
                 && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven
@@ -1548,6 +1590,7 @@ impl Session {
                 .try_lock()
                 .ok()
                 .and_then(|requests| match requests.continuous {
+                    _ if requests.paused => Some(true),
                     _ if requests.apple_auto_update
                         && requests.apple_frame_updates == AppleFrameUpdateMode::ServerDriven =>
                     {
@@ -1815,6 +1858,10 @@ impl Session {
         let mut requests = self.frame_requests.lock().await;
         let (width, height) = self.size().ok_or(SessionError::Closed)?;
         let rect = rect.and_then(|rect| clamp_rect(rect, width, height));
+        if requests.paused {
+            requests.viewport = rect;
+            return Ok(());
+        }
         let area = rect.unwrap_or(Rect {
             x: 0,
             y: 0,
@@ -1832,6 +1879,17 @@ impl Session {
         self.send(packet).await?;
         requests.viewport = rect;
         Ok(())
+    }
+
+    /// Stop requesting pixels without cancelling a partial read or closing
+    /// the connection. The caller should continue draining session events.
+    pub async fn set_frame_updates_paused(&self, paused: bool) -> Result<(), SessionError> {
+        let (applied, result) = oneshot::channel();
+        self.frame_update_changes
+            .send(FrameCommand::Pause(paused, applied))
+            .await
+            .map_err(|_| SessionError::Closed)?;
+        result.await.map_err(|_| SessionError::Closed)
     }
 
     /// Changes Apple's framebuffer subscription on this connection.
@@ -1878,11 +1936,11 @@ impl Session {
     ) -> Result<(), SessionError> {
         let (applied, result) = oneshot::channel();
         self.frame_update_changes
-            .send(FrameUpdateChange {
+            .send(FrameCommand::Mode(FrameUpdateChange {
                 mode,
                 automatic,
                 applied: Some(applied),
-            })
+            }))
             .await
             .map_err(|_| SessionError::Closed)?;
         result.await.map_err(|_| SessionError::Closed)
@@ -1904,7 +1962,9 @@ impl Session {
         let offer_dct = FrameRequests::wants_dct(level, requests.adaptive_dct_available);
         let encodings = requests.advertised_encodings(level, offer_dct);
         let mut packet = set_encodings(&encodings);
-        packet.extend_from_slice(&requests.request(false, size));
+        if !requests.paused {
+            packet.extend_from_slice(&requests.request(false, size));
+        }
         self.send(packet).await?;
         requests.level = level;
         requests.offer_dct = offer_dct;
@@ -2025,6 +2085,9 @@ impl Session {
     pub async fn request_refresh(&self) -> Result<(), SessionError> {
         let requests = self.frame_requests.lock().await;
         let size = self.size().ok_or(SessionError::Closed)?;
+        if requests.paused {
+            return Ok(());
+        }
         self.send(requests.request(false, size).to_vec()).await
     }
 
@@ -2334,7 +2397,7 @@ async fn reader_task<R>(
     name: String,
     frame_interval: std::time::Duration,
     frame_requests: Arc<AsyncMutex<FrameRequests>>,
-    mut mode_changes: mpsc::Receiver<FrameUpdateChange>,
+    mut mode_changes: mpsc::Receiver<FrameCommand>,
     dct_selection: DctSelection,
     displays: Arc<Mutex<DisplayState>>,
     apple_session: bool,
@@ -2417,6 +2480,7 @@ async fn reader_task<R>(
     let auto_update_deadline = tokio::time::sleep(APPLE_UPDATE_REARM_INTERVAL);
     tokio::pin!(auto_update_deadline);
     let mut auto_update_armed = false;
+    let mut updates_paused = false;
     let mut pull = apple_session
         && frame_requests.lock().await.apple_frame_updates == AppleFrameUpdateMode::OnDemand;
     let pull_retry_interval = APPLE_PULL_RETRY_INTERVAL.max(frame_interval);
@@ -2459,18 +2523,70 @@ async fn reader_task<R>(
                     Some(change) = async {
                         if let Some(mode) = automatic_target.take() {
                             // An explicit mode selection takes priority over this recommendation.
-                            return Some(mode_changes.try_recv().unwrap_or(FrameUpdateChange {
+                            return Some(mode_changes.try_recv().unwrap_or(FrameCommand::Mode(FrameUpdateChange {
                                 mode,
                                 automatic: true,
                                 applied: None,
-                            }));
+                            })));
                         }
                         mode_changes.recv().await
                     } => {
                         let mut requests = frame_requests.lock().await;
+                        let change = match change {
+                            FrameCommand::Mode(change) => change,
+                            FrameCommand::Pause(paused, applied) => {
+                                if paused == updates_paused {
+                                    let _ = applied.send(());
+                                    continue;
+                                }
+                                let size = {
+                                    let fb = framebuffer.lock().expect("framebuffer lock");
+                                    (fb.width(), fb.height())
+                                };
+                                let packet = requests.pause_packet(paused, size, has_frame);
+                                if !packet.is_empty() && commands.send(WriteCommand::Bytes(packet)).await.is_err() {
+                                    break 'read;
+                                }
+                                updates_paused = paused;
+                                continuous_stop_deadline = None;
+                                continuous_pressure = None;
+                                apple_backlog = AppleBacklog::default();
+                                deferred_pull = false;
+                                pull_recovery = None;
+                                if !paused {
+                                    let now = tokio::time::Instant::now();
+                                    automatic = AutomaticFrames::new(automatic.is_enabled(), now);
+                                    backlog_tick.reset();
+                                    auto_update_armed = requests.apple_auto_update;
+                                    pull_bootstrapped = pull && has_frame;
+                                    last_request = Some(std::time::Instant::now());
+                                    last_request_size = size;
+                                    transfer_sample_bytes = bytes_read.load(Ordering::Relaxed);
+                                    transfer_check_deadline.as_mut().reset(now + APPLE_AUTO_TRANSFER_CHECK);
+                                    dct_startup_deadline.as_mut().reset(now + APPLE_DCT_STARTUP_TIMEOUT);
+                                    auto_update_deadline.as_mut().reset(now + APPLE_UPDATE_REARM_INTERVAL);
+                                    pull_retry_deadline.as_mut().reset(now + pull_retry_interval);
+                                }
+                                // Negotiation and explicit mode changes can arrive while paused.
+                                let notify = !paused && (auto_update_armed || requests.continuous != ContinuousState::Unconfirmed);
+                                let live = (auto_update_armed && !pull) || requests.continuous == ContinuousState::Live;
+                                drop(requests);
+                                let _ = applied.send(());
+                                if notify && events.send(Event::ContinuousUpdates { live }).await.is_err() {
+                                    break 'read;
+                                }
+                                continue;
+                            }
+                        };
                         continuous_pressure = None;
                         if change.applied.is_some() {
                             automatic = AutomaticFrames::new(change.automatic, tokio::time::Instant::now());
+                        }
+                        if updates_paused {
+                            requests.apple_frame_updates = change.mode;
+                            pull = apple_session && change.mode == AppleFrameUpdateMode::OnDemand;
+                            if let Some(applied) = change.applied { let _ = applied.send(()); }
+                            continue;
                         }
                         if !apple_session {
                             requests.apple_frame_updates = change.mode;
@@ -2581,7 +2697,7 @@ async fn reader_task<R>(
                             break 'read;
                         }
                     }
-                    _ = backlog_tick.tick(), if apple_session && auto_update_armed && !pull => {
+                    _ = backlog_tick.tick(), if !updates_paused && apple_session && auto_update_armed && !pull => {
                         // A partial message already being read is not a backlog.
                         // The decoder may have consumed its input buffer since the
                         // last boundary. Never keep counting that stale snapshot.
@@ -2627,7 +2743,7 @@ async fn reader_task<R>(
                         }
                     }
                     _ = &mut transfer_check_deadline,
-                        if watch_transfer && auto_update_armed && !pull
+                        if !updates_paused && watch_transfer && auto_update_armed && !pull
                             && automatic.is_enabled() && automatic_target.is_none() =>
                     {
                         let now = tokio::time::Instant::now();
@@ -2639,7 +2755,7 @@ async fn reader_task<R>(
                         transfer_check_deadline.as_mut().reset(now + APPLE_AUTO_TRANSFER_CHECK);
                     }
                     _ = &mut dct_startup_deadline,
-                        if matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry) =>
+                        if !updates_paused && matches!(dct_startup, DctStartup::FirstFrame | DctStartup::Retry) =>
                     {
                         if let Some(deadline) = dct_payload_progress.deadline()
                             && deadline > tokio::time::Instant::now()
@@ -2670,7 +2786,7 @@ async fn reader_task<R>(
                             }
                         }
                     }
-                    _ = &mut auto_update_deadline, if auto_update_armed => {
+                    _ = &mut auto_update_deadline, if !updates_paused && auto_update_armed => {
                         let requests = frame_requests.lock().await;
                         let size = {
                             let framebuffer = framebuffer.lock().expect("framebuffer lock");
@@ -2684,7 +2800,7 @@ async fn reader_task<R>(
                             tokio::time::Instant::now() + APPLE_UPDATE_REARM_INTERVAL,
                         );
                     }
-                    _ = &mut pull_retry_deadline, if pull_bootstrapped => {
+                    _ = &mut pull_retry_deadline, if !updates_paused && pull_bootstrapped => {
                         // Only renew a request while idle at the message boundary.
                         // Receiving a partial update must not build a queue of pulls.
                         if bytes_at_boundary == Some(bytes_read.load(Ordering::Relaxed))
@@ -2716,6 +2832,10 @@ async fn reader_task<R>(
             Ok(ServerMessage::EndOfContinuousUpdates) => {
                 let mut requests = frame_requests.lock().await;
                 if !requests.offer_continuous {
+                    continue;
+                }
+                if updates_paused {
+                    requests.continuous = ContinuousState::Pull;
                     continue;
                 }
                 let stopped = requests.continuous == ContinuousState::Stopping;
@@ -2764,6 +2884,11 @@ async fn reader_task<R>(
                         && matches!(message, ServerMessage::Framebuffer { dct_base: true, .. }))
                 {
                     dct_startup = DctStartup::Done;
+                }
+                if updates_paused {
+                    // In-flight frames still update the decoder and framebuffer.
+                    // No automatic policy samples or follow-up requests until resume.
+                    continue;
                 }
                 let unread = if pull {
                     transport.pending_tcp_bytes().unwrap_or_default()

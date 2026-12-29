@@ -2382,6 +2382,171 @@ async fn apple_sparse_refinement_preserves_interleaved_standard_pixels() {
     .unwrap();
 }
 
+async fn pause_fixture(config: SessionConfig) -> (Session, DuplexStream) {
+    let (client, mut server) = duplex(4096);
+    let apple = config.apple_session;
+    let task = tokio::spawn(Session::connect_stream(client, config));
+    if apple {
+        perform_apple_handshake(&mut server).await;
+    } else {
+        perform_handshake(&mut server).await;
+    }
+    read_setup(&mut server).await;
+    (task.await.unwrap().unwrap(), server)
+}
+
+async fn expect_wire(server: &mut DuplexStream, expected: &[u8]) {
+    let mut data = vec![0; expected.len()];
+    timeout(Duration::from_secs(1), server.read_exact(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data, expected);
+}
+
+// Exceed both the Apple pull retry and the ten-second subscription rearm.
+async fn expect_no_pixels(session: &Session, server: &mut DuplexStream) {
+    let sent = session.traffic().totals().1;
+    assert!(
+        timeout(Duration::from_secs(12), server.read_u8())
+            .await
+            .is_err()
+    );
+    assert_eq!(session.traffic().totals().1, sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_pull_drains_partial_replies_and_resumes_latest_viewport_once() {
+    let (session, mut server) = pause_fixture(SessionConfig::new("mock", 5900)).await;
+    let pixels = raw_update();
+    server.write_all(&pixels[..18]).await.unwrap();
+    tokio::task::yield_now().await;
+    session.set_frame_updates_paused(true).await.unwrap();
+    server.write_all(&pixels[18..]).await.unwrap();
+    session
+        .set_viewport(Some(Rect {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 2,
+        }))
+        .await
+        .unwrap();
+    session.request_refresh().await.unwrap();
+    session.set_quality(5).await.unwrap();
+    read_encodings(&mut server).await;
+    expect_no_pixels(&session, &mut server).await;
+    let sent = session.traffic().totals().1;
+    session.set_frame_updates_paused(false).await.unwrap();
+    session.set_frame_updates_paused(false).await.unwrap();
+    expect_wire(&mut server, &[3, 0, 0, 1, 0, 0, 0, 1, 0, 2]).await;
+    assert_eq!(session.traffic().totals().1 - sent, 10);
+    server.write_all(&pixels).await.unwrap();
+    expect_wire(&mut server, &[3, 1, 0, 1, 0, 0, 0, 1, 0, 2]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_continuous_stops_push_and_ignores_early_or_late_stop_ack() {
+    for early in [true, false] {
+        let mut config = SessionConfig::new("mock", 5900);
+        config.continuous_updates = true;
+        let (session, mut server) = pause_fixture(config).await;
+        server.write_all(&[150]).await.unwrap();
+        server.write_all(&raw_update()).await.unwrap();
+        let live = [150, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+        expect_wire(&mut server, &live).await;
+        session.set_frame_updates_paused(true).await.unwrap();
+        session.set_frame_updates_paused(true).await.unwrap();
+        expect_wire(&mut server, &[150, 0, 0, 0, 0, 0, 0, 2, 0, 2]).await;
+        assert!(!session.frame_updates_live().await);
+        if early {
+            server.write_all(&[150]).await.unwrap();
+        }
+        server.write_all(&raw_update()).await.unwrap();
+        expect_no_pixels(&session, &mut server).await;
+        session.set_frame_updates_paused(false).await.unwrap();
+        expect_wire(&mut server, &[3, 0, 0, 0, 0, 0, 0, 2, 0, 2]).await;
+        expect_wire(&mut server, &live).await;
+        if !early {
+            server.write_all(&[150]).await.unwrap();
+        }
+        server.write_all(&raw_update()).await.unwrap();
+        expect_no_pixels(&session, &mut server).await;
+        assert!(session.frame_updates_live().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_negotiation_preserves_the_latest_delivery_policy() {
+    let mut config = SessionConfig::new("mock", 5900);
+    config.continuous_updates = true;
+    let (session, mut server) = pause_fixture(config).await;
+    session.set_frame_updates_paused(true).await.unwrap();
+    server.write_all(&[150]).await.unwrap();
+    server.write_all(&raw_update()).await.unwrap();
+    expect_no_pixels(&session, &mut server).await;
+    session.set_automatic_frame_updates().await.unwrap();
+    expect_no_pixels(&session, &mut server).await;
+    session.set_frame_updates_paused(false).await.unwrap();
+    expect_wire(&mut server, &[3, 0, 0, 0, 0, 0, 0, 2, 0, 2]).await;
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::Connected { .. })
+    ));
+    assert!(matches!(
+        session.next_event().await,
+        Some(Event::Frame { .. })
+    ));
+    assert_eq!(
+        session.next_event().await,
+        Some(Event::ContinuousUpdates { live: false })
+    );
+    server.write_all(&raw_update()).await.unwrap();
+    expect_wire(&mut server, &[3, 1, 0, 0, 0, 0, 0, 2, 0, 2]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_apple_suppresses_rearm_and_pull_retries_then_restores_policy() {
+    let full = [3, 0, 0, 0, 0, 0, 0, 2, 0, 2];
+    let push = [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2];
+    let cursor = [9, 0, 0, 1, 0, 0x98, 0x96, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    for live in [true, false] {
+        let mut config = SessionConfig::new("mock", 5900);
+        config.apple_session = true;
+        config.local_cursor = true;
+        config.automatic_frame_updates = !live;
+        let (session, mut server) = pause_fixture(config).await;
+        server.write_all(&raw_update()).await.unwrap();
+        expect_wire(&mut server, &full).await;
+        expect_wire(&mut server, if live { &push } else { &cursor }).await;
+        session.set_frame_updates_paused(true).await.unwrap();
+        if live {
+            expect_wire(&mut server, &cursor).await;
+        }
+        server.write_all(&raw_update()).await.unwrap();
+        expect_no_pixels(&session, &mut server).await;
+        session.set_frame_updates_paused(false).await.unwrap();
+        expect_wire(&mut server, &full).await;
+        expect_wire(&mut server, if live { &push } else { &cursor }).await;
+        assert_eq!(session.frame_updates_live().await, live);
+        if live {
+            // Consume the queued frames so normal backpressure pacing does
+            // not change the interval before the ten-second rearm.
+            while let Ok(event) = timeout(Duration::from_millis(1), session.next_event()).await {
+                assert!(event.is_some());
+            }
+            let mut rearm = [0; 16];
+            timeout(Duration::from_secs(11), server.read_exact(&mut rearm))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rearm, push);
+        } else {
+            expect_wire(&mut server, &[3, 1, 0, 0, 0, 0, 0, 2, 0, 2]).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn apple_switches_frame_delivery_on_the_same_stream() {
     timeout(Duration::from_secs(3), async {

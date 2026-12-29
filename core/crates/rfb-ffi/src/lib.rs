@@ -1129,6 +1129,15 @@ impl RemoteSession {
         self.rfb()?.set_quality(level).await.map_err(to_failure)
     }
 
+    /// Suspend VNC pixel requests without closing the transport. Keep polling events.
+    /// Resuming requests a complete refresh of the latest viewport.
+    pub async fn set_frame_updates_paused(&self, paused: bool) -> Result<(), SessionFailure> {
+        self.rfb()?
+            .set_frame_updates_paused(paused)
+            .await
+            .map_err(to_failure)
+    }
+
     /// Selects manual delivery without reconnecting.
     pub async fn set_on_demand_updates(&self, enabled: bool) -> Result<(), SessionFailure> {
         self.rfb()?
