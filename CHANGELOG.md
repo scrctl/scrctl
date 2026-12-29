@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
+## 2.4.0
+
+- Add a Sunshine client for pairing, launching and resuming applications, H.264 video, stereo audio, keyboard, mouse and up to four gamepads.
+- Release held inputs when video stalls and wait for a fresh frame before accepting input again. Conceal missing Opus packets during playback.
+- Let VNC clients pause framebuffer updates without closing the connection and request a full refresh on return.
+
 ## 2.3.10 — 2026-12-27
 
 - Adjust single-display HP negotiation to reduce visual corruption during window changes and improve recovery after video stalls.
